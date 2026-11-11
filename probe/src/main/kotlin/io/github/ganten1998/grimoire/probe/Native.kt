@@ -24,4 +24,6 @@ object Native {
     @JvmStatic external fun present(handle: Long, bitmap: Bitmap, left: Int, top: Int, right: Int,
                                     bottom: Int, force: Boolean): Int
     @JvmStatic external fun close(handle: Long)
+    /** Forks without exec; the child queries the display node and reports through a pipe. A query only. */
+    @JvmStatic external fun forkProbe(): String
 }

@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "fasteink.h"
@@ -153,6 +154,62 @@ static void n_close(JNIEnv *env, jclass clazz, jlong handle) {
     fe_close((fe_session *)(intptr_t)handle);
 }
 
+/*
+ * Forks without exec, as the core's background workers do, and has the child open the display
+ * node and ask for its info words. The child reports through a pipe and leaves with _exit. A
+ * query only. Tells whether a forked child of the app's process is usable at all.
+ */
+static jstring n_fork_probe(JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    char out[768];
+    int fds[2];
+    if (pipe(fds) != 0) {
+        snprintf(out, sizeof out, "fork probe: pipe: %s", strerror(errno));
+        return (*env)->NewStringUTF(env, out);
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        snprintf(out, sizeof out, "fork probe: fork: %s", strerror(errno));
+        close(fds[0]); close(fds[1]);
+        return (*env)->NewStringUTF(env, out);
+    }
+    if (pid == 0) {
+        // The child: only this thread exists here. Plain libc calls, then _exit.
+        close(fds[0]);
+        char line[512];
+        fe_driver driver;
+        int error = fe_driver_open_ebc(&driver);
+        if (error != 0) snprintf(line, sizeof line, "forked child pid %d: open /dev/ebc: errno %d (%s)",
+                                 (int)getpid(), -error, strerror(-error));
+        else {
+            char info[384];
+            fe_describe(&driver, info, sizeof info);
+            driver.close(driver.ctx);
+            snprintf(line, sizeof line, "forked child pid %d: open /dev/ebc: OK. %s", (int)getpid(), info);
+        }
+        ssize_t ignored = write(fds[1], line, strlen(line));
+        (void)ignored;
+        _exit(0);
+    }
+    close(fds[1]);
+    size_t n = 0;
+    for (;;) {
+        ssize_t got = read(fds[0], out + n, sizeof out - 1 - n);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        n += (size_t)got;
+        if (n >= sizeof out - 1) break;
+    }
+    out[n] = 0;
+    close(fds[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) { }
+    size_t used = strlen(out);
+    snprintf(out + used, sizeof out - used, "%s(wait status %d, exited %d, code %d)", used ? " " : "no answer ",
+             status, WIFEXITED(status) ? 1 : 0, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return (*env)->NewStringUTF(env, out);
+}
+
 static const JNINativeMethod METHODS[] = {
     {"describe", "(Ljava/lang/String;)Ljava/lang/String;", (void *)n_describe},
     {"tryOpen", "(Ljava/lang/String;Z)I", (void *)n_try_open},
@@ -161,6 +218,7 @@ static const JNINativeMethod METHODS[] = {
     {"open", "(Landroid/graphics/Bitmap;IIILjava/lang/String;)J", (void *)n_open},
     {"present", "(JLandroid/graphics/Bitmap;IIIIZ)I", (void *)n_present},
     {"close", "(J)V", (void *)n_close},
+    {"forkProbe", "()Ljava/lang/String;", (void *)n_fork_probe},
 };
 
 JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {

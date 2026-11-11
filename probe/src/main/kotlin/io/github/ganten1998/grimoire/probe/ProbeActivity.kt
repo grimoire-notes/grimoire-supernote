@@ -127,7 +127,7 @@ class ProbeActivity : Activity() {
             button("All-files access") { allFilesAccess() },
             button("Storage: write") { storageWrite() },
             button("Storage: delete") { storageDelete() },
-            button("Facts again") { facts() },
+            button("Process probe") { processProbe() },
         ))
         addView(status, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         addView(View(this@ProbeActivity).apply { setBackgroundColor(Color.BLACK) },
@@ -237,6 +237,27 @@ class ProbeActivity : Activity() {
     private fun openCheck(path: String) {
         val e = try { Native.tryOpen(path, false) } catch (t: Throwable) { log.line("open $path: $t"); return }
         log.line("open $path read-only: " + if (e == 0) "OK" else "errno $e (${Native.strerror(e)})")
+    }
+
+    // ---- on a tap: a child process ---------------------------------------------------------------
+
+    /**
+     * Two ways the core could run beside the screen code, both tried with a read-only query of the
+     * display node: a separate native program started from the app's library folder, and a child
+     * forked from this process without exec (how the core makes its background workers).
+     */
+    private fun processProbe() {
+        log.line("-- process probe --")
+        val program = File(applicationInfo.nativeLibraryDir, "libprobechild.so")
+        log.line("program ${program.path} exists=${program.exists()} canExecute=${program.canExecute()}")
+        try {
+            val p = ProcessBuilder(program.path, Build.DISPLAY).redirectErrorStream(true).start()
+            val text = p.inputStream.bufferedReader().readText().trim()
+            val code = p.waitFor()
+            for (line in text.split('\n')) if (line.isNotEmpty()) log.line(line)
+            log.line("program exit code $code")
+        } catch (t: Throwable) { log.line("program start FAILED: ${t.javaClass.simpleName}: ${t.message}") }
+        try { log.line(Native.forkProbe()) } catch (t: Throwable) { log.line("fork probe: $t") }
     }
 
     // ---- on a tap: the vendor's full-frame call -------------------------------------------------
