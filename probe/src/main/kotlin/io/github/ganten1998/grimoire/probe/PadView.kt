@@ -1,0 +1,341 @@
+package io.github.ganten1998.grimoire.probe
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.os.Build
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.Surface
+import android.view.View
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * The probe's drawing area. It records what the pen and fingers deliver, and can show ink two
+ * ways for the camera test: through ordinary Android drawing, or through the e-ink driver's
+ * region updates (fast binary while the pen moves, a gray settle when it lifts).
+ *
+ * Nothing reaches the driver unless the owner picked a driver mode or tapped a driver button.
+ */
+class PadView(context: Context, private val log: ProbeLog) : View(context) {
+    enum class Ink { OFF, ANDROID, FAST }
+
+    var ink = Ink.OFF
+    var logSamples = false
+    var unbuffered = true
+    var settle = true
+    /** False draws plain white instead of the bitmap: what survives on the panel is the driver's. */
+    var showBitmap = true
+        set(value) { field = value; invalidate() }
+
+    private var bitmap: Bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+    private var canvas = Canvas(bitmap)
+    private var gray = 0L
+    private var binary = 0L
+
+    private val inkPaint = Paint().apply {
+        color = Color.BLACK; isAntiAlias = false; style = Paint.Style.STROKE
+        strokeWidth = INK_WIDTH.toFloat(); strokeCap = Paint.Cap.ROUND
+    }
+    private val fill = Paint().apply { isAntiAlias = false; style = Paint.Style.FILL }
+    private val label = Paint().apply {
+        color = Color.BLACK; isAntiAlias = false; isSubpixelText = false; isLinearText = false
+        textSize = 30f
+    }
+
+    private var stroke: StrokeStats? = null
+    private var hover: StrokeStats? = null
+    private var lastX = 0f
+    private var lastY = 0f
+    private val dirty = Rect()
+    private val strokeBounds = Rect()
+    private var lastPresentMs = 0L
+    private var presents = 0
+    private var busy = 0
+    private var fastFailed = 0
+    private var presentNsMax = 0L
+    private var presentNsSum = 0L
+    private var strokeNumber = 0
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        closeSessions()
+        if (w <= 0 || h <= 0) return
+        bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        bitmap.eraseColor(Color.WHITE)
+        canvas = Canvas(bitmap)
+        val at = IntArray(2); getLocationOnScreen(at)
+        log.line("pad: ${w}x$h at screen (${at[0]},${at[1]})")
+    }
+
+    override fun onDraw(c: Canvas) {
+        if (showBitmap) c.drawBitmap(bitmap, 0f, 0f, null) else c.drawColor(Color.WHITE)
+    }
+
+    // ---- driver sessions ------------------------------------------------------------------
+
+    private fun open(mode: Int): Long {
+        val d = display ?: run { log.line("session: no display"); return 0 }
+        if (d.rotation != Surface.ROTATION_0) {
+            log.line("session: display rotation is ${d.rotation}, the probe only handles 0"); return 0
+        }
+        val at = IntArray(2); getLocationOnScreen(at)
+        val handle = Native.open(bitmap, at[0], at[1], mode, Build.DISPLAY)
+        if (handle == 0L) log.line("session mode $mode at (${at[0]},${at[1]}): FAILED: ${Native.lastError()}")
+        else log.line("session mode $mode at (${at[0]},${at[1]}) ${bitmap.width}x${bitmap.height}: open")
+        return handle
+    }
+
+    /** Opens the gray (mode 7) session; false when the driver or layout refuses. */
+    fun openGray(): Boolean { if (gray == 0L) gray = open(Native.GRAY); return gray != 0L }
+
+    /** Opens the fast binary (mode 9) session; false when the driver or layout refuses. */
+    fun openBinary(): Boolean { if (binary == 0L) binary = open(Native.FAST_BINARY); return binary != 0L }
+
+    fun closeSessions() {
+        if (gray != 0L) { Native.close(gray); gray = 0 }
+        if (binary != 0L) { Native.close(binary); binary = 0 }
+    }
+
+    val sessions: String get() = "gray=${if (gray != 0L) "open" else "closed"} binary=${if (binary != 0L) "open" else "closed"}"
+
+    private fun result(code: Int): String = when (code) {
+        Native.PRESENTED -> "PRESENTED"
+        Native.UNCHANGED -> "UNCHANGED"
+        Native.BUSY -> "BUSY"
+        else -> "FAILED(${Native.lastError()})"
+    }
+
+    private fun present(handle: Long, r: Rect, force: Boolean): Int =
+        Native.present(handle, bitmap, r.left, r.top, r.right, r.bottom, force)
+
+    // ---- test patterns --------------------------------------------------------------------
+
+    private fun ramp(top: Int, text: String): Rect {
+        val step = min(60, (bitmap.width - 80) / 16)
+        val r = Rect(40, top, 40 + step * 16, top + 200)
+        fill.color = Color.WHITE
+        canvas.drawRect(r, fill)
+        for (i in 0 until 16) {
+            // 0x00, 0x11 .. 0xff: the driver keeps the top four bits, so these are its 16 levels.
+            val v = i * 17
+            fill.color = Color.rgb(v, v, v)
+            canvas.drawRect((r.left + i * step).toFloat(), r.top.toFloat(),
+                (r.left + (i + 1) * step).toFloat(), (r.bottom - 50).toFloat(), fill)
+        }
+        canvas.drawText(text, r.left.toFloat(), (r.bottom - 12).toFloat(), label)
+        return r
+    }
+
+    /** The 16 gray levels through the driver's gray region update (mode 7). */
+    fun grayRampDriver(): String {
+        val r = ramp(40, "driver mode 7: levels 0 to 15")
+        if (!openGray()) return "gray ramp (driver): no gray session"
+        return "gray ramp (driver mode 7) ${r.toShortString()}: ${result(present(gray, r, true))}"
+    }
+
+    /** The same 16 levels through ordinary Android drawing, to compare side by side. */
+    fun grayRampAndroid(): String {
+        val r = ramp(280, "Android drawing: same 16 levels")
+        invalidate()
+        return "gray ramp (Android drawing) ${r.toShortString()}: invalidated"
+    }
+
+    private fun binaryRect(): Rect = Rect(40, 520, min(1000, bitmap.width - 40), 720)
+
+    /** Solid black, a 1 px checkerboard and 4 px stripes through fast binary (mode 9). */
+    fun binaryPatch(): String {
+        val r = binaryRect()
+        val w = r.width(); val h = r.height()
+        val px = IntArray(w * h)
+        for (y in 0 until h) for (x in 0 until w) {
+            val black = when {
+                x < w / 3 -> true
+                x < 2 * w / 3 -> (x + y) and 1 == 0
+                else -> (y / 4) and 1 == 0
+            }
+            px[y * w + x] = if (black) Color.BLACK else Color.WHITE
+        }
+        bitmap.setPixels(px, 0, w, r.left, r.top, w, h)
+        if (!openBinary()) return "binary patch: no fast binary session"
+        return "binary patch (driver mode 9) ${r.toShortString()}: ${result(present(binary, r, true))}"
+    }
+
+    /** White over the binary patch, through fast binary again (the way its pixels must be removed). */
+    fun binaryErase(): String {
+        val r = binaryRect()
+        fill.color = Color.WHITE
+        canvas.drawRect(r, fill)
+        if (!openBinary()) return "binary erase: no fast binary session"
+        return "binary erase (driver mode 9) ${r.toShortString()}: ${result(present(binary, r, true))}"
+    }
+
+    /** White everywhere: through each open session first, then through Android. */
+    fun clear(): String {
+        bitmap.eraseColor(Color.WHITE)
+        val all = Rect(0, 0, bitmap.width, bitmap.height)
+        var note = "clear:"
+        if (binary != 0L) note += " mode9=" + result(present(binary, all, true))
+        if (gray != 0L) note += " mode7=" + result(present(gray, all, true))
+        invalidate()
+        return "$note android=invalidated"
+    }
+
+    // ---- input ----------------------------------------------------------------------------
+
+    private fun isPen(e: MotionEvent): Boolean {
+        val t = e.getToolType(0)
+        return t == MotionEvent.TOOL_TYPE_STYLUS || t == MotionEvent.TOOL_TYPE_ERASER
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        val action = e.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) {
+            if (unbuffered) requestUnbufferedDispatch(e)
+            strokeNumber++
+            stroke = StrokeStats("stroke $strokeNumber")
+            presents = 0; busy = 0; fastFailed = 0; presentNsMax = 0; presentNsSum = 0
+            dirty.setEmpty(); strokeBounds.setEmpty()
+            lastX = e.x; lastY = e.y
+        }
+        // The first and last events of a contact, and anything unusual, are recorded in full.
+        if (action != MotionEvent.ACTION_MOVE) log.line("EV " + Events.describe(e))
+        else if (logSamples) log.quiet("EV " + Events.describe(e))
+
+        val s = stroke
+        if (s != null) {
+            s.event(e)
+            val pen = isPen(e)
+            for (h in 0 until e.historySize) {
+                val t = Events.timeNs(e, h)
+                val p = e.getHistoricalPressure(h)
+                val tilt = e.getHistoricalAxisValue(MotionEvent.AXIS_TILT, h)
+                val orient = e.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, h)
+                val dist = e.getHistoricalAxisValue(MotionEvent.AXIS_DISTANCE, h)
+                s.sample(t, p, tilt, orient, dist)
+                if (logSamples) log.quiet("S $t ${e.getHistoricalX(h)} ${e.getHistoricalY(h)} $p $tilt $orient $dist h")
+                if (pen) inkTo(e.getHistoricalX(h), e.getHistoricalY(h))
+            }
+            val t = Events.timeNs(e, -1)
+            s.sample(t, e.pressure, e.getAxisValue(MotionEvent.AXIS_TILT),
+                e.getAxisValue(MotionEvent.AXIS_ORIENTATION), e.getAxisValue(MotionEvent.AXIS_DISTANCE))
+            if (logSamples) log.quiet("S $t ${e.x} ${e.y} ${e.pressure} ${e.getAxisValue(MotionEvent.AXIS_TILT)} " +
+                "${e.getAxisValue(MotionEvent.AXIS_ORIENTATION)} ${e.getAxisValue(MotionEvent.AXIS_DISTANCE)}")
+            if (pen) { inkTo(e.x, e.y); showInk(false) }
+        }
+
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            val done = stroke
+            stroke = null
+            if (done != null) finishStroke(done, 0)
+        }
+        return true
+    }
+
+    override fun onHoverEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER -> {
+                hover = StrokeStats("hover")
+                log.line("EV " + Events.describe(e))
+            }
+            MotionEvent.ACTION_HOVER_EXIT -> log.line("EV " + Events.describe(e))
+            else -> if (logSamples) log.quiet("EV " + Events.describe(e))
+        }
+        val h = hover
+        if (h != null) {
+            h.event(e)
+            for (i in 0 until e.historySize) h.sample(Events.timeNs(e, i), e.getHistoricalPressure(i),
+                e.getHistoricalAxisValue(MotionEvent.AXIS_TILT, i),
+                e.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, i),
+                e.getHistoricalAxisValue(MotionEvent.AXIS_DISTANCE, i))
+            h.sample(Events.timeNs(e, -1), e.pressure, e.getAxisValue(MotionEvent.AXIS_TILT),
+                e.getAxisValue(MotionEvent.AXIS_ORIENTATION), e.getAxisValue(MotionEvent.AXIS_DISTANCE))
+        }
+        if (e.actionMasked == MotionEvent.ACTION_HOVER_EXIT && h != null) {
+            log.line(h.summary()); hover = null; log.flush()
+        }
+        return true
+    }
+
+    override fun onGenericMotionEvent(e: MotionEvent): Boolean {
+        // Button presses while hovering, scrolls and anything else that is not a touch or a hover.
+        log.line("GEN " + Events.describe(e))
+        return super.onGenericMotionEvent(e)
+    }
+
+    // ---- ink ------------------------------------------------------------------------------
+
+    private fun inkTo(x: Float, y: Float) {
+        if (ink == Ink.OFF) { lastX = x; lastY = y; return }
+        if (x == lastX && y == lastY) canvas.drawPoint(x, y, inkPaint)
+        else canvas.drawLine(lastX, lastY, x, y, inkPaint)
+        val m = INK_WIDTH / 2 + 2
+        dirty.union(floor(min(lastX, x)).toInt() - m, floor(min(lastY, y)).toInt() - m,
+            ceil(max(lastX, x)).toInt() + m, ceil(max(lastY, y)).toInt() + m)
+        lastX = x; lastY = y
+    }
+
+    /** Shows what inkTo drew since the last call. Fast ink keeps what the driver could not take yet. */
+    private fun showInk(force: Boolean) {
+        if (dirty.isEmpty) return
+        if (!dirty.intersect(0, 0, bitmap.width, bitmap.height)) { dirty.setEmpty(); return }
+        when (ink) {
+            Ink.OFF -> dirty.setEmpty()
+            Ink.ANDROID -> { strokeBounds.union(dirty); dirty.setEmpty(); invalidate() }
+            Ink.FAST -> {
+                val now = SystemClock.uptimeMillis()
+                // The reference app's pace: at most one request per 8 ms, never a sleep on the pen's thread.
+                if (!force && now - lastPresentMs < MIN_PRESENT_GAP_MS) return
+                val t0 = System.nanoTime()
+                val r = present(binary, dirty, false)
+                val took = System.nanoTime() - t0
+                presents++
+                presentNsSum += took
+                if (took > presentNsMax) presentNsMax = took
+                when (r) {
+                    Native.PRESENTED, Native.UNCHANGED -> {
+                        strokeBounds.union(dirty); dirty.setEmpty(); lastPresentMs = now
+                    }
+                    Native.BUSY -> busy++
+                    else -> {
+                        // Refused (gray pixels under the pen, or the driver said no): show it the gray way.
+                        if (fastFailed == 0) log.line("fast binary present refused: ${Native.lastError()}")
+                        fastFailed++
+                        if (gray != 0L) present(gray, dirty, false)
+                        strokeBounds.union(dirty); dirty.setEmpty(); lastPresentMs = now
+                    }
+                }
+            }
+        }
+    }
+
+    private fun finishStroke(done: StrokeStats, attempt: Int) {
+        if (ink == Ink.FAST) {
+            showInk(true)
+            // A busy queue at pen-up: try again shortly, off the input path.
+            if (!dirty.isEmpty && attempt < 60) { postDelayed({ finishStroke(done, attempt + 1) }, 8); return }
+        } else showInk(true)
+        var note = done.summary() + " ink=$ink"
+        if (ink == Ink.FAST) {
+            note += " presents=$presents busy=$busy refused=$fastFailed leftover=${!dirty.isEmpty} " +
+                "present_us[avg/max]=${if (presents > 0) presentNsSum / presents / 1000 else 0}/${presentNsMax / 1000}"
+            if (settle && gray != 0L && !strokeBounds.isEmpty) {
+                val r = present(gray, strokeBounds, true)
+                note += " settle(mode7 ${strokeBounds.toShortString()})=${result(r)}"
+            }
+        }
+        log.line(note)
+        log.flush()
+    }
+
+    companion object {
+        private const val INK_WIDTH = 4
+        private const val MIN_PRESENT_GAP_MS = 8L
+    }
+}

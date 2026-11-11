@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(grimprobe C)
+set(FE ${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/fasteink/core)
+add_library(grimprobe SHARED probe_jni.c ${FE}/src/fasteink.c ${FE}/src/ebc_driver.c ${FE}/src/rotate.c)
+target_include_directories(grimprobe PRIVATE ${FE}/include)
+target_compile_options(grimprobe PRIVATE -O2 -Wall -Wextra -Werror)
+target_link_libraries(grimprobe jnigraphics log)

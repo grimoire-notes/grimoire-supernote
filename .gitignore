@@ -1,0 +1,17 @@
+# Build output and machine-local files
+.gradle/
+build/
+*/build/
+.cxx/
+*/.cxx/
+local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+.idea/
+*.iml
+.DS_Store
+target/
+# Probe results pulled from a device stay out of the repo unless reviewed first
+/probe-results/

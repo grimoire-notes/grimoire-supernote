@@ -1,0 +1,8 @@
+<resources>
+    <!-- Plain black on white, no action bar and no window animation: an e-ink panel shows every transition. -->
+    <style name="ProbeTheme" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowBackground">@android:color/white</item>
+        <item name="android:colorAccent">@android:color/black</item>
+    </style>
+</resources>
