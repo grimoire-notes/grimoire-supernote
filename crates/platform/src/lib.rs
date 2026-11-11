@@ -30,6 +30,8 @@ pub struct Config {
     pub firmware: String,
     /// A file both processes map for the screen (the shell's layer paints from it), if any.
     pub screen_file: Option<String>,
+    /// A file with the flash's timings, for tuning on the device (screen.rs), if any.
+    pub flash_file: Option<String>,
     /// Where the shell's records come from, and where the few words to the shell go.
     pub input_fd: i32,
     pub output_fd: i32,
@@ -67,6 +69,7 @@ pub fn configure(c: Config) {
         s.screen.dpi = if c.dpi > 0.0 { c.dpi } else { 300.0 };
         s.screen.firmware = c.firmware;
         s.screen.screen_file = c.screen_file;
+        s.screen.flash_file = c.flash_file;
         s.pens.fd = c.input_fd;
         s.pens.dpi = if c.dpi > 0.0 { c.dpi } else { 300.0 };
         s.pens.w = c.w.max(1) as f32;

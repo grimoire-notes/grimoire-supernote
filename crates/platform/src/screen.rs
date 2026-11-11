@@ -7,15 +7,17 @@
 //! |---|---|
 //! | Fast (live ink) | fast binary: the rect in black and white dots (an ordered dither) |
 //! | Ui | a gray update of what changed in the rect |
-//! | Clean | a flash of the rect (black, then white, through the fast mode), then the rect in gray |
+//! | Clean | a flash of the rect (black through the fast mode), then the rect in gray |
 //! | Full | the same over the whole screen |
 //!
 //! The flash is the panel's ghost remover. A gray update alone drives each pixel from what the
 //! driver believes it shows to its new gray and leaves the traces of earlier pictures (the owner's
 //! first report of them: "lots of bleed from previous elements"). Driving every pixel of the area
-//! to black and then to white wipes them, as a flashing refresh does on the core's other devices.
-//! The firmware's own full-refresh call showed nothing when an app made it, so the flash is built
-//! from the two update kinds that are known to work here.
+//! to black first makes the gray update that follows a full swing for each of them, which wipes the
+//! traces, as a flashing refresh does on the core's other devices. The firmware's own full-refresh
+//! call showed nothing when an app made it, so the flash is built from the two update kinds that
+//! are known to work here. Its first form (black, then white, 140 ms each) was "indeed too slow";
+//! the timings can be changed while the app runs (`flash_file`).
 //!
 //! Without it (an unknown layout, a firmware that refuses): the shell draws. Either way each
 //! present copies its rect into the screen both processes share, because the shell repaints from
@@ -35,9 +37,10 @@ static BAYER8: [u8; 64] = [
     15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21,
 ];
 
-/// How long one fill of the flash is left to finish before the next begins (ms). A guess to be
-/// tuned on the panel: long enough for the fast mode's short waveform at room temperature.
-const FLASH_HOLD_MS: i32 = 140;
+/// How long the flash's black fill is left before the picture goes over it, and its white fill
+/// (0: none), in ms. Guesses to be tuned on the panel.
+const FLASH_BLACK_MS: i32 = 80;
+const FLASH_WHITE_MS: i32 = 0;
 
 /// A gray as black or white for the fast mode, which takes nothing else: dots whose density keeps
 /// the gray's darkness, so a light pencil line is as dark while it is drawn as after the gray
@@ -108,6 +111,9 @@ pub(crate) struct Screen {
     pub dpi: f32,
     pub firmware: String,
     pub screen_file: Option<String>,
+    /// A file with the flash's two holds in ms, "black white" (0 leaves a fill out), read at each
+    /// flash so the timing can be tuned on the device without a restart. Absent: the defaults.
+    pub flash_file: Option<String>,
     open: bool,
     gray: Option<Session>,
     fast: Option<Session>,
@@ -236,14 +242,30 @@ impl Screen {
         }
     }
 
-    /// The ghost remover: every pixel of r to black, then to white, through the fast mode. Each
-    /// fill is given time to finish before the next one changes the same pixels (the driver reads
-    /// the pixels when it gets to the request, not when the request is made). The caller draws the
-    /// picture over it in gray. Nothing without the fast mode.
+    /// The flash's holds: (black, white) in ms, from the tuning file when there is one.
+    fn flash_holds(&self) -> (i32, i32) {
+        let read = self.flash_file.as_deref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| {
+            let mut n = t.split_whitespace().map(|v| v.parse::<i32>().ok());
+            Some((n.next()??, n.next()??))
+        });
+        match read {
+            Some((b, w)) if (0..=1000).contains(&b) && (0..=1000).contains(&w) => (b, w),
+            _ => (FLASH_BLACK_MS, FLASH_WHITE_MS),
+        }
+    }
+
+    /// The ghost remover: every pixel of r to black (and then to white, when that fill is on),
+    /// through the fast mode. A fill is given time to finish before the same pixels change again
+    /// (the driver reads the pixels when it gets to the request, not when the request is made).
+    /// The caller draws the picture over it in gray. Nothing without the fast mode.
     fn flash(&mut self, r: Rect) {
+        let (black_ms, white_ms) = self.flash_holds();
         let Some(fast) = self.fast.as_mut() else { return };
         let w = self.w as usize;
-        for shade in [0u8, 255u8] {
+        for (shade, hold) in [(0u8, black_ms), (255u8, white_ms)] {
+            if hold <= 0 {
+                continue;
+            }
             for row in r.y..r.y + r.h {
                 let at = (row as usize * w + r.x as usize) * 4;
                 for px in self.rgba[at..at + r.w as usize * 4].chunks_exact_mut(4) {
@@ -259,7 +281,7 @@ impl Screen {
                 sleep_ms(4);
                 tries += 1;
             }
-            sleep_ms(FLASH_HOLD_MS);
+            sleep_ms(hold);
         }
         self.flashes += 1;
     }

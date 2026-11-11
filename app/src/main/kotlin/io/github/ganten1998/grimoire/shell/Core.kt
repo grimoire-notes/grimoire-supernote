@@ -51,6 +51,8 @@ class Core(private val context: Context, private val listener: Listener) {
             env["GRIMOIRE_DPI"] = dpi.toString()
             env["GRIMOIRE_FIRMWARE"] = Build.DISPLAY
             env["GRIMOIRE_SCREEN_FILE"] = screenFile.path
+            // (tuning: "black white" in ms; absent, the program's own defaults)
+            env["GRIMOIRE_FLASH_FILE"] = File(context.filesDir, "flash-tune").path
             env["HOME"] = context.filesDir.path
             env["TMPDIR"] = context.cacheDir.path
             val locale = Locale.getDefault()

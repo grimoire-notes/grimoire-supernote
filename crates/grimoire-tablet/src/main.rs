@@ -10,6 +10,7 @@
 //! | GRIMOIRE_DPI | the panel's dots per inch (300 when absent) |
 //! | GRIMOIRE_FIRMWARE | the firmware's build name |
 //! | GRIMOIRE_SCREEN_FILE | a file the shell maps too, for the screen |
+//! | GRIMOIRE_FLASH_FILE | a file with the flash's two holds in ms, read at each flash (tuning) |
 
 use grimoire_platform::{configure, flush_log, Config, TABLET};
 
@@ -38,6 +39,7 @@ fn main() {
             dpi: var("GRIMOIRE_DPI").and_then(|v| v.parse().ok()).unwrap_or(300.0),
             firmware: var("GRIMOIRE_FIRMWARE").unwrap_or_default(),
             screen_file: var("GRIMOIRE_SCREEN_FILE"),
+            flash_file: var("GRIMOIRE_FLASH_FILE"),
             input_fd: 0,
             output_fd: 1,
         });
