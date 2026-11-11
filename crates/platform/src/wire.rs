@@ -45,10 +45,12 @@ pub const TOUCH_UP: u8 = 4;
 pub const TOUCH_CANCEL: u8 = 5;
 
 /// LIFE: the screen is no longer the user's (asleep, or another app in front), is the user's
-/// again, and the shell is going away.
+/// again, the shell is going away, and something of the system's was drawn over the app and is
+/// gone (the panel wants the app's picture again, cleanly).
 pub const LIFE_PAUSE: u8 = 0;
 pub const LIFE_RESUME: u8 = 1;
 pub const LIFE_QUIT: u8 = 2;
+pub const LIFE_EXPOSED: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Pen {

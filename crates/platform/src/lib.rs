@@ -201,7 +201,16 @@ impl Platform for Tablet {
         }
     }
     fn input_poll(&self, ev: &mut InEvent, timeout_ms: i32) -> i32 {
-        with(|s| s.pens.poll(ev, timeout_ms))
+        with(|s| {
+            let got = s.pens.poll(ev, timeout_ms);
+            if s.pens.exposed {
+                s.pens.exposed = false;
+                if !s.pens.away {
+                    s.screen.repaint();
+                }
+            }
+            got
+        })
     }
     fn input_watch_fd(&self, fd: i32) {
         with(|s| s.pens.watch_fd = fd);

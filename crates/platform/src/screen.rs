@@ -39,8 +39,10 @@ static BAYER8: [u8; 64] = [
 
 /// How long the flash's black fill is left before the picture goes over it, and its white fill
 /// (0: none), in ms. Guesses to be tuned on the panel.
-const FLASH_BLACK_MS: i32 = 80;
+const FLASH_BLACK_MS: i32 = 130;
 const FLASH_WHITE_MS: i32 = 0;
+/// The least a fill waits, however small its area.
+const FLASH_FLOOR_MS: i32 = 20;
 
 /// A gray as black or white for the fast mode, which takes nothing else: dots whose density keeps
 /// the gray's darkness, so a light pencil line is as dark while it is drawn as after the gray
@@ -260,6 +262,12 @@ impl Screen {
     /// The caller draws the picture over it in gray. Nothing without the fast mode.
     fn flash(&mut self, r: Rect) {
         let (black_ms, white_ms) = self.flash_holds();
+        // The holds are a whole screen's. The driver takes a fill in proportion to its area (at 80 ms
+        // a whole screen was only partly black when the picture went over it: "it refreshes in
+        // segments"), so a smaller area waits its share, and never less than a floor.
+        let share = (r.w as i64 * r.h as i64 * 1000 / (self.w as i64 * self.h as i64).max(1)) as i32;
+        let scaled = |full: i32| if full <= 0 { 0 } else { (FLASH_FLOOR_MS + full * share / 1000).min(full.max(FLASH_FLOOR_MS)) };
+        let (black_ms, white_ms) = (scaled(black_ms), scaled(white_ms));
         let Some(fast) = self.fast.as_mut() else { return };
         let w = self.w as usize;
         for (shade, hold) in [(0u8, black_ms), (255u8, white_ms)] {
@@ -284,6 +292,30 @@ impl Screen {
             sleep_ms(hold);
         }
         self.flashes += 1;
+    }
+
+    /// The whole picture again, with a flash, from the copy both processes share: after something
+    /// of the system's was drawn over the app and left its traces. Nothing without that copy.
+    pub(crate) fn repaint(&mut self) {
+        if !self.open || self.gray.is_none() || self.shared.is_none() {
+            return;
+        }
+        let whole = Rect { x: 0, y: 0, w: self.w, h: self.h };
+        self.flash(whole);
+        let n = self.w as usize * self.h as usize;
+        if let Some(s) = self.shared.as_mut() {
+            let ink = s.bytes();
+            for i in 0..n {
+                let v = 255 - ink[i];
+                self.rgba[i * 4] = v;
+                self.rgba[i * 4 + 1] = v;
+                self.rgba[i * 4 + 2] = v;
+                self.rgba[i * 4 + 3] = 255;
+            }
+        }
+        if let Some(gray) = self.gray.as_mut() {
+            let _ = gray.present(&self.rgba, 0, 0, self.w, self.h, true);
+        }
     }
 
     /// `away`: the panel is not the app's now (the system sleeps, or another app is in front).

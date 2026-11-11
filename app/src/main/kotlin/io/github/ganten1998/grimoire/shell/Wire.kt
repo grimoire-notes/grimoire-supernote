@@ -66,5 +66,6 @@ class Wire {
         const val LIFE_PAUSE = 0
         const val LIFE_RESUME = 1
         const val LIFE_QUIT = 2
+        const val LIFE_EXPOSED = 3
     }
 }

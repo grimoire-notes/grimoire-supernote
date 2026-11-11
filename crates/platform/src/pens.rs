@@ -31,6 +31,8 @@ pub(crate) struct Pens {
     touched: bool,
     /// the shell said the screen is not the app's now (asleep, or another app in front)
     pub away: bool,
+    /// the shell said the system drew over the app and is gone: the panel is owed a clean repaint
+    pub exposed: bool,
     pub battery: Battery,
     pub sample_hook: Option<fn(&mut InEvent)>,
     pub batch_hook: Option<fn()>,
@@ -53,6 +55,7 @@ impl Default for Pens {
             tpen: TgPen::default(),
             touched: false,
             away: false,
+            exposed: false,
             battery: Battery { percent: -1, charging: false },
             sample_hook: None,
             batch_hook: None,
@@ -232,6 +235,7 @@ impl Pens {
                 self.queue.push_back(self.event(InType::Wake, 0.0, 0.0, 0));
             }
             Record::Life(wire::LIFE_QUIT) => self.queue.push_back(self.event(InType::Quit, 0.0, 0.0, 0)),
+            Record::Life(wire::LIFE_EXPOSED) => self.exposed = true,
             Record::Battery { percent, charging } => self.battery = Battery { percent, charging },
             // (keys: the side strip's and a keyboard's, once their codes are mapped)
             Record::Key { .. } | Record::Life(_) | Record::Other(_) => {}

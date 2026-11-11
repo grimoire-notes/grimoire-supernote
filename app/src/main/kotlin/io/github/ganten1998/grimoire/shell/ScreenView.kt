@@ -27,6 +27,19 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
     private var firstY = 0f
     /** The touch under way became the system's (two fingers from the top): the core hears no more of it. */
     private var systems = false
+    /**
+     * The system drew over the app (its toolbar) since the core last had the whole panel: at the
+     * next pen or finger that is the app's, the core is asked for its picture again, cleanly.
+     */
+    private var covered = false
+
+    private fun uncover() {
+        if (!covered) return
+        covered = false
+        android.util.Log.i(Core.TAG, "shell: input is the app's again; asking the core for a clean picture")
+        wire.life(Wire.LIFE_EXPOSED)
+        sink(wire)
+    }
     private var mapped: MappedByteBuffer? = null
     private var ink: Bitmap? = null
     private val black = Paint().apply { color = Color.BLACK; isAntiAlias = false; isFilterBitmap = false }
@@ -103,6 +116,7 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
         if (isPen(e)) {
             when (action) {
                 MotionEvent.ACTION_DOWN -> {
+                    uncover()
                     // (the system ends a hover just before the tip lands: that is no leaving)
                     removeCallbacks(leave)
                     requestUnbufferedDispatch(e)
@@ -114,7 +128,11 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
             return true
         }
         when (action) {
-            MotionEvent.ACTION_DOWN -> { systems = false; firstY = e.y; touch(e, Wire.TOUCH_DOWN) }
+            MotionEvent.ACTION_DOWN -> {
+                android.util.Log.i(Core.TAG, "shell: finger down at ${e.x.toInt()},${e.y.toInt()}")
+                uncover()
+                systems = false; firstY = e.y; touch(e, Wire.TOUCH_DOWN)
+            }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 // The tablet's own toolbar comes with two fingers pulled down from the top. A second
                 // finger joining a touch that began in the top band (or landing there itself) is that
@@ -122,8 +140,11 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
                 // so its own two-finger gestures answer only below the band. One finger at the top is
                 // still the core's (its buttons are there).
                 val band = height * TOP_BAND
+                android.util.Log.i(Core.TAG, "shell: finger ${e.pointerCount} down at ${e.getX(e.actionIndex).toInt()}," +
+                    "${e.getY(e.actionIndex).toInt()} (the first at y ${firstY.toInt()}, the band ends at ${band.toInt()})")
                 if (!systems && (firstY < band || e.getY(e.actionIndex) < band)) {
                     systems = true
+                    covered = true
                     touch(e, Wire.TOUCH_CANCEL)
                     onSystemGesture()
                 } else if (!systems) touch(e, Wire.TOUCH_MORE)
@@ -131,7 +152,13 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
             MotionEvent.ACTION_MOVE -> if (!systems) touch(e, Wire.TOUCH_MOVE)
             MotionEvent.ACTION_POINTER_UP -> if (!systems) touch(e, Wire.TOUCH_LESS)
             MotionEvent.ACTION_UP -> { if (!systems) touch(e, Wire.TOUCH_UP); systems = false }
-            MotionEvent.ACTION_CANCEL -> { if (!systems) touch(e, Wire.TOUCH_CANCEL); systems = false }
+            MotionEvent.ACTION_CANCEL -> {
+                // The system took the fingers away: its own gesture (the toolbar), or the pen coming near.
+                android.util.Log.i(Core.TAG, "shell: the system cancelled a touch of ${e.pointerCount} finger(s) at y ${e.y.toInt()}")
+                if (!systems) touch(e, Wire.TOUCH_CANCEL)
+                if (e.pointerCount >= 2) { covered = true; onSystemGesture() }
+                systems = false
+            }
         }
         return true
     }
@@ -140,6 +167,7 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
         if (!isPen(e)) return true
         when (e.actionMasked) {
             MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                uncover()
                 removeCallbacks(leave)
                 pen(e, Wire.PEN_HOVER)
             }
