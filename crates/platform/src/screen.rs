@@ -7,8 +7,15 @@
 //! |---|---|
 //! | Fast (live ink) | fast binary: the rect in black and white dots (an ordered dither) |
 //! | Ui | a gray update of what changed in the rect |
-//! | Clean | a flash of the rect (black through the fast mode), then the rect in gray |
-//! | Full | the whole screen in gray, and a word to the shell, which has the firmware flash it |
+//! | Clean | a gray update of the whole rect, changed or not |
+//! | Full | nothing here: a word to the shell, which has the firmware flash the whole picture |
+//!
+//! One rule above the table, learned on the panel: **never two updates of the same pixels in
+//! flight.** The driver does not copy an update's pixels when the update is asked for; it reads
+//! them when it gets to it. Pixels changed again before then come out as a mix of both pictures,
+//! in bands ("oddly segmented"), and the mix stays ("marks that don't go away") because this side
+//! believes the newer picture is up. So nothing here shows a passing state (no black blink before
+//! a picture), and while the firmware flashes a full picture nothing is sent at all.
 //!
 //! The flash is the panel's ghost remover. A gray update alone drives each pixel from what the
 //! driver believes it shows to its new gray and leaves the traces of earlier pictures (the owner's
@@ -19,10 +26,12 @@
 //! are known to work here. Its first form (black, then white, 140 ms each) was "indeed too slow";
 //! the timings can be changed while the app runs (`flash_file`).
 //!
-//! A full refresh is the firmware's own instead. Its display manager has a call that makes the
-//! next frame the system draws go out as one full flashing refresh (it sets a flag; with no frame
-//! after it nothing happens, which is why the call alone "showed nothing"). So for Full the picture
-//! goes out in gray here, and the shell makes that call and redraws its layer once ("refresh").
+//! A full refresh is the firmware's own. Its display manager has a call that makes the next
+//! frame the system draws go out as one full flashing refresh (it sets a flag; with no frame after
+//! it nothing happens, which is why the call alone "showed nothing"). So for Full the picture is
+//! only put into the shared screen, and the shell makes that call and redraws its layer once
+//! ("refresh"). Until that flash has had its time, what the core draws is held here and shown
+//! after it. The blink described above is kept in the code, off (its holds are 0), for trials.
 //!
 //! Without it (an unknown layout, a firmware that refuses): the shell draws. Either way each
 //! present copies its rect into the screen both processes share, because the shell repaints from
@@ -44,8 +53,11 @@ static BAYER8: [u8; 64] = [
 
 /// How long the flash's black fill is left before the picture goes over it, and its white fill
 /// (0: none), in ms. Guesses to be tuned on the panel.
-const FLASH_BLACK_MS: i32 = 130;
+const FLASH_BLACK_MS: i32 = 0;
 const FLASH_WHITE_MS: i32 = 0;
+/// How long the firmware's full flash is given before anything is sent through the driver again
+/// (ms): the time for the system to compose the frame and for the panel's full waveform. A guess.
+const FULL_QUIET_MS: u32 = 600;
 /// The least a fill waits, however small its area.
 const FLASH_FLOOR_MS: i32 = 20;
 
@@ -132,6 +144,10 @@ pub(crate) struct Screen {
     /// fast binary damage the driver's queue did not take yet
     owed_fast: Rect,
     flashes: u32,
+    /// the firmware is flashing a full picture until then (now_ms, 0 for not): nothing is sent
+    quiet_until: u32,
+    /// what the core drew meanwhile (already in `rgba` as gray), to send when the quiet ends
+    held: Rect,
     presents: u32,
     failed: u32,
 }
@@ -299,9 +315,50 @@ impl Screen {
         self.flashes += 1;
     }
 
-    /// The whole picture again in gray, from the copy both processes share: after something of the
-    /// system's was drawn over the app and left its traces. True when it went out (the caller then
-    /// asks the shell for the firmware's flash). Nothing without that copy.
+    /// The firmware's flash is under way: nothing may go to the driver.
+    fn quiet(&self) -> bool {
+        self.quiet_until != 0 && (now_ms().wrapping_sub(self.quiet_until) as i32) < 0
+    }
+
+    /// The whole picture (in `rgba`, as gray) is about to be put on the panel by the firmware's
+    /// flash: the sessions are opened again on it, so what they believe is shown is that picture,
+    /// and the quiet begins.
+    fn hand_to_firmware(&mut self) {
+        let had_fast = self.fast.is_some();
+        self.gray = None;
+        self.fast = None;
+        match Session::open(Mode::Gray, &self.firmware, self.x, self.y, &self.rgba, self.w, self.h) {
+            Ok(s) => self.gray = Some(s),
+            Err(e) => qlog_str(&format!("display: the gray session did not open again ({e}); the shell draws from here on")),
+        }
+        if had_fast && self.gray.is_some() {
+            self.fast = Session::open(Mode::FastBinary, &self.firmware, self.x, self.y, &self.rgba, self.w, self.h).ok();
+        }
+        self.owed_fast = RECT_EMPTY;
+        self.held = RECT_EMPTY;
+        self.quiet_until = now_ms().wrapping_add(FULL_QUIET_MS) | 1;
+    }
+
+    /// Sends what was held back during the firmware's flash, once it is over. Called at every
+    /// round of the loop and before each present.
+    pub(crate) fn commit(&mut self) {
+        if self.quiet_until == 0 || self.quiet() {
+            return;
+        }
+        self.quiet_until = 0;
+        let r = self.held;
+        self.held = RECT_EMPTY;
+        if rect_is_empty(r) {
+            return;
+        }
+        if let Some(gray) = self.gray.as_mut() {
+            let _ = gray.present(&self.rgba, r.x, r.y, r.x + r.w, r.y + r.h, false);
+        }
+    }
+
+    /// The whole picture again, from the copy both processes share: after something of the
+    /// system's was drawn over the app and left its traces. True when the firmware should flash
+    /// it (the caller says so to the shell). Nothing without that copy.
     pub(crate) fn repaint(&mut self) -> bool {
         if !self.open || self.gray.is_none() || self.shared.is_none() {
             return false;
@@ -317,9 +374,7 @@ impl Screen {
                 self.rgba[i * 4 + 3] = 255;
             }
         }
-        if let Some(gray) = self.gray.as_mut() {
-            let _ = gray.present(&self.rgba, 0, 0, self.w, self.h, true);
-        }
+        self.hand_to_firmware();
         true
     }
 
@@ -344,6 +399,20 @@ impl Screen {
             self.stage(screen, r, false);
             self.presents += 1;
             return if mode == RefreshMode::Full { Word::Refresh } else { Word::Damage(r) };
+        }
+        if mode == RefreshMode::Full {
+            // The firmware's flash shows the whole picture: nothing of it goes through the driver.
+            self.stage(screen, whole, false);
+            self.hand_to_firmware();
+            self.presents += 1;
+            return Word::Refresh;
+        }
+        self.commit();
+        if self.quiet() {
+            // The flash is under way: keep this for after it (as gray, whatever mode was asked).
+            self.stage(screen, r, false);
+            self.held = rect_union(self.held, r);
+            return Word::None;
         }
         let fast = mode == RefreshMode::Fast && self.fast.is_some();
         if fast {
@@ -397,11 +466,7 @@ impl Screen {
                 }
             }
         }
-        if mode == RefreshMode::Full {
-            Word::Refresh
-        } else {
-            Word::None
-        }
+        Word::None
     }
 }
 

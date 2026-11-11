@@ -202,6 +202,7 @@ impl Platform for Tablet {
     }
     fn input_poll(&self, ev: &mut InEvent, timeout_ms: i32) -> i32 {
         let (got, repainted, fd) = with(|s| {
+            s.screen.commit();
             let got = s.pens.poll(ev, timeout_ms);
             let mut repainted = false;
             if s.pens.exposed {
