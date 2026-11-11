@@ -107,7 +107,8 @@ class ProbeActivity : Activity() {
             button("Settle: on") { b -> pad.settle = !pad.settle; b.text = "Settle: " + onOff(pad.settle)
                 log.line("gray settle at pen-up ${onOff(pad.settle)}") },
             button("Clear pad") { log.line(pad.clear()) },
-            button("Show log") { },
+            button("Prewarm: off") { b -> pad.prewarm = !pad.prewarm; b.text = "Prewarm: " + onOff(pad.prewarm)
+                log.line("prewarm at hover ${onOff(pad.prewarm)}") },
         ))
         addView(row(
             button("Gray ramp: driver") { log.line(pad.grayRampDriver()) },

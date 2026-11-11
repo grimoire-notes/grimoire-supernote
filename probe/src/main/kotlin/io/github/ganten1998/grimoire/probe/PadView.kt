@@ -30,6 +30,8 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
     var logSamples = false
     var unbuffered = true
     var settle = true
+    /** A tiny forced update when the pen starts to hover, so the panel is awake before the tip lands. */
+    var prewarm = false
     /** False draws plain white instead of the bitmap: what survives on the panel is the driver's. */
     var showBitmap = true
         set(value) { field = value; invalidate() }
@@ -61,6 +63,7 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
     private var fastFailed = 0
     private var presentNsMax = 0L
     private var presentNsSum = 0L
+    private var firstPresentNs = -1L
     private var strokeNumber = 0
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -200,7 +203,7 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
             if (unbuffered) requestUnbufferedDispatch(e)
             strokeNumber++
             stroke = StrokeStats("stroke $strokeNumber")
-            presents = 0; busy = 0; fastFailed = 0; presentNsMax = 0; presentNsSum = 0
+            presents = 0; busy = 0; fastFailed = 0; presentNsMax = 0; presentNsSum = 0; firstPresentNs = -1
             dirty.setEmpty(); strokeBounds.setEmpty()
             lastX = e.x; lastY = e.y
         }
@@ -243,6 +246,14 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
             MotionEvent.ACTION_HOVER_ENTER -> {
                 hover = StrokeStats("hover")
                 log.line("EV " + Events.describe(e))
+                if (prewarm && ink == Ink.FAST && binary != 0L && bitmap.width > 4 && bitmap.height > 4) {
+                    // Two white pixels in the far corner, sent although unchanged: nothing to see, but the
+                    // driver has to wake the panel for it.
+                    val corner = Rect(bitmap.width - 2, bitmap.height - 2, bitmap.width, bitmap.height)
+                    val t0 = System.nanoTime()
+                    val r = present(binary, corner, true)
+                    log.line("prewarm at hover: ${result(r)} took_us=${(System.nanoTime() - t0) / 1000}")
+                }
             }
             MotionEvent.ACTION_HOVER_EXIT -> log.line("EV " + Events.describe(e))
             else -> if (logSamples) log.quiet("EV " + Events.describe(e))
@@ -295,6 +306,7 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
                 val t0 = System.nanoTime()
                 val r = present(binary, dirty, false)
                 val took = System.nanoTime() - t0
+                if (presents == 0) firstPresentNs = took
                 presents++
                 presentNsSum += took
                 if (took > presentNsMax) presentNsMax = took
@@ -324,7 +336,7 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
         var note = done.summary() + " ink=$ink"
         if (ink == Ink.FAST) {
             note += " presents=$presents busy=$busy refused=$fastFailed leftover=${!dirty.isEmpty} " +
-                "present_us[avg/max]=${if (presents > 0) presentNsSum / presents / 1000 else 0}/${presentNsMax / 1000}"
+                "present_us[first/avg/max]=${firstPresentNs / 1000}/${if (presents > 0) presentNsSum / presents / 1000 else 0}/${presentNsMax / 1000}"
             if (settle && gray != 0L && !strokeBounds.isEmpty) {
                 val r = present(gray, strokeBounds, true)
                 note += " settle(mode7 ${strokeBounds.toShortString()})=${result(r)}"
