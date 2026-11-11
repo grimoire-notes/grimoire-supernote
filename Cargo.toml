@@ -1,7 +1,7 @@
 # The port's Rust side. Built for the tablet with cargo-ndk (tools/build-native.sh).
 [workspace]
 resolver = "2"
-members = ["crates/fasteink-sys", "crates/inkchild"]
+members = ["crates/fasteink-sys", "crates/inkchild", "crates/platform", "crates/grimoire-tablet"]
 
 [workspace.package]
 edition = "2021"
@@ -9,7 +9,17 @@ rust-version = "1.97"
 license = "GPL-3.0-or-later"
 publish = false
 
+# The core's own profiles (its Cargo.toml's are ignored for a dependency): overflow checks in the
+# dev profile so a wraparound the core must keep is written on purpose, and its release settings.
+[profile.dev]
+opt-level = 1
+overflow-checks = true
+
 [profile.release]
 opt-level = 2
 panic = "abort"
 strip = true
+lto = true
+codegen-units = 1
+debug = false
+incremental = false

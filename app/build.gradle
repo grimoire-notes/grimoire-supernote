@@ -1,0 +1,27 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+// The shell: a thin screen around Grimoire's own program (crates/grimoire-tablet), which
+// tools/build-native.sh builds and puts in src/main/jniLibs as libgrimoire.so.
+android {
+    namespace 'io.github.ganten1998.grimoire.shell'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'io.github.ganten1998.grimoire'
+        // The tablet runs Android 11 (API 30).
+        minSdk 30
+        targetSdk 34
+        versionCode 1
+        versionName '0.1-dev'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+    // The program is started from the library folder, so the libraries must be unpacked there.
+    packaging { jniLibs { useLegacyPackaging = true } }
+    lint { abortOnError false; checkReleaseBuilds false }
+}

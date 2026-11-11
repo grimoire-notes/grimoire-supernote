@@ -7,3 +7,4 @@ dependencyResolutionManagement {
 }
 rootProject.name = 'grimoire-supernote'
 include ':probe'
+include ':app'

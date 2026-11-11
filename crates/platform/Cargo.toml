@@ -1,0 +1,15 @@
+# The tablet's platform for Grimoire's core: the e-ink presenter on one side, the shell's input
+# stream on the other. It implements the core's platform::Platform (the external-platform build).
+[package]
+name = "grimoire-platform"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# The core, never a copy: a checkout beside this repo (README, "The core").
+grimoire = { path = "../../core/rust", features = ["external-platform"] }
+fasteink-sys = { path = "../fasteink-sys" }
+libc = "0.2"

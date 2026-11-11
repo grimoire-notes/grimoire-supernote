@@ -4,16 +4,43 @@ The Supernote port of Grimoire, on the library model: this repo holds the Androi
 e-ink presenter and the Android platform code, and takes Grimoire's Rust core as a dependency.
 The core is never copied in here.
 
-Status: Phase 0 (probes on the device). Nothing here is released, and this repo stays private
-and local until the owner says otherwise.
+Status: Phase 1 (the first build that runs Grimoire itself). Nothing here is released, and this
+repo stays private and local until the owner says otherwise.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `probe/` | The Phase 0 probe app: reads device facts, records what the pen delivers, and can draw test patterns and ink through the e-ink driver. Every action past reading waits for a tap. |
+| `app/` | The shell: a thin Kotlin app. It starts Grimoire's program, forwards pen, touch and lifecycle to it, and repaints its screen when the system asks. |
+| `crates/grimoire-tablet/` | Grimoire's program for the tablet: the core's main loop on the tablet's platform, as its own native executable (packaged as `libgrimoire.so`). |
+| `crates/platform/` | The tablet's platform: the core's `platform::Platform` implemented with the e-ink presenter (`screen.rs`) and the shell's input stream (`pens.rs`, `wire.rs`). |
+| `crates/fasteink-sys/` | The vendored e-ink core compiled and bound for Rust. |
+| `crates/inkchild/` | The probe's child program (pipe-fed ink, with timings). |
+| `probe/` | The Phase 0 probe app. Every action past reading waits for a tap. See `docs/PROBES.md`. |
 | `third_party/fasteink/` | The vendored MIT e-ink region-update core (plain C), unchanged. See `VENDORED.md` there. |
+| `core` | Not in the repo: a link to the Grimoire core checkout this builds against (below). |
 | `docs/` | Notes for this repo. |
+
+## The core
+
+Grimoire's core is a dependency, never a copy. Until its platform seam is merged upstream, this repo
+builds against a local checkout of the seam branch through a link:
+
+```
+ln -s ~/Library/Caches/grimoire-seam core     # the core checkout, on its platform-seam branch
+```
+
+`crates/platform` and `crates/grimoire-tablet` depend on `core/rust` with the core's
+`external-platform` feature. After the merge the link becomes a git dependency or a submodule.
+
+## How it runs
+
+Two processes. The shell is the Android app the user starts; it has one full-screen view. The
+program (`libgrimoire.so`, started from the app's library folder) is Grimoire itself: it reads
+input records on its standard input, draws to the e-ink driver directly, says a few words on its
+standard output (`@ready`, `@damage`, `@refresh`) and logs on its standard error. Both map one file
+for the screen, so the shell can repaint Grimoire's picture whenever the system redraws. Without
+the driver (an unknown firmware) the program draws into that file only and the shell shows it.
 
 ## Building
 
@@ -22,7 +49,10 @@ Needs JDK 21, the Android SDK (platform 34, build-tools 34.0.0), NDK 27.3.137507
 ```
 export JAVA_HOME=/opt/homebrew/opt/openjdk@21
 export ANDROID_HOME=/opt/homebrew/share/android-commandlinetools
+tools/build-native.sh                   # the Rust programs, into the apps' jniLibs (needs rustc 1.97.1, cargo-ndk)
+./gradlew :app:assembleDebug            # app/build/outputs/apk/debug/app-debug.apk (Grimoire)
 ./gradlew :probe:assembleDebug          # probe/build/outputs/apk/debug/probe-debug.apk
+cargo test -p grimoire-platform         # the platform's host tests (wire format, pen and touch)
 third_party/fasteink/scripts/test_core.sh   # the e-ink core's desktop checks, no device
 ```
 

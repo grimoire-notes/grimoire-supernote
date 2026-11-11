@@ -1,0 +1,17 @@
+# Grimoire for the tablet: the core with the tablet's platform, as its own native program. The
+# shell app starts it from its library folder and talks to it over its standard streams.
+[package]
+name = "grimoire-tablet"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "grimoire-tablet"
+path = "src/main.rs"
+
+[dependencies]
+grimoire = { path = "../../core/rust", features = ["external-platform"] }
+grimoire-platform = { path = "../platform" }

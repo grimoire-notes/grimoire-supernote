@@ -1,0 +1,70 @@
+package io.github.ganten1998.grimoire.shell
+
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * What the shell sends the core: the writer's half of crates/platform/src/wire.rs, which has the
+ * format. A record is a 4-byte header (u16 kind, u16 payload length, little-endian) and a payload.
+ */
+class Wire {
+    val buffer: ByteBuffer = ByteBuffer.allocate(1 shl 16).order(ByteOrder.LITTLE_ENDIAN)
+
+    val isEmpty: Boolean get() = buffer.position() == 0
+    fun room(bytes: Int): Boolean = buffer.remaining() >= bytes
+    fun clear() { buffer.clear() }
+
+    fun pen(action: Int, eraser: Boolean, buttons: Int, x: Float, y: Float, pressure: Float, tiltX: Float,
+            tiltY: Float, timeNs: Long) {
+        buffer.putShort(PEN).putShort(32)
+        buffer.put(action.toByte()).put(if (eraser) 1 else 0).put(buttons.toByte()).put(0)
+        buffer.putFloat(x).putFloat(y).putFloat(pressure).putFloat(tiltX).putFloat(tiltY).putLong(timeNs)
+    }
+
+    /** The header and the fixed part of a touch record; `finger` follows `count` times. */
+    fun touch(action: Int, count: Int, index: Int, timeNs: Long) {
+        buffer.putShort(TOUCH).putShort((12 + count * 20).toShort())
+        buffer.put(action.toByte()).put(count.toByte()).put(index.toByte()).put(0).putLong(timeNs)
+    }
+    fun finger(id: Int, x: Float, y: Float, major: Float, pressure: Float) {
+        buffer.putInt(id).putFloat(x).putFloat(y).putFloat(major).putFloat(pressure)
+    }
+
+    fun key(down: Boolean, code: Int, scan: Int, timeNs: Long) {
+        buffer.putShort(KEY).putShort(20)
+        buffer.put(if (down) 0 else 1).put(0).putShort(0).putInt(code).putInt(scan).putLong(timeNs)
+    }
+
+    fun life(what: Int) { buffer.putShort(LIFE).putShort(1).put(what.toByte()) }
+
+    fun battery(percent: Int, charging: Boolean) {
+        buffer.putShort(BATTERY).putShort(2).put(percent.toByte()).put(if (charging) 1 else 0)
+    }
+
+    companion object {
+        const val PEN: Short = 1
+        const val TOUCH: Short = 2
+        const val KEY: Short = 3
+        const val LIFE: Short = 4
+        const val BATTERY: Short = 5
+
+        const val PEN_DOWN = 0
+        const val PEN_MOVE = 1
+        const val PEN_UP = 2
+        const val PEN_HOVER = 3
+        const val PEN_LEAVE = 4
+        const val BUTTON_FIRST = 1
+        const val BUTTON_SECOND = 2
+
+        const val TOUCH_DOWN = 0
+        const val TOUCH_MOVE = 1
+        const val TOUCH_MORE = 2
+        const val TOUCH_LESS = 3
+        const val TOUCH_UP = 4
+        const val TOUCH_CANCEL = 5
+
+        const val LIFE_PAUSE = 0
+        const val LIFE_RESUME = 1
+        const val LIFE_QUIT = 2
+    }
+}
