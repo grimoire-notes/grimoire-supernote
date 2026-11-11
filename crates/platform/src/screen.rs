@@ -5,7 +5,7 @@
 //!
 //! | the core asks | the panel gets |
 //! |---|---|
-//! | Fast (live ink) | fast binary: every pixel of the rect as black or white |
+//! | Fast (live ink) | fast binary: the rect in black and white dots (an ordered dither) |
 //! | Ui | a gray update of what changed in the rect |
 //! | Clean | a gray update of the whole rect, changed or not |
 //! | Full | the same over the whole screen, and a word to the shell to refresh the panel |
@@ -18,6 +18,28 @@
 use fasteink_sys::{Mode, Presented, Session};
 use grimoire::prelude::*;
 use grimoire::util::qlog_str;
+
+/// The 8x8 ordered dither's thresholds: the core's own table for live ink on a 1-bit refresh
+/// (fbpack.rs), so a stroke being drawn looks here as it does on the core's other devices.
+static BAYER8: [u8; 64] = [
+    0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26,
+    12, 44, 4, 36, 14, 46, 6, 38, 60, 28, 52, 20, 62, 30, 54, 22,
+    3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25,
+    15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21,
+];
+
+/// A gray as black or white for the fast mode, which takes nothing else: dots whose density keeps
+/// the gray's darkness, so a light pencil line is as dark while it is drawn as after the gray
+/// update that follows the stroke. (A plain cut at mid-gray made light ink vanish until then.)
+#[inline]
+fn live_dot(v: u8, x: i32, y: i32) -> u8 {
+    let threshold = BAYER8[(((y & 7) << 3) | (x & 7)) as usize] as i32 * 4 + 2;
+    if v as i32 > threshold {
+        255
+    } else {
+        0
+    }
+}
 
 /// The screen both processes map: one byte a pixel, row after row, as ink (255 black, 0 white),
 /// which is what the shell's layer draws with.
@@ -174,8 +196,8 @@ impl Screen {
         self.presents == 0 && self.failed >= 5
     }
 
-    /// Copies r of `screen` into the session's RGBA (as gray, or as black and white for the fast
-    /// mode) and into the shared screen (always as gray).
+    /// Copies r of `screen` into the session's RGBA (as gray, or as black and white dots for the
+    /// fast mode) and into the shared screen (always as gray).
     fn stage(&mut self, screen: &Canvas, r: Rect, binary: bool) {
         let (w, invert) = (self.w as usize, self.invert);
         let mut shared = self.shared.as_mut().map(|s| s.bytes());
@@ -186,7 +208,7 @@ impl Screen {
             let dst = &mut self.rgba[to * 4..(to + r.w as usize) * 4];
             for (i, &v) in src.iter().enumerate() {
                 let v = if invert { 255 - v } else { v };
-                let shown = if binary { if v < 128 { 0 } else { 255 } } else { v };
+                let shown = if binary { live_dot(v, r.x + i as i32, row) } else { v };
                 dst[i * 4] = shown;
                 dst[i * 4 + 1] = shown;
                 dst[i * 4 + 2] = shown;
@@ -274,5 +296,40 @@ impl Screen {
         } else {
             Word::None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How many of an 8x8 block's 64 pixels come out black for a gray.
+    fn black_of_64(v: u8) -> i32 {
+        let mut n = 0;
+        for y in 0..8 {
+            for x in 0..8 {
+                let d = live_dot(v, 40 + x, 16 + y);
+                assert!(d == 0 || d == 255, "the fast mode takes black and white only");
+                if d == 0 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn live_ink_keeps_its_darkness_in_dots() {
+        // black and white stay what they are
+        assert_eq!(black_of_64(0), 64);
+        assert_eq!(black_of_64(255), 0);
+        // a gray's share of black dots is its darkness, to within a dot or two
+        for v in [32u8, 64, 128, 160, 200, 230, 250] {
+            let want = (255 - v as i32) * 64 / 255;
+            let got = black_of_64(v);
+            assert!((got - want).abs() <= 2, "gray {v}: {got} black of 64, about {want} wanted");
+        }
+        // light pencil is still there (a cut at mid-gray showed none of it)
+        assert!(black_of_64(215) >= 8);
     }
 }
