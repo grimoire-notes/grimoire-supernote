@@ -21,8 +21,12 @@ import java.nio.channels.FileChannel
  * core's then. But a system redraw replaces the panel's gray pixels with this layer's content, so
  * what it paints must always be the core's latest picture.
  */
-class ScreenView(context: Context, private val sink: (Wire) -> Unit) : View(context) {
+class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val onSystemGesture: () -> Unit) : View(context) {
     private val wire = Wire()
+    /** Where the first finger of the touch under way landed. */
+    private var firstY = 0f
+    /** The touch under way became the system's (two fingers from the top): the core hears no more of it. */
+    private var systems = false
     private var mapped: MappedByteBuffer? = null
     private var ink: Bitmap? = null
     private val black = Paint().apply { color = Color.BLACK; isAntiAlias = false; isFilterBitmap = false }
@@ -110,12 +114,24 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit) : View(cont
             return true
         }
         when (action) {
-            MotionEvent.ACTION_DOWN -> touch(e, Wire.TOUCH_DOWN)
-            MotionEvent.ACTION_MOVE -> touch(e, Wire.TOUCH_MOVE)
-            MotionEvent.ACTION_POINTER_DOWN -> touch(e, Wire.TOUCH_MORE)
-            MotionEvent.ACTION_POINTER_UP -> touch(e, Wire.TOUCH_LESS)
-            MotionEvent.ACTION_UP -> touch(e, Wire.TOUCH_UP)
-            MotionEvent.ACTION_CANCEL -> touch(e, Wire.TOUCH_CANCEL)
+            MotionEvent.ACTION_DOWN -> { systems = false; firstY = e.y; touch(e, Wire.TOUCH_DOWN) }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                // The tablet's own toolbar comes with two fingers pulled down from the top. A second
+                // finger joining a touch that began in the top band (or landing there itself) is that
+                // gesture: the core's touch ends as a cancel and hears nothing until the fingers lift,
+                // so its own two-finger gestures answer only below the band. One finger at the top is
+                // still the core's (its buttons are there).
+                val band = height * TOP_BAND
+                if (!systems && (firstY < band || e.getY(e.actionIndex) < band)) {
+                    systems = true
+                    touch(e, Wire.TOUCH_CANCEL)
+                    onSystemGesture()
+                } else if (!systems) touch(e, Wire.TOUCH_MORE)
+            }
+            MotionEvent.ACTION_MOVE -> if (!systems) touch(e, Wire.TOUCH_MOVE)
+            MotionEvent.ACTION_POINTER_UP -> if (!systems) touch(e, Wire.TOUCH_LESS)
+            MotionEvent.ACTION_UP -> { if (!systems) touch(e, Wire.TOUCH_UP); systems = false }
+            MotionEvent.ACTION_CANCEL -> { if (!systems) touch(e, Wire.TOUCH_CANCEL); systems = false }
         }
         return true
     }
@@ -142,6 +158,11 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit) : View(cont
     private fun sendLeave() {
         wire.pen(Wire.PEN_LEAVE, leaveEraser, 0, leaveAt[0], leaveAt[1], 0f, 0f, 0f, System.nanoTime())
         sink(wire)
+    }
+
+    companion object {
+        /** The share of the screen's height, from the top, where a two-finger touch is the system's. */
+        const val TOP_BAND = 0.125f
     }
 
     /** A sample's time in nanoseconds, on the clock the system stamps input with. */

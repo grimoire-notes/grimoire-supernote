@@ -61,7 +61,11 @@ class ShellActivity : Activity(), Core.Listener {
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
         core = Core(this, this)
-        screen = ScreenView(this) { if (core.running) core.send(it) else it.clear() }
+        screen = ScreenView(this, { if (core.running) core.send(it) else it.clear() }) {
+            // The system's toolbar is on its way: what shows under it is this layer.
+            Log.i(Core.TAG, "shell: two fingers from the top (the system's gesture)")
+            syncLayer()
+        }
         frame = FrameLayout(this).apply { setBackgroundColor(Color.WHITE) }
         frame.addView(screen, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         setContentView(frame)
@@ -80,15 +84,23 @@ class ShellActivity : Activity(), Core.Listener {
         if (hasFocus) fullScreen()
         // Something of the system's is coming over the app or has just gone (its toolbar, a
         // dialog): what the panel shows under and after it is this layer, so make it current.
+        Log.i(Core.TAG, "shell: window focus $hasFocus")
         syncLayer()
     }
 
-    /** Redraws the shell's layer from the core's screen, now. */
+    /**
+     * Redraws the shell's layer from the core's screen, if the core has drawn since the last time.
+     * Only at the moments the layer is about to be shown (the system's toolbar, a focus change, a
+     * wake): a redraw of it is a second update of pixels the core already drew, which shows as a
+     * flicker of fresh ink, so it never happens just because the core drew.
+     */
     private fun syncLayer() {
-        screen.removeCallbacks(sync)
+        if (!behind) return
+        behind = false
         screen.invalidate()
     }
-    private val sync = Runnable { screen.invalidate() }
+    /** The core drew through the driver since the layer was last redrawn. */
+    private var behind = true
 
     override fun onResume() {
         super.onResume()
@@ -151,11 +163,8 @@ class ShellActivity : Activity(), Core.Listener {
     }
 
     override fun onChanged() {
-        // The core drew through the driver. Follow with this layer once it has been quiet for a
-        // while (never in the middle of writing: a redraw of this layer is a second, slower update
-        // of the same pixels).
-        screen.removeCallbacks(sync)
-        screen.postDelayed(sync, LAYER_QUIET_MS)
+        // The core drew through the driver: the layer is behind until it is next needed (syncLayer).
+        behind = true
     }
 
     override fun onExit(status: Int) {
@@ -200,11 +209,6 @@ class ShellActivity : Activity(), Core.Listener {
                 try { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) } catch (_: Throwable) { }
             }
         }
-    }
-
-    companion object {
-        /// How long the core's drawing must have been quiet before the shell's layer follows it.
-        private const val LAYER_QUIET_MS = 1500L
     }
 
     // ---- keys ---------------------------------------------------------------------------------------

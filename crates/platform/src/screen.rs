@@ -7,8 +7,15 @@
 //! |---|---|
 //! | Fast (live ink) | fast binary: the rect in black and white dots (an ordered dither) |
 //! | Ui | a gray update of what changed in the rect |
-//! | Clean | a gray update of the whole rect, changed or not |
-//! | Full | the same over the whole screen, and a word to the shell to refresh the panel |
+//! | Clean | a flash of the rect (black, then white, through the fast mode), then the rect in gray |
+//! | Full | the same over the whole screen |
+//!
+//! The flash is the panel's ghost remover. A gray update alone drives each pixel from what the
+//! driver believes it shows to its new gray and leaves the traces of earlier pictures (the owner's
+//! first report of them: "lots of bleed from previous elements"). Driving every pixel of the area
+//! to black and then to white wipes them, as a flashing refresh does on the core's other devices.
+//! The firmware's own full-refresh call showed nothing when an app made it, so the flash is built
+//! from the two update kinds that are known to work here.
 //!
 //! Without it (an unknown layout, a firmware that refuses): the shell draws. Either way each
 //! present copies its rect into the screen both processes share, because the shell repaints from
@@ -27,6 +34,10 @@ static BAYER8: [u8; 64] = [
     3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25,
     15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21,
 ];
+
+/// How long one fill of the flash is left to finish before the next begins (ms). A guess to be
+/// tuned on the panel: long enough for the fast mode's short waveform at room temperature.
+const FLASH_HOLD_MS: i32 = 140;
 
 /// A gray as black or white for the fast mode, which takes nothing else: dots whose density keeps
 /// the gray's darkness, so a light pencil line is as dark while it is drawn as after the gray
@@ -107,6 +118,7 @@ pub(crate) struct Screen {
     pen_mode: bool,
     /// fast binary damage the driver's queue did not take yet
     owed_fast: Rect,
+    flashes: u32,
     presents: u32,
     failed: u32,
 }
@@ -224,6 +236,34 @@ impl Screen {
         }
     }
 
+    /// The ghost remover: every pixel of r to black, then to white, through the fast mode. Each
+    /// fill is given time to finish before the next one changes the same pixels (the driver reads
+    /// the pixels when it gets to the request, not when the request is made). The caller draws the
+    /// picture over it in gray. Nothing without the fast mode.
+    fn flash(&mut self, r: Rect) {
+        let Some(fast) = self.fast.as_mut() else { return };
+        let w = self.w as usize;
+        for shade in [0u8, 255u8] {
+            for row in r.y..r.y + r.h {
+                let at = (row as usize * w + r.x as usize) * 4;
+                for px in self.rgba[at..at + r.w as usize * 4].chunks_exact_mut(4) {
+                    px[0] = shade;
+                    px[1] = shade;
+                    px[2] = shade;
+                    px[3] = 255;
+                }
+            }
+            let mut tries = 0;
+            // (forced: the session may believe the area already is this shade)
+            while matches!(fast.present(&self.rgba, r.x, r.y, r.x + r.w, r.y + r.h, true), Ok(Presented::Busy)) && tries < 25 {
+                sleep_ms(4);
+                tries += 1;
+            }
+            sleep_ms(FLASH_HOLD_MS);
+        }
+        self.flashes += 1;
+    }
+
     /// `away`: the panel is not the app's now (the system sleeps, or another app is in front).
     /// Nothing goes to the driver then, which would draw over whoever has the panel; the shared
     /// screen is still kept current, and the app repaints everything when it is back.
@@ -250,6 +290,9 @@ impl Screen {
         if fast {
             // what the queue refused last time goes with this one
             r = rect_intersect(rect_union(r, self.owed_fast), whole);
+        }
+        if matches!(mode, RefreshMode::Clean | RefreshMode::Full) {
+            self.flash(r);
         }
         self.stage(screen, r, fast);
         let (left, top, right, bottom) = (r.x, r.y, r.x + r.w, r.y + r.h);
