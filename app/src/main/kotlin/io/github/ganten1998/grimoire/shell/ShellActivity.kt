@@ -78,12 +78,23 @@ class ShellActivity : Activity(), Core.Listener {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) fullScreen()
+        // Something of the system's is coming over the app or has just gone (its toolbar, a
+        // dialog): what the panel shows under and after it is this layer, so make it current.
+        syncLayer()
     }
+
+    /** Redraws the shell's layer from the core's screen, now. */
+    private fun syncLayer() {
+        screen.removeCallbacks(sync)
+        screen.invalidate()
+    }
+    private val sync = Runnable { screen.invalidate() }
 
     override fun onResume() {
         super.onResume()
         if (!Environment.isExternalStorageManager()) { askForFiles(); return }
         clearNotice()
+        syncLayer()
         if (!started) {
             // (after the first layout: the program needs the view's place on the panel)
             screen.post { start() }
@@ -139,6 +150,14 @@ class ShellActivity : Activity(), Core.Listener {
         if (!driver) screen.invalidate()
     }
 
+    override fun onChanged() {
+        // The core drew through the driver. Follow with this layer once it has been quiet for a
+        // while (never in the middle of writing: a redraw of this layer is a second, slower update
+        // of the same pixels).
+        screen.removeCallbacks(sync)
+        screen.postDelayed(sync, LAYER_QUIET_MS)
+    }
+
     override fun onExit(status: Int) {
         started = false
         if (status == 0) { finish(); return }
@@ -181,6 +200,11 @@ class ShellActivity : Activity(), Core.Listener {
                 try { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) } catch (_: Throwable) { }
             }
         }
+    }
+
+    companion object {
+        /// How long the core's drawing must have been quiet before the shell's layer follows it.
+        private const val LAYER_QUIET_MS = 1500L
     }
 
     // ---- keys ---------------------------------------------------------------------------------------

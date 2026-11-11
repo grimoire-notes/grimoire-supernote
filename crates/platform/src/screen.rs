@@ -191,6 +191,10 @@ impl Screen {
     pub(crate) fn pen_mode(&self) -> bool {
         self.pen_mode
     }
+    /// The panel is drawn through the driver (the shell's layer is then only what a system redraw shows).
+    pub(crate) fn driver(&self) -> bool {
+        self.open && self.gray.is_some()
+    }
     /// True when the first refreshes all failed: nothing reaches the panel.
     pub(crate) fn broken(&self) -> bool {
         self.presents == 0 && self.failed >= 5

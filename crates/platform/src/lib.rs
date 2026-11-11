@@ -39,11 +39,19 @@ struct State {
     screen: screen::Screen,
     pens: pens::Pens,
     output_fd: i32,
+    /// when the shell was last told the panel changed (now_ms), 0 for never
+    told_changed: u32,
 }
 
 thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State { screen: screen::Screen::default(), pens: pens::Pens::default(), output_fd: -1 });
+    static STATE: RefCell<State> =
+        RefCell::new(State { screen: screen::Screen::default(), pens: pens::Pens::default(), output_fd: -1, told_changed: 0 });
 }
+
+/// The shell is told that the panel changed at most this often (ms). It brings its own layer up
+/// to date some time after the last such word (wire.rs has no say here: these are the few words
+/// that go the other way).
+const CHANGED_EVERY_MS: u32 = 150;
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
@@ -60,6 +68,7 @@ pub fn configure(c: Config) {
         s.screen.firmware = c.firmware;
         s.screen.screen_file = c.screen_file;
         s.pens.fd = c.input_fd;
+        s.pens.dpi = if c.dpi > 0.0 { c.dpi } else { 300.0 };
         s.pens.w = c.w.max(1) as f32;
         s.pens.h = c.h.max(1) as f32;
         s.output_fd = c.output_fd;
@@ -102,7 +111,21 @@ impl Platform for Tablet {
         status
     }
     fn display_present(&self, screen: &Canvas, r: Rect, mode: RefreshMode) {
-        let (word, fd) = with(|s| (s.screen.present(screen, r, mode, s.pens.away), s.output_fd));
+        let (word, fd, changed) = with(|s| {
+            let away = s.pens.away;
+            let word = s.screen.present(screen, r, mode, away);
+            // Through the driver the shell sees nothing of this: say that the picture moved on, so
+            // its own layer can follow (a system redraw shows that layer, whatever it holds).
+            let now = now_ms();
+            let changed = s.screen.driver() && !away && (s.told_changed == 0 || now.wrapping_sub(s.told_changed) >= CHANGED_EVERY_MS);
+            if changed {
+                s.told_changed = now | 1;
+            }
+            (word, s.output_fd, changed)
+        });
+        if changed {
+            say(fd, "changed");
+        }
         match word {
             screen::Word::None => {}
             screen::Word::Damage(d) => say(fd, &format!("damage {} {} {} {}", d.x, d.y, d.w, d.h)),
@@ -204,7 +227,9 @@ impl Platform for Tablet {
             s.pens.batch_hook = batch;
         });
     }
-    fn input_touch_context(&self, _v: TgView) {}
+    fn input_touch_context(&self, v: TgView) {
+        with(|s| s.pens.set_view(v));
+    }
     fn input_touch_trace(&self, _path: Option<&str>) {}
     fn input_raw_pen(&self, _out: &mut LiveRawMap) -> bool {
         false

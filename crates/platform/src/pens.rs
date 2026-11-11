@@ -3,8 +3,9 @@
 //! The shell forwards what the system gives it, every pen sample with its own time. Here each
 //! becomes an InEvent in screen pixels, as the core's other platforms make them from their own
 //! devices. The pen is complete (contact, hover, pressure, tilt, eraser end, two buttons). Touch
-//! is one finger for now: a second finger ends the contact as the system's own cancel does, and
-//! two-finger gestures wait for the core's gesture module to be fed from here.
+//! goes through the core's own recognizer (touchgest.rs), as on its other devices: each touch
+//! record is a frame of the contacts down, and the recognizer answers with the one-finger stream,
+//! the two-finger sessions (pinch, pan) and the gestures (two fingers down opens the Graph).
 
 use crate::wire::{self, Record};
 use grimoire::prelude::*;
@@ -22,10 +23,12 @@ pub(crate) struct Pens {
     ended: bool,
     side: bool,
     side2: bool,
-    /// the finger the single touch follows, while one is down
-    finger: Option<i32>,
-    /// fingers were taken away from the single touch (a second came): nothing until all lift
-    touch_void: bool,
+    pub dpi: f32,
+    /// the core's touch recognizer, and the pen as it wants to know it
+    tg: TouchGest,
+    tpen: TgPen,
+    /// a touch record came in this read: the recognizer's clock needs no tick
+    touched: bool,
     /// the shell said the screen is not the app's now (asleep, or another app in front)
     pub away: bool,
     pub battery: Battery,
@@ -45,8 +48,10 @@ impl Default for Pens {
             ended: false,
             side: false,
             side2: false,
-            finger: None,
-            touch_void: false,
+            dpi: 300.0,
+            tg: TouchGest::default(),
+            tpen: TgPen::default(),
+            touched: false,
             away: false,
             battery: Battery { percent: -1, charging: false },
             sample_hook: None,
@@ -74,7 +79,24 @@ impl Pens {
                 libc::fcntl(self.fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
         }
+        touchgest_init(&mut self.tg, self.dpi);
+        touchgest_set_slots(&mut self.tg, 10);
         0
+    }
+
+    /// What the screen in front allows a touch (the core pushes it as it changes).
+    pub(crate) fn set_view(&mut self, v: TgView) {
+        touchgest_set_view(&mut self.tg, v);
+    }
+
+    /// The recognizer's events, in its order, read now.
+    fn push_out(&mut self, out: &TgOut) {
+        let now = now_ms();
+        for e in &out.ev[..out.n] {
+            let mut e = *e;
+            e.t_ms = now;
+            self.queue.push_back(e);
+        }
     }
 
     fn event(&self, type_: InType, x: f32, y: f32, t_ns: i64) -> InEvent {
@@ -83,6 +105,30 @@ impl Pens {
     }
 
     fn pen(&mut self, p: wire::Pen) {
+        let k_ms = kernel_times(p.t_ns).0;
+        let near = p.action != wire::PEN_LEAVE;
+        let touching = matches!(p.action, wire::PEN_DOWN | wire::PEN_MOVE);
+        if ((near && !self.tpen.prox) || (touching && !self.tpen.touching)) && touchgest_busy(&self.tg) {
+            // The pen arrived (or touched) while a finger, likely the palm, was down: that touch ends
+            // with the off-screen cancel, a pinch with its end, before the pen's own event. The pen
+            // always wins.
+            let mut out = TgOut::default();
+            touchgest_cancel(&mut self.tg, k_ms, &mut out);
+            self.push_out(&out);
+        }
+        self.tpen.prox = near;
+        self.tpen.touching = touching;
+        if touching {
+            self.tpen.last = (p.x, p.y);
+        }
+        match p.action {
+            wire::PEN_HOVER => self.tpen.hover = Some((p.x, p.y, k_ms)),
+            wire::PEN_LEAVE => {
+                self.tpen.left_ms = now_ms();
+                self.tpen.hover = None;
+            }
+            _ => {}
+        }
         // A button's change is its own event, before the sample that carries the new state.
         let (first, second) = (p.buttons & wire::BUTTON_FIRST != 0, p.buttons & wire::BUTTON_SECOND != 0);
         for (now, held, value) in [(first, self.side, 0), (second, self.side2, 2)] {
@@ -120,52 +166,57 @@ impl Pens {
         self.queue.push_back(e);
     }
 
-    fn touch_cancel(&mut self, t_ns: i64) {
-        if self.finger.take().is_some() {
-            // (input.rs: the off-screen cancel, what it had pressed is let go and nothing is tapped)
-            let mut e = self.event(InType::TouchUp, -10000.0, -10000.0, t_ns);
-            e.value = TOUCH_F_CANCEL;
-            self.queue.push_back(e);
+    fn contact(&self, f: &wire::Finger) -> TgContact {
+        TgContact {
+            id: f.id,
+            slot: f.id,
+            x: f.x,
+            y: f.y,
+            nx: f.x / self.w,
+            ny: f.y / self.h,
+            // (the system scales the panel's 0..255 contact size up by about 12.5; the recognizer's
+            // numbers are the panel's)
+            major: (f.major / 12.55).round() as i32,
+            tool: 0,
+            pressure: (f.pressure.clamp(0.0, 1.0) * 255.0) as i32,
         }
     }
 
+    /// A touch record is a frame for the recognizer: the contacts still down, and the ones this
+    /// record lifts, with where they lifted.
     fn touch(&mut self, t: wire::Touch) {
-        match t.action {
-            wire::TOUCH_DOWN => {
-                self.touch_void = false;
-                if let Some(f) = t.fingers.first() {
-                    self.finger = Some(f.id);
-                    let e = self.event(InType::TouchDown, f.x, f.y, t.t_ns);
-                    self.queue.push_back(e);
+        let k_ms = kernel_times(t.t_ns).0;
+        self.touched = true;
+        let mut out = TgOut::default();
+        if t.action == wire::TOUCH_CANCEL {
+            // The system took the contacts away (its own palm rejection as the pen comes near):
+            // whatever was going on ends without a lift in its place, and nothing is down.
+            touchgest_cancel(&mut self.tg, k_ms, &mut out);
+            self.push_out(&out);
+            touchgest_frame(&mut self.tg, &TgFrame { k_ms, ..TgFrame::default() }, &TgPen::default(), &mut out);
+            self.push_out(&out);
+            return;
+        }
+        let mut frame = TgFrame { k_ms, ..TgFrame::default() };
+        for (i, f) in t.fingers.iter().enumerate() {
+            let c = self.contact(f);
+            let lifts = match t.action {
+                wire::TOUCH_UP => true,
+                wire::TOUCH_LESS => i == t.index as usize,
+                _ => false,
+            };
+            if lifts {
+                if frame.ended_n < TG_MAX {
+                    frame.ended[frame.ended_n] = c;
+                    frame.ended_n += 1;
                 }
-            }
-            wire::TOUCH_MOVE => {
-                if let Some(id) = self.finger {
-                    if let Some(f) = t.fingers.iter().find(|f| f.id == id) {
-                        let e = self.event(InType::TouchMove, f.x, f.y, t.t_ns);
-                        self.queue.push_back(e);
-                    }
-                }
-            }
-            wire::TOUCH_MORE | wire::TOUCH_LESS => {
-                // More than one finger: not the single touch's any more.
-                self.touch_cancel(t.t_ns);
-                self.touch_void = true;
-            }
-            wire::TOUCH_UP => {
-                if let Some(id) = self.finger.take() {
-                    if let Some(f) = t.fingers.iter().find(|f| f.id == id).or(t.fingers.first()) {
-                        let e = self.event(InType::TouchUp, f.x, f.y, t.t_ns);
-                        self.queue.push_back(e);
-                    }
-                }
-                self.touch_void = false;
-            }
-            _ => {
-                self.touch_cancel(t.t_ns);
-                self.touch_void = false;
+            } else if frame.n < TG_MAX {
+                frame.c[frame.n] = c;
+                frame.n += 1;
             }
         }
+        touchgest_frame(&mut self.tg, &frame, &self.tpen, &mut out);
+        self.push_out(&out);
     }
 
     fn take(&mut self, record: Record) {
@@ -222,6 +273,14 @@ impl Pens {
             self.take(record);
         }
         self.buf.drain(..at);
+        // Fingers held still send nothing: what only time decides (a tap's last lift, a lone
+        // finger's wait for its partner) is decided by the recognizer's tick.
+        if !self.touched && touchgest_busy(&self.tg) {
+            let mut out = TgOut::default();
+            touchgest_tick(&mut self.tg, now_ms(), &mut out);
+            self.push_out(&out);
+        }
+        self.touched = false;
         if let Some(batch) = self.batch_hook {
             batch();
         }
@@ -236,7 +295,8 @@ impl Pens {
             let n = if self.watch_fd >= 0 { 2 } else { 1 };
             // SAFETY: poll reads and writes the n entries of the array we own.
             let ready = unsafe { libc::poll(fds.as_mut_ptr(), n as libc::nfds_t, timeout_ms) };
-            if ready > 0 && fds[0].revents != 0 {
+            if (ready > 0 && fds[0].revents != 0) || touchgest_busy(&self.tg) {
+                // (with a finger down and nothing new, the read is only the recognizer's tick)
                 self.read();
             }
         } else if self.queue.is_empty() && self.ended && timeout_ms != 0 {
@@ -254,8 +314,10 @@ impl Pens {
 
     /// After a wake: contacts from before the sleep never get their lift, so none is kept.
     pub(crate) fn reset(&mut self) {
-        self.finger = None;
-        self.touch_void = false;
+        let mut out = TgOut::default();
+        touchgest_cancel(&mut self.tg, now_ms(), &mut out);
+        touchgest_frame(&mut self.tg, &TgFrame { k_ms: now_ms(), ..TgFrame::default() }, &TgPen::default(), &mut out);
+        self.tpen = TgPen::default();
     }
 
     pub(crate) fn close(&mut self) {
@@ -346,14 +408,21 @@ mod tests {
             touch(wire::TOUCH_DOWN, vec![f(4, 300.0)]),
             touch(wire::TOUCH_MORE, vec![f(4, 300.0), f(5, 900.0)]),
             touch(wire::TOUCH_MOVE, vec![f(4, 310.0), f(5, 910.0)]),
+            touch(wire::TOUCH_LESS, vec![f(4, 310.0), f(5, 910.0)]),
             touch(wire::TOUCH_UP, vec![f(5, 910.0)]),
         ]);
         let ev = drain(&mut p);
         let types: Vec<InType> = ev.iter().map(|e| e.type_).collect();
-        assert_eq!(types, vec![InType::TouchDown, InType::TouchMove, InType::TouchUp, InType::TouchDown, InType::TouchUp]);
-        assert_eq!((ev[2].x, ev[2].value), (130.0, 0));
-        // the second finger's arrival: the off-screen cancel
-        assert!(touch_cancelled(&ev[4]) && ev[4].x == -10000.0);
+        // one finger: the stream as it always was (a lift that comes with a last place is a move
+        // there, then the lift)
+        assert_eq!(types[..4], [InType::TouchDown, InType::TouchMove, InType::TouchMove, InType::TouchUp], "{types:?}");
+        assert_eq!((ev[1].x, ev[3].x, ev[3].value), (120.0, 130.0, 0));
+        // a second finger: the first one's stream ends with the off-screen cancel, and the core's
+        // recognizer opens a two-finger session and closes it when the fingers lift
+        assert_eq!(types[4..7], [InType::TouchDown, InType::TouchUp, InType::PinchBegin], "{types:?}");
+        assert!(touch_cancelled(&ev[5]) && ev[5].x == -10000.0);
+        assert!(types.contains(&InType::PinchEnd), "{types:?}");
+        assert!(!types[7..].contains(&InType::TouchDown), "{types:?}");
         // SAFETY: closing the two descriptors this test made.
         unsafe { libc::close(r); libc::close(w); }
     }

@@ -25,6 +25,8 @@ class Core(private val context: Context, private val listener: Listener) {
         fun onDamage(r: Rect)
         /** The whole panel should be refreshed. */
         fun onRefresh()
+        /** The core drew on the panel through the driver: the shell's layer is behind. */
+        fun onChanged()
         /** The program ended, with its exit status. */
         fun onExit(status: Int)
     }
@@ -82,6 +84,7 @@ class Core(private val context: Context, private val listener: Listener) {
                             main.post { listener.onDamage(r) }
                         }
                         "refresh" -> main.post { listener.onRefresh() }
+                        "changed" -> main.post { listener.onChanged() }
                     }
                 } catch (_: Throwable) { Log.w(TAG, "a word not understood: $line") }
             }
