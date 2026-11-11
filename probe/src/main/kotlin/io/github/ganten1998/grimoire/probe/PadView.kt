@@ -24,13 +24,18 @@ import kotlin.math.min
  * Nothing reaches the driver unless the owner picked a driver mode or tapped a driver button.
  */
 class PadView(context: Context, private val log: ProbeLog) : View(context) {
-    enum class Ink { OFF, ANDROID, FAST }
+    /** CHILD: a separate native program draws the line from samples sent to it over a pipe. */
+    enum class Ink { OFF, ANDROID, FAST, CHILD }
 
     var ink = Ink.OFF
     var logSamples = false
     var unbuffered = true
     var settle = true
-    /** A tiny forced update when the pen starts to hover, so the panel is awake before the tip lands. */
+    /**
+     * Keep-warm: a tiny forced update every 150 ms while the pen hovers, so the panel is awake when
+     * the tip lands. (Build 0.3 sent one at the start of a hover only; that is the moment the pen
+     * lifts, too early to help the next stroke.)
+     */
     var prewarm = false
     /** False draws plain white instead of the bitmap: what survives on the panel is the driver's. */
     var showBitmap = true
@@ -64,6 +69,15 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
     private var presentNsMax = 0L
     private var presentNsSum = 0L
     private var firstPresentNs = -1L
+    private var slowestAt = 0
+    private var lastWarmMs = 0L
+    private var warmCount = 0
+    private var warmMaxUs = 0L
+    private var newestSampleNs = 0L
+    private val agesUs = ArrayList<Long>()
+    private var child: Process? = null
+    private var childIn: java.io.OutputStream? = null
+    private val record = java.nio.ByteBuffer.allocate(24 * 64).order(java.nio.ByteOrder.LITTLE_ENDIAN)
     private var strokeNumber = 0
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -179,9 +193,73 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
         return "binary erase (driver mode 9) ${r.toShortString()}: ${result(present(binary, r, true))}"
     }
 
+    // ---- the child process ----------------------------------------------------------------
+
+    /** Starts the child program over the pad's rectangle; its lines come back into the log. */
+    fun startChild(): Boolean {
+        stopChild()
+        closeSessions()
+        val d = display ?: return false
+        if (d.rotation != Surface.ROTATION_0) { log.line("child: display rotation is ${d.rotation}, expected 0"); return false }
+        val at = IntArray(2); getLocationOnScreen(at)
+        val program = java.io.File(context.applicationInfo.nativeLibraryDir, "libinkchild.so")
+        return try {
+            val p = ProcessBuilder(program.path, at[0].toString(), at[1].toString(), bitmap.width.toString(),
+                bitmap.height.toString(), Build.DISPLAY).redirectErrorStream(true).start()
+            child = p
+            childIn = p.outputStream
+            Thread({
+                try { p.inputStream.bufferedReader().forEachLine { log.line(it); log.flush() } } catch (_: Throwable) { }
+                log.line("child: output closed, exit code ${try { p.waitFor() } catch (_: Throwable) { -1 }}"); log.flush()
+            }, "inkchild-output").start()
+            log.line("child: started ${program.name} for ${bitmap.width}x${bitmap.height} at (${at[0]},${at[1]})")
+            true
+        } catch (t: Throwable) {
+            log.line("child: start FAILED: ${t.javaClass.simpleName}: ${t.message}")
+            child = null; childIn = null
+            false
+        }
+    }
+
+    fun stopChild() {
+        val p = child ?: return
+        try { writeRecord(5, 0f, 0f, 0f, 0L, true); flushRecords() } catch (_: Throwable) { }
+        try { childIn?.close() } catch (_: Throwable) { }
+        child = null; childIn = null
+        // It leaves by itself when its input closes; make sure of it a little later.
+        postDelayed({ try { p.destroy() } catch (_: Throwable) { } }, 500)
+    }
+
+    private fun writeRecord(kind: Int, x: Float, y: Float, pressure: Float, timeNs: Long, last: Boolean) {
+        if (record.remaining() < 24) flushRecords()
+        record.putInt(if (last) kind or 0x100 else kind).putFloat(x).putFloat(y).putFloat(pressure).putLong(timeNs)
+    }
+
+    private fun flushRecords() {
+        val out = childIn ?: run { record.clear(); return }
+        try { out.write(record.array(), 0, record.position()); out.flush() }
+        catch (t: Throwable) { log.line("child: write failed: ${t.message}"); childIn = null }
+        record.clear()
+    }
+
+    /** One input event's samples to the child, in one write. */
+    private fun sendToChild(e: MotionEvent) {
+        val action = e.actionMasked
+        val kind = when (action) {
+            MotionEvent.ACTION_DOWN -> 1
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 3
+            else -> 2
+        }
+        for (h in 0 until e.historySize)
+            writeRecord(2, e.getHistoricalX(h), e.getHistoricalY(h), e.getHistoricalPressure(h), Events.timeNs(e, h), false)
+        writeRecord(kind, e.x, e.y, e.pressure, Events.timeNs(e, -1), true)
+        flushRecords()
+    }
+
     /** White everywhere: through each open session first, then through Android. */
     fun clear(): String {
         bitmap.eraseColor(Color.WHITE)
+        if (child != null) { writeRecord(4, 0f, 0f, 0f, 0L, true); flushRecords() }
         val all = Rect(0, 0, bitmap.width, bitmap.height)
         var note = "clear:"
         if (binary != 0L) note += " mode9=" + result(present(binary, all, true))
@@ -204,6 +282,7 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
             strokeNumber++
             stroke = StrokeStats("stroke $strokeNumber")
             presents = 0; busy = 0; fastFailed = 0; presentNsMax = 0; presentNsSum = 0; firstPresentNs = -1
+            agesUs.clear(); slowestAt = 0
             dirty.setEmpty(); strokeBounds.setEmpty()
             lastX = e.x; lastY = e.y
         }
@@ -215,6 +294,8 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
         if (s != null) {
             s.event(e)
             val pen = isPen(e)
+            if (pen && ink == Ink.CHILD) sendToChild(e)
+            newestSampleNs = Events.timeNs(e, -1)
             for (h in 0 until e.historySize) {
                 val t = Events.timeNs(e, h)
                 val p = e.getHistoricalPressure(h)
@@ -246,14 +327,6 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
             MotionEvent.ACTION_HOVER_ENTER -> {
                 hover = StrokeStats("hover")
                 log.line("EV " + Events.describe(e))
-                if (prewarm && ink == Ink.FAST && binary != 0L && bitmap.width > 4 && bitmap.height > 4) {
-                    // Two white pixels in the far corner, sent although unchanged: nothing to see, but the
-                    // driver has to wake the panel for it.
-                    val corner = Rect(bitmap.width - 2, bitmap.height - 2, bitmap.width, bitmap.height)
-                    val t0 = System.nanoTime()
-                    val r = present(binary, corner, true)
-                    log.line("prewarm at hover: ${result(r)} took_us=${(System.nanoTime() - t0) / 1000}")
-                }
             }
             MotionEvent.ACTION_HOVER_EXIT -> log.line("EV " + Events.describe(e))
             else -> if (logSamples) log.quiet("EV " + Events.describe(e))
@@ -268,10 +341,33 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
             h.sample(Events.timeNs(e, -1), e.pressure, e.getAxisValue(MotionEvent.AXIS_TILT),
                 e.getAxisValue(MotionEvent.AXIS_ORIENTATION), e.getAxisValue(MotionEvent.AXIS_DISTANCE))
         }
+        if (e.actionMasked == MotionEvent.ACTION_HOVER_EXIT) {
+            if (warmCount > 0) log.line("keep-warm during this hover: updates=$warmCount max_us=$warmMaxUs")
+            warmCount = 0; warmMaxUs = 0
+        } else keepWarm()
         if (e.actionMasked == MotionEvent.ACTION_HOVER_EXIT && h != null) {
             log.line(h.summary()); hover = null; log.flush()
         }
         return true
+    }
+
+    /** Two white pixels in the pad's far corner, sent although unchanged: nothing to see. */
+    private fun keepWarm() {
+        if (!prewarm) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastWarmMs < WARM_GAP_MS) return
+        lastWarmMs = now
+        if (ink == Ink.FAST && binary != 0L && bitmap.width > 4 && bitmap.height > 4) {
+            val corner = Rect(bitmap.width - 2, bitmap.height - 2, bitmap.width, bitmap.height)
+            val t0 = System.nanoTime()
+            present(binary, corner, true)
+            val took = (System.nanoTime() - t0) / 1000
+            warmCount++
+            if (took > warmMaxUs) warmMaxUs = took
+        } else if (ink == Ink.CHILD && child != null) {
+            writeRecord(6, 0f, 0f, 0f, 0L, true); flushRecords()
+            warmCount++
+        }
     }
 
     override fun onGenericMotionEvent(e: MotionEvent): Boolean {
@@ -283,7 +379,7 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
     // ---- ink ------------------------------------------------------------------------------
 
     private fun inkTo(x: Float, y: Float) {
-        if (ink == Ink.OFF) { lastX = x; lastY = y; return }
+        if (ink == Ink.OFF || ink == Ink.CHILD) { lastX = x; lastY = y; return }
         if (x == lastX && y == lastY) canvas.drawPoint(x, y, inkPaint)
         else canvas.drawLine(lastX, lastY, x, y, inkPaint)
         val m = INK_WIDTH / 2 + 2
@@ -297,7 +393,7 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
         if (dirty.isEmpty) return
         if (!dirty.intersect(0, 0, bitmap.width, bitmap.height)) { dirty.setEmpty(); return }
         when (ink) {
-            Ink.OFF -> dirty.setEmpty()
+            Ink.OFF, Ink.CHILD -> dirty.setEmpty()
             Ink.ANDROID -> { strokeBounds.union(dirty); dirty.setEmpty(); invalidate() }
             Ink.FAST -> {
                 val now = SystemClock.uptimeMillis()
@@ -309,9 +405,11 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
                 if (presents == 0) firstPresentNs = took
                 presents++
                 presentNsSum += took
-                if (took > presentNsMax) presentNsMax = took
+                if (took > presentNsMax) { presentNsMax = took; slowestAt = presents }
                 when (r) {
                     Native.PRESENTED, Native.UNCHANGED -> {
+                        // How old the newest sample in this request is now that the driver has it.
+                        agesUs.add((System.nanoTime() - newestSampleNs) / 1000)
                         strokeBounds.union(dirty); dirty.setEmpty(); lastPresentMs = now
                     }
                     Native.BUSY -> busy++
@@ -336,7 +434,10 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
         var note = done.summary() + " ink=$ink"
         if (ink == Ink.FAST) {
             note += " presents=$presents busy=$busy refused=$fastFailed leftover=${!dirty.isEmpty} " +
-                "present_us[first/avg/max]=${firstPresentNs / 1000}/${if (presents > 0) presentNsSum / presents / 1000 else 0}/${presentNsMax / 1000}"
+                "present_us[first/avg/max]=${firstPresentNs / 1000}/${if (presents > 0) presentNsSum / presents / 1000 else 0}/${presentNsMax / 1000} slowest=#$slowestAt"
+            agesUs.sort()
+            if (agesUs.isNotEmpty()) note += " age_at_present_us[min/med/p95/max]=${agesUs[0]}/${agesUs[agesUs.size / 2]}/" +
+                "${agesUs[(agesUs.size * 95 / 100).coerceAtMost(agesUs.size - 1)]}/${agesUs[agesUs.size - 1]}"
             if (settle && gray != 0L && !strokeBounds.isEmpty) {
                 val r = present(gray, strokeBounds, true)
                 note += " settle(mode7 ${strokeBounds.toShortString()})=${result(r)}"
@@ -349,5 +450,6 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
     companion object {
         private const val INK_WIDTH = 4
         private const val MIN_PRESENT_GAP_MS = 8L
+        private const val WARM_GAP_MS = 150L
     }
 }

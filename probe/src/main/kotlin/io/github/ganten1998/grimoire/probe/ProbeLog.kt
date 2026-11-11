@@ -17,7 +17,7 @@ class ProbeLog(context: Context) {
     private val recent = ArrayDeque<String>()
 
     /** A headline: the file, logcat and the on-screen tail. */
-    fun line(text: String) {
+    @Synchronized fun line(text: String) {
         for (part in text.split('\n')) {
             Log.i(TAG, part)
             writer.write(part); writer.newLine()
@@ -27,11 +27,11 @@ class ProbeLog(context: Context) {
     }
 
     /** Detail (per-sample dumps, method lists): the file only. */
-    fun quiet(text: String) { writer.write(text); writer.newLine() }
+    @Synchronized fun quiet(text: String) { writer.write(text); writer.newLine() }
 
-    fun flush() { try { writer.flush() } catch (_: Exception) { } }
+    @Synchronized fun flush() { try { writer.flush() } catch (_: Exception) { } }
 
-    fun tail(lines: Int): String = recent.toList().takeLast(lines).joinToString("\n")
+    @Synchronized fun tail(lines: Int): String = recent.toList().takeLast(lines).joinToString("\n")
 
     companion object {
         const val TAG = "GrimProbe"

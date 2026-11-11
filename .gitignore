@@ -15,3 +15,6 @@ local.properties
 target/
 # Probe results pulled from a device stay out of the repo unless reviewed first
 /probe-results/
+
+# Built by tools/build-native.sh
+probe/src/main/jniLibs/

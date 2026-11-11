@@ -1,0 +1,14 @@
+# The probe's child process: a separate native program that draws the pen's line through the
+# e-ink driver from samples the app sends it over a pipe. It tests the shape the port plans for
+# the core itself (its own process beside the screen code), and measures what the pipe costs.
+[package]
+name = "inkchild"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+fasteink-sys = { path = "../fasteink-sys" }
+libc = "0.2"

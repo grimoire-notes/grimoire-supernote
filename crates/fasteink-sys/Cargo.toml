@@ -1,0 +1,16 @@
+# The vendored e-ink region-update core (third_party/fasteink, MIT), compiled and bound for Rust.
+[package]
+name = "fasteink-sys"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+build = "build.rs"
+links = "fasteink"
+
+[dependencies]
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"

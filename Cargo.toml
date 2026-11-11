@@ -1,0 +1,15 @@
+# The port's Rust side. Built for the tablet with cargo-ndk (tools/build-native.sh).
+[workspace]
+resolver = "2"
+members = ["crates/fasteink-sys", "crates/inkchild"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.97"
+license = "GPL-3.0-or-later"
+publish = false
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+strip = true

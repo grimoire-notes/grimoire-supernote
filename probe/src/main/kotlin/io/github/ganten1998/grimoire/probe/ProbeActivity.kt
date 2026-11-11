@@ -107,8 +107,8 @@ class ProbeActivity : Activity() {
             button("Settle: on") { b -> pad.settle = !pad.settle; b.text = "Settle: " + onOff(pad.settle)
                 log.line("gray settle at pen-up ${onOff(pad.settle)}") },
             button("Clear pad") { log.line(pad.clear()) },
-            button("Prewarm: off") { b -> pad.prewarm = !pad.prewarm; b.text = "Prewarm: " + onOff(pad.prewarm)
-                log.line("prewarm at hover ${onOff(pad.prewarm)}") },
+            button("Keep warm: off") { b -> pad.prewarm = !pad.prewarm; b.text = "Keep warm: " + onOff(pad.prewarm)
+                log.line("keep-warm while hovering ${onOff(pad.prewarm)}") },
         ))
         addView(row(
             button("Gray ramp: driver") { log.line(pad.grayRampDriver()) },
@@ -141,10 +141,16 @@ class ProbeActivity : Activity() {
     private fun show() { status.text = log.tail(STATUS_LINES) }
 
     private fun nextInk() {
-        val next = when (pad.ink) {
+        var next = when (pad.ink) {
             PadView.Ink.OFF -> PadView.Ink.ANDROID
             PadView.Ink.ANDROID -> PadView.Ink.FAST
-            PadView.Ink.FAST -> PadView.Ink.OFF
+            PadView.Ink.FAST -> PadView.Ink.CHILD
+            PadView.Ink.CHILD -> PadView.Ink.OFF
+        }
+        if (pad.ink == PadView.Ink.CHILD) pad.stopChild()
+        if (next == PadView.Ink.CHILD && !pad.startChild()) {
+            log.line("child ink unavailable; ink is off")
+            next = PadView.Ink.OFF
         }
         if (next == PadView.Ink.FAST) {
             // Fast ink needs both sessions: binary while the pen moves, gray for the settle and as its fallback.
@@ -326,7 +332,8 @@ class ProbeActivity : Activity() {
     override fun onPause() {
         // Another screen may take the panel now: leave no driver session behind.
         pad.closeSessions()
-        if (pad.ink == PadView.Ink.FAST) pad.ink = PadView.Ink.OFF
+        pad.stopChild()
+        if (pad.ink == PadView.Ink.FAST || pad.ink == PadView.Ink.CHILD) pad.ink = PadView.Ink.OFF
         life("onPause (sessions closed)")
         super.onPause()
     }
