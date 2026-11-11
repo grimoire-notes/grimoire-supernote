@@ -40,6 +40,29 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
         wire.life(Wire.LIFE_EXPOSED)
         sink(wire)
     }
+
+    /**
+     * The window lost the focus to something of the system's (its toolbar comes with a finger at
+     * the very top edge, and takes the focus a tenth of a second later, without a lift or a cancel
+     * for that finger): the finger is not the app's any more.
+     */
+    fun systemTookOver() {
+        if (fingerDown) {
+            fingerDown = false
+            systems = false
+            wire.touch(Wire.TOUCH_CANCEL, 0, 0, System.nanoTime())
+            sink(wire)
+        }
+    }
+
+    /** The system's window is gone again: the panel is owed the app's picture, cleanly. */
+    fun systemGaveBack() {
+        android.util.Log.i(Core.TAG, "shell: the focus is back; asking the core for a clean picture")
+        covered = false
+        wire.life(Wire.LIFE_EXPOSED)
+        sink(wire)
+    }
+    private var fingerDown = false
     private var mapped: MappedByteBuffer? = null
     private var ink: Bitmap? = null
     private val black = Paint().apply { color = Color.BLACK; isAntiAlias = false; isFilterBitmap = false }
@@ -131,7 +154,7 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
             MotionEvent.ACTION_DOWN -> {
                 android.util.Log.i(Core.TAG, "shell: finger down at ${e.x.toInt()},${e.y.toInt()}")
                 uncover()
-                systems = false; firstY = e.y; touch(e, Wire.TOUCH_DOWN)
+                systems = false; firstY = e.y; fingerDown = true; touch(e, Wire.TOUCH_DOWN)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 // The tablet's own toolbar comes with two fingers pulled down from the top. A second
@@ -149,15 +172,15 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
                     onSystemGesture()
                 } else if (!systems) touch(e, Wire.TOUCH_MORE)
             }
-            MotionEvent.ACTION_MOVE -> if (!systems) touch(e, Wire.TOUCH_MOVE)
-            MotionEvent.ACTION_POINTER_UP -> if (!systems) touch(e, Wire.TOUCH_LESS)
-            MotionEvent.ACTION_UP -> { if (!systems) touch(e, Wire.TOUCH_UP); systems = false }
+            MotionEvent.ACTION_MOVE -> if (!systems && fingerDown) touch(e, Wire.TOUCH_MOVE)
+            MotionEvent.ACTION_POINTER_UP -> if (!systems && fingerDown) touch(e, Wire.TOUCH_LESS)
+            MotionEvent.ACTION_UP -> { if (!systems && fingerDown) touch(e, Wire.TOUCH_UP); systems = false; fingerDown = false }
             MotionEvent.ACTION_CANCEL -> {
                 // The system took the fingers away: its own gesture (the toolbar), or the pen coming near.
                 android.util.Log.i(Core.TAG, "shell: the system cancelled a touch of ${e.pointerCount} finger(s) at y ${e.y.toInt()}")
-                if (!systems) touch(e, Wire.TOUCH_CANCEL)
+                if (!systems && fingerDown) touch(e, Wire.TOUCH_CANCEL)
                 if (e.pointerCount >= 2) { covered = true; onSystemGesture() }
-                systems = false
+                systems = false; fingerDown = false
             }
         }
         return true

@@ -85,8 +85,19 @@ class ShellActivity : Activity(), Core.Listener {
         // Something of the system's is coming over the app or has just gone (its toolbar, a
         // dialog): what the panel shows under and after it is this layer, so make it current.
         Log.i(Core.TAG, "shell: window focus $hasFocus")
-        syncLayer()
+        if (!hasFocus) {
+            // (the tablet's toolbar: the finger that pulled it is the system's now)
+            screen.systemTookOver()
+            syncLayer()
+            lostFocus = true
+        } else if (lostFocus && core.running) {
+            // The system's window is gone and has left its traces: the whole picture again, with
+            // the firmware's flash (the core's platform answers with "refresh").
+            lostFocus = false
+            screen.systemGaveBack()
+        } else syncLayer()
     }
+    private var lostFocus = false
 
     /**
      * Redraws the shell's layer from the core's screen, if the core has drawn since the last time.
