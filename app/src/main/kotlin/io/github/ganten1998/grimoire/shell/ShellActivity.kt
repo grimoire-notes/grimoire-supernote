@@ -159,8 +159,22 @@ class ShellActivity : Activity(), Core.Listener {
     }
 
     override fun onRefresh() {
-        if (!driver) screen.invalidate()
+        if (!driver) { screen.invalidate(); return }
+        // The core asked for a full refresh and has drawn the picture through the driver. The
+        // firmware's display manager can make the next frame the system draws a full flashing
+        // refresh: ask for that, then give it the frame (this layer, which is the same picture).
+        if (!flashedOnce) Log.i(Core.TAG, "shell: full refresh through the firmware (sendOneFullFrame, then one redraw)")
+        try {
+            val eink = getSystemService("eink")
+            eink?.javaClass?.getMethod("sendOneFullFrame")?.invoke(eink)
+        } catch (t: Throwable) {
+            if (!flashedOnce) Log.w(Core.TAG, "shell: the firmware's full refresh is not there: $t")
+        }
+        flashedOnce = true
+        behind = false
+        screen.invalidate()
     }
+    private var flashedOnce = false
 
     override fun onChanged() {
         // The core drew through the driver: the layer is behind until it is next needed (syncLayer).

@@ -8,7 +8,7 @@
 //! | Fast (live ink) | fast binary: the rect in black and white dots (an ordered dither) |
 //! | Ui | a gray update of what changed in the rect |
 //! | Clean | a flash of the rect (black through the fast mode), then the rect in gray |
-//! | Full | the same over the whole screen |
+//! | Full | the whole screen in gray, and a word to the shell, which has the firmware flash it |
 //!
 //! The flash is the panel's ghost remover. A gray update alone drives each pixel from what the
 //! driver believes it shows to its new gray and leaves the traces of earlier pictures (the owner's
@@ -18,6 +18,11 @@
 //! call showed nothing when an app made it, so the flash is built from the two update kinds that
 //! are known to work here. Its first form (black, then white, 140 ms each) was "indeed too slow";
 //! the timings can be changed while the app runs (`flash_file`).
+//!
+//! A full refresh is the firmware's own instead. Its display manager has a call that makes the
+//! next frame the system draws go out as one full flashing refresh (it sets a flag; with no frame
+//! after it nothing happens, which is why the call alone "showed nothing"). So for Full the picture
+//! goes out in gray here, and the shell makes that call and redraws its layer once ("refresh").
 //!
 //! Without it (an unknown layout, a firmware that refuses): the shell draws. Either way each
 //! present copies its rect into the screen both processes share, because the shell repaints from
@@ -294,14 +299,13 @@ impl Screen {
         self.flashes += 1;
     }
 
-    /// The whole picture again, with a flash, from the copy both processes share: after something
-    /// of the system's was drawn over the app and left its traces. Nothing without that copy.
-    pub(crate) fn repaint(&mut self) {
+    /// The whole picture again in gray, from the copy both processes share: after something of the
+    /// system's was drawn over the app and left its traces. True when it went out (the caller then
+    /// asks the shell for the firmware's flash). Nothing without that copy.
+    pub(crate) fn repaint(&mut self) -> bool {
         if !self.open || self.gray.is_none() || self.shared.is_none() {
-            return;
+            return false;
         }
-        let whole = Rect { x: 0, y: 0, w: self.w, h: self.h };
-        self.flash(whole);
         let n = self.w as usize * self.h as usize;
         if let Some(s) = self.shared.as_mut() {
             let ink = s.bytes();
@@ -316,6 +320,7 @@ impl Screen {
         if let Some(gray) = self.gray.as_mut() {
             let _ = gray.present(&self.rgba, 0, 0, self.w, self.h, true);
         }
+        true
     }
 
     /// `away`: the panel is not the app's now (the system sleeps, or another app is in front).
@@ -345,7 +350,7 @@ impl Screen {
             // what the queue refused last time goes with this one
             r = rect_intersect(rect_union(r, self.owed_fast), whole);
         }
-        if matches!(mode, RefreshMode::Clean | RefreshMode::Full) {
+        if mode == RefreshMode::Clean {
             self.flash(r);
         }
         self.stage(screen, r, fast);
