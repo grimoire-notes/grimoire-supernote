@@ -128,7 +128,7 @@ class ProbeActivity : Activity() {
             button("All-files access") { allFilesAccess() },
             button("Storage: write") { storageWrite() },
             button("Storage: delete") { storageDelete() },
-            button("Process probe") { processProbe() },
+            button("Driver matrix") { log.line(pad.matrix()) },
         ))
         addView(status, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         addView(View(this@ProbeActivity).apply { setBackgroundColor(Color.BLACK) },
@@ -273,7 +273,9 @@ class ProbeActivity : Activity() {
         try {
             val eink = getSystemService("eink") ?: run { log.line("full frame: no 'eink' service"); return }
             val r = eink.javaClass.getMethod("sendOneFullFrame").invoke(eink)
-            log.line("eink.sendOneFullFrame() returned $r")
+            // (the call only marks the next frame the system draws as a full one: give it that frame)
+            pad.redrawLayer()
+            log.line("eink.sendOneFullFrame() returned $r; the pad's layer was redrawn for it")
         } catch (t: Throwable) { log.line("eink.sendOneFullFrame() failed: $t cause=${t.cause}") }
     }
 

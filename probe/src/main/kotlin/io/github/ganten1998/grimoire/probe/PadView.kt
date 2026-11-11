@@ -193,6 +193,96 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
         return "binary erase (driver mode 9) ${r.toShortString()}: ${result(present(binary, r, true))}"
     }
 
+    // ---- the driver's rules, in ten squares ---------------------------------------------------
+
+    private fun cell(i: Int): Rect {
+        val col = i % 5
+        val row = i / 5
+        val left = 40 + col * 370
+        val top = 60 + row * 330
+        return Rect(left, top, left + 320, top + 200)
+    }
+
+    private fun fillCell(r: Rect, color: Int) {
+        fill.color = color
+        canvas.drawRect(r, fill)
+    }
+
+    private fun checkerCell(r: Rect) {
+        val w = r.width(); val h = r.height()
+        val px = IntArray(w * h) { i -> if (((i % w) + (i / w)) and 1 == 0) Color.BLACK else Color.WHITE }
+        bitmap.setPixels(px, 0, w, r.left, r.top, w, h)
+    }
+
+    private fun rampCell(r: Rect) {
+        val step = r.width() / 8
+        for (i in 0 until 8) {
+            val v = i * 36
+            fill.color = Color.rgb(v, v, v)
+            canvas.drawRect((r.left + i * step).toFloat(), r.top.toFloat(), (r.left + (i + 1) * step).toFloat(), r.bottom.toFloat(), fill)
+        }
+    }
+
+    /**
+     * Ten squares, each one sequence of two updates, to learn what the driver keeps and what
+     * erases it. "fast" is the fast binary update (driver mode 9), "gray" the gray one (mode 7).
+     * Top row: the second update 1.5 s after the first. Bottom row: at once, or a variant.
+     * The log has each step's answer; the panel has the truth, for a photo.
+     */
+    fun matrix(): String {
+        if (!openGray() || !openBinary()) return "matrix: the driver sessions did not open"
+        val names = listOf(
+            "A1 fast black, then gray white", "A2 fast black, then fast white", "A3 fast black, then gray ramp",
+            "A4 gray black, then gray white", "A5 fast dots, then gray mid",
+            "B1 fast black + gray white at once", "B2 fast black + fast white at once", "B3 gray black, then fast white",
+            "B4 gray black + gray white at once", "B5 fast black, left alone")
+        // A clean start: white through both, then the labels in gray.
+        bitmap.eraseColor(Color.WHITE)
+        val all = Rect(0, 0, bitmap.width, bitmap.height)
+        log.line("matrix: clear fast=${result(present(binary, all, true))} gray=${result(present(gray, all, true))}")
+        label.textSize = 24f
+        for (i in 0 until 10) { val r = cell(i); canvas.drawText(names[i], r.left.toFloat(), (r.bottom + 34).toFloat(), label) }
+        label.textSize = 30f
+        val labels = Rect(0, 0, bitmap.width, 760)
+        postDelayed({
+            log.line("matrix: labels gray=${result(present(gray, labels, true))}")
+        }, 700)
+        // First updates.
+        postDelayed({
+            val out = StringBuilder("matrix step 1:")
+            for (i in listOf(0, 1, 2, 9)) { val r = cell(i); fillCell(r, Color.BLACK); out.append(" ${names[i].take(2)}=${result(present(binary, r, true))}") }
+            run { val r = cell(3); fillCell(r, Color.BLACK); out.append(" A4=${result(present(gray, r, true))}") }
+            run { val r = cell(4); checkerCell(r); out.append(" A5=${result(present(binary, r, true))}") }
+            run { val r = cell(7); fillCell(r, Color.BLACK); out.append(" B3=${result(present(gray, r, true))}") }
+            // The "at once" squares: the second update straight after the first's call returns.
+            run { val r = cell(5); fillCell(r, Color.BLACK); val a = present(binary, r, true)
+                fillCell(r, Color.WHITE); val b = present(gray, r, true); out.append(" B1=${result(a)}/${result(b)}") }
+            run { val r = cell(6); fillCell(r, Color.BLACK); val a = present(binary, r, true)
+                fillCell(r, Color.WHITE); val b = present(binary, r, true); out.append(" B2=${result(a)}/${result(b)}") }
+            run { val r = cell(8); fillCell(r, Color.BLACK); val a = present(gray, r, true)
+                fillCell(r, Color.WHITE); val b = present(gray, r, true); out.append(" B4=${result(a)}/${result(b)}") }
+            log.line(out.toString()); log.flush()
+        }, 2200)
+        // Second updates, 1.5 s later.
+        postDelayed({
+            val out = StringBuilder("matrix step 2:")
+            run { val r = cell(0); fillCell(r, Color.WHITE); out.append(" A1=${result(present(gray, r, true))}") }
+            run { val r = cell(1); fillCell(r, Color.WHITE); out.append(" A2=${result(present(binary, r, true))}") }
+            run { val r = cell(2); rampCell(r); out.append(" A3=${result(present(gray, r, true))}") }
+            run { val r = cell(3); fillCell(r, Color.WHITE); out.append(" A4=${result(present(gray, r, true))}") }
+            run { val r = cell(4); fillCell(r, Color.rgb(136, 136, 136)); out.append(" A5=${result(present(gray, r, true))}") }
+            run { val r = cell(7); fillCell(r, Color.WHITE); out.append(" B3=${result(present(binary, r, true))}") }
+            log.line(out.toString())
+            log.line("matrix: done. What the app last asked for: A1 white, A2 white, A3 ramp, A4 white, A5 mid gray, " +
+                "B1 white, B2 white, B3 white, B4 white, B5 black")
+            log.flush()
+        }, 3700)
+        return "matrix: started (about 4 s)"
+    }
+
+    /** The app's own layer redrawn now (what "Full frame" flashes is this). */
+    fun redrawLayer() { invalidate() }
+
     // ---- the child process ----------------------------------------------------------------
 
     /** Starts the child program over the pad's rectangle; its lines come back into the log. */
