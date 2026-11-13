@@ -27,6 +27,8 @@ class Core(private val context: Context, private val listener: Listener) {
         fun onRefresh()
         /** The core drew on the panel through the driver: the shell's layer is behind. */
         fun onChanged()
+        /** Through the driver: a redraw went out that should also wipe the ghosts of earlier pictures. */
+        fun onFlash()
         /** The program ended, with its exit status. */
         fun onExit(status: Int)
     }
@@ -87,6 +89,7 @@ class Core(private val context: Context, private val listener: Listener) {
                         }
                         "refresh" -> main.post { listener.onRefresh() }
                         "changed" -> main.post { listener.onChanged() }
+                        "flash" -> main.post { listener.onFlash() }
                     }
                 } catch (_: Throwable) { Log.w(TAG, "a word not understood: $line") }
             }
@@ -109,6 +112,12 @@ class Core(private val context: Context, private val listener: Listener) {
                 }
             }
         } catch (_: Throwable) { }
+    }
+
+    /** A line of the shell's own into the program's log file (and the system's log): rare things only. */
+    fun note(line: String) {
+        Log.i(TAG, line)
+        try { FileWriter(logFile, true).use { it.write("$line\n") } } catch (_: Throwable) { }
     }
 
     /** Sends the records in `wire` (called on the main thread only) and empties it. */

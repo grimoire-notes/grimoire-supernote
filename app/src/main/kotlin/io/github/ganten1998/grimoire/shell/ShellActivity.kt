@@ -127,6 +127,7 @@ class ShellActivity : Activity(), Core.Listener {
     }
 
     override fun onPause() {
+        screen.removeCallbacks(flash)
         if (core.running) { wire.life(Wire.LIFE_PAUSE); core.send(wire) }
         super.onPause()
     }
@@ -180,8 +181,41 @@ class ShellActivity : Activity(), Core.Listener {
         behind = true
     }
 
+    override fun onFlash() {
+        // One flash for a burst of redraws (pages turned quickly), a moment after the last of them,
+        // so the gray update it is for is on the panel first.
+        screen.removeCallbacks(flash)
+        screen.postDelayed(flash, FLASH_AFTER_MS)
+    }
+
+    /**
+     * The firmware's own screen refresh, "without data": it drives the panel again as it stands. The
+     * driver's gray updates never flash, so pale ghosts of earlier pictures build up; this wipes
+     * them. On the owner's tablet (the probe's refresh test, 2026-11-12) it flashed, late, with the
+     * driver's picture and its tones on the panel after it; the same call "with data" put the
+     * shell's layer there instead, which is why that one is not used. Found by name, since the
+     * service is the firmware's own: where it is missing or refuses, nothing happens.
+     */
+    private val flash = Runnable {
+        if (flashRefused || !core.running || !hasWindowFocus() || lostFocus) return@Runnable
+        try {
+            val eink = getSystemService("eink")
+            if (eink == null) { flashRefused = true; core.note("shell: no 'eink' service, so no flash"); return@Runnable }
+            eink.javaClass.getMethod("screenRefresh", Boolean::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                .invoke(eink, false, 1)
+            flashes++
+            if (flashes <= 3 || flashes % 50 == 0) core.note("shell: asked the firmware for a flash (#$flashes)")
+        } catch (t: Throwable) {
+            flashRefused = true
+            core.note("shell: the firmware's screen refresh is not there: $t cause=${t.cause}")
+        }
+    }
+    private var flashes = 0
+    private var flashRefused = false
+
     override fun onExit(status: Int) {
         started = false
+        screen.removeCallbacks(flash)
         if (status == 0) { finish(); return }
         val tail = try { core.logFile.readLines().takeLast(12).joinToString("\n") } catch (_: Throwable) { "" }
         say("Grimoire stopped (status $status).\n\n$tail", "Start again")
@@ -222,6 +256,11 @@ class ShellActivity : Activity(), Core.Listener {
                 try { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) } catch (_: Throwable) { }
             }
         }
+    }
+
+    private companion object {
+        /** From the core's last word for a flash to the call (ms). */
+        const val FLASH_AFTER_MS = 300L
     }
 
     // ---- keys ---------------------------------------------------------------------------------------

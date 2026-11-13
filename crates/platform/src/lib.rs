@@ -130,6 +130,7 @@ impl Platform for Tablet {
             screen::Word::None => {}
             screen::Word::Damage(d) => say(fd, &format!("damage {} {} {} {}", d.x, d.y, d.w, d.h)),
             screen::Word::Refresh => say(fd, "refresh"),
+            screen::Word::Flash => say(fd, "flash"),
         }
     }
     fn display_set_orientation(&self, quarter_turns: i32, w: &mut i32, h: &mut i32) {
@@ -198,20 +199,26 @@ impl Platform for Tablet {
         }
     }
     fn input_poll(&self, ev: &mut InEvent, timeout_ms: i32) -> i32 {
-        with(|s| {
+        let (got, flash, fd) = with(|s| {
             if !s.pens.away {
                 s.screen.settle_owed();
             }
             let got = s.pens.poll(ev, timeout_ms);
+            let mut flash = false;
             if s.pens.exposed {
-                // Something of the system's was over the app and is gone: the picture again.
+                // Something of the system's was over the app and is gone: the picture again, and a
+                // flash for what the system's own drawing left under it.
                 s.pens.exposed = false;
                 if !s.pens.away {
-                    s.screen.repaint();
+                    flash = s.screen.repaint();
                 }
             }
-            got
-        })
+            (got, flash, s.output_fd)
+        });
+        if flash {
+            say(fd, "flash");
+        }
+        got
     }
     fn input_watch_fd(&self, fd: i32) {
         with(|s| s.pens.watch_fd = fd);

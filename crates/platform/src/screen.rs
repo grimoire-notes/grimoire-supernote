@@ -6,8 +6,9 @@
 //! | the core asks | the panel gets |
 //! |---|---|
 //! | Fast (live ink) | a fast binary update: the rect in black and white dots (an ordered dither) |
-//! | Ui, Clean | a gray update of the rect |
-//! | Full | a gray update of the whole screen |
+//! | Ui | a gray update of the rect |
+//! | Clean | a gray update of the rect, then a flash (note 5) |
+//! | Full | a gray update of the whole screen, then a flash (note 5) |
 //!
 //! Every update is sent, whatever was sent before. What the panel taught (the owner's tablet,
 //! 2026-11-11 and 12, the last of it by a ten-square test in the probe app):
@@ -27,6 +28,11 @@
 //!    ("oddly segmented", marks in the shape of sheets). Everything goes through the driver.
 //! 4. **No passing states.** The driver reads an update's pixels when it gets to the update, not
 //!    when it is asked for: a black blink followed at once by the picture came out in bands.
+//! 5. **The gray update never flashes.** It moves the pixels that changed and no others, so what
+//!    was there before stays as a pale ghost (the owner's photos of build 0.10: the toolbar's
+//!    outline along a drag and in the Library, a lighter box beside it on every page). The core's
+//!    Full and Clean are the refreshes that are meant to wipe that, so after their gray update
+//!    the shell is asked for a flash (`Word::Flash`); how it gets one is the shell's business.
 //!
 //! Without the driver (an unknown layout, a firmware that refuses): the shell draws. Either way
 //! each present copies its rect into the screen both processes share, because the shell repaints
@@ -138,6 +144,9 @@ pub(crate) enum Word {
     Damage(Rect),
     /// The whole panel should be refreshed.
     Refresh,
+    /// Through the driver: a gray update went out that should also wipe what earlier pictures
+    /// left on the panel (the module's notes, 5).
+    Flash,
 }
 
 impl Screen {
@@ -189,6 +198,7 @@ impl Screen {
         ));
         self.open = true;
         self.owed_fast = RECT_EMPTY;
+        self.owed_gray = RECT_EMPTY;
         *w = self.w;
         *h = self.h;
         *dpi = self.dpi;
@@ -278,10 +288,11 @@ impl Screen {
     /// The whole picture again through the driver, from the copy both processes share: after
     /// something of the system's (its toolbar) was drawn over the app and is gone. The system put
     /// its own rendering of the shell's layer there, in its own tones, with what it left behind.
-    /// Nothing without that copy.
-    pub(crate) fn repaint(&mut self) {
+    /// Nothing without that copy. True when the picture went out (a flash should follow: the
+    /// system's own drawing is one more thing the gray update leaves a ghost of).
+    pub(crate) fn repaint(&mut self) -> bool {
         if !self.open || self.gray.is_none() || self.shared.is_none() {
-            return;
+            return false;
         }
         let n = self.w as usize * self.h as usize;
         if let Some(s) = self.shared.as_mut() {
@@ -294,8 +305,14 @@ impl Screen {
                 self.rgba[i * 4 + 3] = 255;
             }
         }
-        if let Some(gray) = self.gray.as_mut() {
-            let _ = gray.present(&self.rgba, 0, 0, self.w, self.h, true);
+        match self.gray.as_mut().map(|gray| gray.present(&self.rgba, 0, 0, self.w, self.h, true)) {
+            Some(Ok(Presented::Busy)) => {
+                // (the queue was full: the whole screen is owed, and goes out at the next round)
+                self.owed_gray = Rect { x: 0, y: 0, w: self.w, h: self.h };
+                true
+            }
+            Some(Ok(_)) => true,
+            _ => false,
         }
     }
 
@@ -371,9 +388,15 @@ impl Screen {
                     self.stage(screen, r, false);
                     let _ = self.gray.as_mut().unwrap().present(&self.rgba, left, top, right, bottom, true);
                 }
+                return Word::None;
             }
         }
-        Word::None
+        // (an update still owed goes out at the next round of the loop, before the shell acts on the word)
+        if !fast && matches!(mode, RefreshMode::Full | RefreshMode::Clean) {
+            Word::Flash
+        } else {
+            Word::None
+        }
     }
 }
 
