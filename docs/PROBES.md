@@ -37,7 +37,8 @@ in its private folder. Everything else waits for a tap.
 | Gray ramp: driver / Android | The 16 gray levels through a gray region update, or through ordinary drawing. |
 | Binary patch / erase | Black, a checker and stripes through the fast binary mode, and white over them the same way. |
 | Android layer | Makes the Android layer draw plain white instead of the pad: what stays on the panel is the driver's. |
-| Full frame | Calls the firmware's `EinkManager.sendOneFullFrame()`. |
+| Full frame | Calls the firmware's `EinkManager.sendOneFullFrame()` and redraws the pad's layer once, so the firmware has a frame to send. |
+| Driver matrix | Ten squares, each two forced updates of the same pixels (fast then gray, gray then fast, fast then fast, 1.5 s apart or at once). For one photo before "Full frame" and one after. |
 | Close sessions | Closes the driver sessions. |
 | Lifecycle mark | Writes a mark line: the signal that a probe run is finished. |
 | All-files access | Opens the Settings page for the permission. |
@@ -76,7 +77,15 @@ Display
   after fast ink until a refresh. The pen-up settle does not flash.
 - The second update of a stroke blocks for 41 to 59 ms when the stroke follows an earlier stroke's
   settle by 0.3 s or more. Under study (settle timing).
-- `EinkManager.sendOneFullFrame()` is callable by plain reflection.
+- `EinkManager.sendOneFullFrame()` is callable by plain reflection. It only marks the next Android
+  frame to go out whole.
+- Driver matrix (build 0.5): a forced gray update removes what fast binary drew and the reverse,
+  1.5 s apart and back to back. No pixels persist between the two direct modes.
+- After `sendOneFullFrame()` and a layer redraw, the grays came out in other tones: mid gray dark,
+  the ramp's lower five steps black. The firmware's frame and the driver's gray update do not
+  agree on a gray picture.
+- The vendored core skips an update equal to what the same session last sent. Two sessions that
+  draw the same pixels must force every update, or one leaves the other's picture on the panel.
 
 Lifecycle and storage
 - Sleep: `onPause`, `onStop`, `SCREEN_OFF`. Wake: `USER_PRESENT`, `onStart`, `onResume`,
