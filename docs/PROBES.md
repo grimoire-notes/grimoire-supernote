@@ -92,12 +92,14 @@ Display
 - Driver mode 7 never flashes: it moves the pixels that changed and no others. Faint ghosts of
   earlier screens stay on the panel (the owner's photos of build 0.10, and the pad's background
   in the picture test).
-- `EinkManager.screenRefresh(false, 1)` ("no data") flashes, late, and the driver's picture is on
-  the panel after it, in the driver's tones. `(true, 1)` ("with data") flashes and puts the
-  Android layer back. Open after build 0.6: whether the first comes by itself or only with the
-  next Android frame, and how late.
+- `EinkManager.screenRefresh(false, 1)` ("no data") flashes and the driver's picture is on the
+  panel after it, in the driver's tones. It comes by itself, within a second of the call, with
+  no Android frame (build 0.7, the timed test). `(true, 1)` ("with data") flashes and puts the
+  Android layer back. Grimoire's flash is the first.
 - The framework's two lists of mode names (`EPD_*` and `EINK_SHOW_MODE_*`) both call 2 the full
-  gray update and 7 a partial or automatic one. Mode 2 through the region update is untried.
+  gray update and 7 a partial or automatic one. A region update in mode 2 is accepted and does
+  not flash (build 0.7): the picture stays as a mode 7 update leaves it. Those names do not
+  describe the region update's mode number.
 
 Lifecycle and storage
 - Sleep: `onPause`, `onStop`, `SCREEN_OFF`. Wake: `USER_PRESENT`, `onStart`, `onResume`,
