@@ -47,6 +47,8 @@ class Core(private val context: Context, private val listener: Listener) {
             val builder = ProcessBuilder(program.path).directory(context.filesDir)
             val env = builder.environment()
             env["GRIMOIRE_ROOT"] = root.path
+            // The shared storage has no file locks (flock: "Function not implemented"); the app's own folder has.
+            env["GRIMOIRE_LOCKS"] = File(context.filesDir, "locks").path
             env["GRIMOIRE_PANEL"] = "$x,$y,$w,$h"
             env["GRIMOIRE_DPI"] = dpi.toString()
             env["GRIMOIRE_FIRMWARE"] = Build.DISPLAY

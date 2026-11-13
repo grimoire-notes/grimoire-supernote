@@ -6,6 +6,7 @@
 //! | variable | what |
 //! |---|---|
 //! | GRIMOIRE_ROOT | the data directory (the core reads it) |
+//! | GRIMOIRE_LOCKS | a folder for the core's lock files, on a file system that has file locks (the core reads it) |
 //! | GRIMOIRE_PANEL | the app's rectangle of the panel: "x,y,width,height" in the driver's pixels |
 //! | GRIMOIRE_DPI | the panel's dots per inch (300 when absent) |
 //! | GRIMOIRE_FIRMWARE | the firmware's build name |
