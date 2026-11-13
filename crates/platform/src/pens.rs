@@ -23,8 +23,11 @@ pub(crate) struct Pens {
     /// how the tablet is held, as the shell's sensor last said (quarter turns clockwise); None
     /// until it says anything (no sensor, or not yet)
     pub turn: Option<i32>,
-    /// side strip keys written to the log so far
-    strip_logged: u32,
+    /// the system may have drawn on the panel since the display half last looked (the app was
+    /// away, the side strip was touched)
+    pub system_drew: bool,
+    /// when the pen's last record came (now_ms)
+    pen_at: u32,
     buf: Vec<u8>,
     queue: VecDeque<InEvent>,
     ended: bool,
@@ -54,7 +57,8 @@ impl Default for Pens {
             h: 1.0,
             rot: 0,
             turn: None,
-            strip_logged: 0,
+            system_drew: false,
+            pen_at: 0,
             buf: Vec::new(),
             queue: VecDeque::new(),
             ended: false,
@@ -143,7 +147,14 @@ impl Pens {
         InEvent { type_, x, y, nx: px / self.w, ny: py / self.h, t_ms: now_ms(), k_ms, k_us, ..InEvent::default() }
     }
 
+    /// The pen is near the screen and not writing, as far as its records say (one within the last
+    /// second: a pen that went without a leave is not near for ever).
+    pub(crate) fn hovering(&self) -> bool {
+        self.tpen.prox && !self.tpen.touching && now_ms().wrapping_sub(self.pen_at) < 1000
+    }
+
     fn pen(&mut self, p: wire::Pen) {
+        self.pen_at = now_ms();
         let k_ms = kernel_times(p.t_ns).0;
         let near = p.action != wire::PEN_LEAVE;
         let touching = matches!(p.action, wire::PEN_DOWN | wire::PEN_MOVE);
@@ -275,6 +286,7 @@ impl Pens {
             }
             Record::Life(wire::LIFE_RESUME) => {
                 self.away = false;
+                self.system_drew = true;
                 self.queue.push_back(self.event(InType::Wake, 0.0, 0.0, 0));
             }
             Record::Life(wire::LIFE_QUIT) => self.queue.push_back(self.event(InType::Quit, 0.0, 0.0, 0)),
@@ -287,17 +299,13 @@ impl Pens {
                 e.value = quarters as i32;
                 self.queue.push_back(e);
             }
-            Record::Key { down, from, repeat, code, scan, t_ns } => {
-                // Not the core's yet: which gesture of the side strip sends which key is still being
-                // learned on the owner's tablet. Its first keys are written down for that.
-                if from == wire::FROM_STRIP && self.strip_logged < 80 {
-                    self.strip_logged += 1;
-                    grimoire::util::qlog_str(&format!(
-                        "keys: side strip key {code} (scan {scan}) {}{} at {} ms",
-                        if down { "down" } else { "up" },
-                        if repeat > 0 { format!(", repeat {repeat}") } else { String::new() },
-                        kernel_times(t_ns).0
-                    ));
+            Record::Key { from, .. } => {
+                // The side strip's two slides are the system's on the owner's tablet (up: its full
+                // refresh, down: its side menu), and the strip sends keys for any touch of it, a
+                // resting hand included. None is the core's. A touch of it only says that the
+                // system may be about to draw.
+                if from == wire::FROM_STRIP {
+                    self.system_drew = true;
                 }
             }
             Record::Life(_) | Record::Other(_) => {}

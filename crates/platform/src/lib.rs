@@ -112,6 +112,9 @@ impl Platform for Tablet {
     fn display_present(&self, screen: &Canvas, r: Rect, mode: RefreshMode) {
         let (word, fd, changed) = with(|s| {
             let away = s.pens.away;
+            if std::mem::take(&mut s.pens.system_drew) {
+                s.screen.stale_all();
+            }
             let word = s.screen.present(screen, r, mode, away);
             // Through the driver the shell sees nothing of this: say that the picture moved on, so
             // its own layer can follow (a system redraw shows that layer, whatever it holds).
@@ -142,9 +145,7 @@ impl Platform for Tablet {
     fn display_pen_mode(&self, on: bool) {
         with(|s| s.screen.set_pen_mode(on));
     }
-    fn display_live_ink(&self, on: bool) {
-        with(|s| s.screen.live_ink(on));
-    }
+    fn display_live_ink(&self, _on: bool) {}
     // The panel cannot be read back (the driver's planes are scratch the system writes too), so
     // nothing here can tell what another process drew. The shell repaints the core's screen
     // whenever the system redraws, which is the same guard from the other side.
@@ -200,7 +201,35 @@ impl Platform for Tablet {
             if !s.pens.away {
                 s.screen.settle_owed();
             }
-            let got = s.pens.poll(ev, timeout_ms);
+            // While the pen is near and not writing the driver is kept awake, so the wait is cut
+            // into pieces of the keep-awake's length (a wait for ever too: it ends at an event).
+            let mut left = timeout_ms;
+            let got = loop {
+                let warm = s.pens.hovering() && !s.pens.away && s.screen.driver();
+                let piece = if !warm {
+                    left
+                } else if left < 0 {
+                    screen::WARM_EVERY_MS as i32
+                } else {
+                    left.min(screen::WARM_EVERY_MS as i32)
+                };
+                let got = s.pens.poll(ev, piece);
+                if s.pens.hovering() && !s.pens.away {
+                    s.screen.keep_warm();
+                }
+                if got != 0 || !warm || left == 0 {
+                    break got;
+                }
+                if left > 0 {
+                    left -= piece;
+                    if left <= 0 {
+                        break got;
+                    }
+                }
+            };
+            if std::mem::take(&mut s.pens.system_drew) {
+                s.screen.stale_all();
+            }
             let mut flash = false;
             if s.pens.exposed {
                 // Something of the system's was over the app and is gone: the picture again, and a

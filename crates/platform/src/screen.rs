@@ -10,8 +10,9 @@
 //! | Clean | a gray update of the rect, then a flash (note 5) |
 //! | Full | a gray update of the whole screen, then a flash (note 5) |
 //!
-//! Every update is sent, whatever was sent before. What the panel taught (the owner's tablet,
-//! 2026-11-11 and 12, the last of it by a ten-square test in the probe app):
+//! An update is sent whatever its own session sent before, wherever the other session or the
+//! system may have drawn since (notes 2 and 6). What the panel taught (the owner's tablet,
+//! 2026-11-11 to 13, by the probe app's tests and his own eyes):
 //!
 //! 1. **The two update kinds overwrite each other.** A gray update removes what the fast one drew
 //!    and the reverse, also when asked back to back. Nothing the fast kind draws needs the fast
@@ -33,6 +34,14 @@
 //!    outline along a drag and in the Library, a lighter box beside it on every page). The core's
 //!    Full and Clean are the refreshes that are meant to wipe that, so after their gray update
 //!    the shell is asked for a flash (`Word::Flash`); how it gets one is the shell's business.
+//! 6. **Not the same gray update twice in a row.** The first turn to landscape sends the whole
+//!    screen as a Full and again as a Ui 20 ms later (the core's simulator shows both; a later turn
+//!    sends the Full alone). Forced through, the second met the first still on its way, and small
+//!    strokes came out wrong until the next whole redraw. So the gray session's own skip is let
+//!    work where nothing else has drawn since it last sent (`gray_stale` is where something has).
+//! 7. **The driver dozes.** After about a quarter of a second without an update, the second update
+//!    that follows waits 41 to 59 ms (every stroke after a pause, with the pen-up gray update or
+//!    without it). `keep_warm` sends two pixels every 150 ms while the pen is near.
 //!
 //! Turned: the core draws a logical screen (the panel's size, or its sides swapped when the tablet
 //! is held sideways) and names rects on it. The panel, the driver's sessions, the shared screen
@@ -142,14 +151,17 @@ pub(crate) struct Screen {
     owed_gray: Rect,
     presents: u32,
     failed: u32,
-    /// fast updates since the stroke under way began (display_live_ink), for the log line below
-    stroke_updates: u32,
-    /// when the driver last took an update of any kind (now_ms), and how long before the stroke
-    /// under way that was
+    /// where the gray session's record of what it sent cannot be trusted: the fast session or the
+    /// system has drawn there since (the panel's pixels). A gray update is forced where it meets this.
+    gray_stale: Rect,
+    /// when the driver last took an update of any kind (now_ms), 0 for never
     last_update: u32,
-    idle_before_stroke: u32,
     slow_logged: u32,
+    warm_refused: bool,
 }
+
+/// While the pen is near, the driver gets an update at least this often (ms).
+pub(crate) const WARM_EVERY_MS: u32 = 150;
 
 /// What the display half wants said to the shell after a present.
 pub(crate) enum Word {
@@ -214,6 +226,8 @@ impl Screen {
         self.rot = 0;
         self.owed_fast = RECT_EMPTY;
         self.owed_gray = RECT_EMPTY;
+        // (the sessions were seeded with white; the panel shows whatever was there)
+        self.gray_stale = Rect { x: 0, y: 0, w: self.w, h: self.h };
         *w = self.w;
         *h = self.h;
         *dpi = self.dpi;
@@ -261,11 +275,40 @@ impl Screen {
     pub(crate) fn set_invert(&mut self, on: bool) {
         self.invert = on;
     }
-    /// A stroke of live ink begins (on) or ends: the count the slow-update log line goes by.
-    pub(crate) fn live_ink(&mut self, on: bool) {
-        if on {
-            self.stroke_updates = 0;
-            self.idle_before_stroke = if self.last_update == 0 { 0 } else { now_ms().wrapping_sub(self.last_update) };
+    /// The system may have drawn anywhere (the app was away, its side strip was used): the next
+    /// gray updates are forced, whatever the gray session remembers sending.
+    pub(crate) fn stale_all(&mut self) {
+        self.gray_stale = Rect { x: 0, y: 0, w: self.w, h: self.h };
+    }
+
+    /// Two pixels of the panel's last row, as they are, through the fast session: nothing to see,
+    /// and the driver stays awake (the module's notes, 7). Only when it has had nothing for
+    /// WARM_EVERY_MS.
+    pub(crate) fn keep_warm(&mut self) {
+        if !self.open || self.warm_refused || self.w < 2 || self.h < 1 {
+            return;
+        }
+        if self.last_update != 0 && now_ms().wrapping_sub(self.last_update) < WARM_EVERY_MS {
+            return;
+        }
+        let Some(fast) = self.fast.as_mut() else { return };
+        let (x, y) = (self.w - 2, self.h - 1);
+        for i in 0..2 {
+            let at = ((y * self.w + x + i) * 4) as usize;
+            // (the fast kind takes black and white only: a gray there goes as the dot it would be)
+            let shown = live_dot(self.rgba[at], x + i, y);
+            self.rgba[at..at + 3].fill(shown);
+            self.rgba[at + 3] = 255;
+        }
+        let r = Rect { x, y, w: 2, h: 1 };
+        self.gray_stale = rect_union(self.gray_stale, r);
+        match fast.present(&self.rgba, x, y, x + 2, y + 1, true) {
+            Ok(Presented::Sent) | Ok(Presented::Unchanged) => self.last_update = now_ms() | 1,
+            Ok(Presented::Busy) => {}
+            Err(e) => {
+                self.warm_refused = true;
+                qlog_str(&format!("display: the keep-awake update was refused ({e}); none will be sent"));
+            }
         }
     }
 
@@ -376,9 +419,14 @@ impl Screen {
             Some(Ok(Presented::Busy)) => {
                 // (the queue was full: the whole screen is owed, and goes out at the next round)
                 self.owed_gray = Rect { x: 0, y: 0, w: self.w, h: self.h };
+                self.gray_stale = RECT_EMPTY;
                 true
             }
-            Some(Ok(_)) => true,
+            Some(Ok(_)) => {
+                self.last_update = now_ms() | 1;
+                self.gray_stale = RECT_EMPTY;
+                true
+            }
             _ => false,
         }
     }
@@ -416,42 +464,52 @@ impl Screen {
         }
         self.stage(screen, r, fast);
         let (left, top, right, bottom) = (r.x, r.y, r.x + r.w, r.y + r.h);
-        // Forced, always: a session's own record of what it sent says nothing of what the other
-        // session or the system has drawn there since (the module's notes, 2).
         let result = if fast {
+            // Forced, always: the fast session knows nothing of what the gray one has drawn there
+            // since (the module's notes, 2), and its rects are the pen's, small. The gray session
+            // is then the one that no longer knows what is there.
+            self.gray_stale = rect_union(self.gray_stale, r);
+            let idle = if self.last_update == 0 { 0 } else { now_ms().wrapping_sub(self.last_update) };
             let began = std::time::Instant::now();
             let result = self.fast.as_mut().unwrap().present(&self.rgba, left, top, right, bottom, true);
-            // The driver answers a fast update in well under a millisecond, except now and then
-            // early in a stroke that follows a pause (41 to 59 ms in the probe). Written down when
-            // it happens here, to learn how often and after what.
+            // The driver answers a small fast update in well under a millisecond. Written down
+            // when one waits (the doze of the module's notes, 7, or a rect so large that copying
+            // it is the wait), to see what is left of that.
             let took = began.elapsed().as_millis() as u32;
-            self.stroke_updates += 1;
             if took >= 20 && self.slow_logged < 60 {
                 self.slow_logged += 1;
-                qlog_str(&format!(
-                    "display: a fast update waited {took} ms (update {} of its stroke, which began {} ms after the update before it)",
-                    self.stroke_updates, self.idle_before_stroke
-                ));
+                qlog_str(&format!("display: a fast update of {}x{} waited {took} ms, {idle} ms after the update before it", r.w, r.h));
             }
             result
         } else {
+            // Forced where the fast session or the system has drawn since this session last sent;
+            // elsewhere its own skip works, and the same picture is not sent twice (notes, 6).
+            let force = !rect_is_empty(rect_intersect(r, self.gray_stale));
             let gray = self.gray.as_mut().unwrap();
-            let mut result = gray.present(&self.rgba, left, top, right, bottom, true);
+            let mut result = gray.present(&self.rgba, left, top, right, bottom, force);
             // A gray update is never the pen's: a full queue is worth a short wait.
             let mut tries = 0;
             while matches!(result, Ok(Presented::Busy)) && tries < 25 {
                 sleep_ms(2);
                 tries += 1;
-                result = gray.present(&self.rgba, left, top, right, bottom, true);
+                result = gray.present(&self.rgba, left, top, right, bottom, force);
             }
             result
         };
         match result {
+            Ok(Presented::Unchanged) if !fast => {
+                // The panel has this picture from this session already, so nothing went out. A Full
+                // or a Clean still gets its flash: wiping what is left on the glass is what the
+                // core asked them for, and the flash needs no new update.
+                return if matches!(mode, RefreshMode::Full | RefreshMode::Clean) { Word::Flash } else { Word::None };
+            }
             Ok(Presented::Sent) | Ok(Presented::Unchanged) => {
                 self.presents += 1;
                 self.last_update = now_ms() | 1;
                 if fast {
                     self.owed_fast = RECT_EMPTY;
+                } else if rect_contains_rect(r, self.gray_stale) {
+                    self.gray_stale = RECT_EMPTY;
                 }
             }
             Ok(Presented::Busy) => {
@@ -459,8 +517,11 @@ impl Screen {
                     self.owed_fast = r;
                 } else {
                     // Never dropped: a region left out would stay wrong on the panel. It goes out
-                    // again at the next round of the loop (`settle_owed`).
+                    // again at the next round of the loop (`settle_owed`), forced.
                     self.owed_gray = rect_union(self.owed_gray, r);
+                    if rect_contains_rect(r, self.gray_stale) {
+                        self.gray_stale = RECT_EMPTY;
+                    }
                 }
             }
             Err(e) => {

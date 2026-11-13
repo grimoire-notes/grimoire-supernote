@@ -89,6 +89,10 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
         canvas = Canvas(bitmap)
         val at = IntArray(2); getLocationOnScreen(at)
         log.line("pad: ${w}x$h at screen (${at[0]},${at[1]})")
+        // The sessions were for the old rectangle. Fast ink needs them again, or every update of the
+        // next strokes is refused (the stall test of 2026-11-13 lost two of its four rounds to that,
+        // when a button's new label moved the pad).
+        if (ink == Ink.FAST) post { log.line("pad: sessions again for fast ink: gray=${openGray()} binary=${openBinary()}") }
     }
 
     override fun onDraw(c: Canvas) {
