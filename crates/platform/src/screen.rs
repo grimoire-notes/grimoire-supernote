@@ -48,12 +48,18 @@
 //! and the shell's window stay upright: `stage` turns the pixels as it copies them, and everything
 //! past it is in the panel's own pixels.
 //!
+//! A fast update of an eighth of the panel or more (a pinch's or a pan's whole-screen frame) is not
+//! the pen's and does not go through the vendored core's session: its three passes over the pixels
+//! (a check, a copy, a copy for its own record) took 80 to 110 ms a frame on the owner's tablet.
+//! `fast_row` makes the plane's bytes in the one pass the frame needs anyway, and the request goes
+//! out through the same driver call, in the fast kind's mode and flags.
+//!
 //! Without the driver (an unknown layout, a firmware that refuses): the shell draws. Either way
 //! each present copies its rect into the screen both processes share, because the shell repaints
 //! from it when the system redraws around something of its own (its toolbar), and the platform
 //! repaints from it when that is gone.
 
-use fasteink_sys::{Mode, Presented, Session};
+use fasteink_sys::{Mode, Planes, Presented, Session};
 use grimoire::prelude::*;
 use grimoire::util::qlog_str;
 
@@ -139,6 +145,8 @@ pub(crate) struct Screen {
     rot: i32,
     open: bool,
     gray: Option<Session>,
+    /// the driver's planes, for the large fast frames this half writes itself
+    planes: Option<Planes>,
     fast: Option<Session>,
     /// the rect being presented, as the driver's sessions take it (RGBA, the screen's size)
     rgba: Vec<u8>,
@@ -157,6 +165,7 @@ pub(crate) struct Screen {
     /// when the driver last took an update of any kind (now_ms), 0 for never
     last_update: u32,
     slow_logged: u32,
+    direct_logged: u32,
     warm_refused: bool,
 }
 
@@ -174,6 +183,38 @@ pub(crate) enum Word {
     /// left on the panel (the module's notes, 5).
     Flash,
 }
+
+/// Where a panel row's first pixel (x, row) is on the logical screen, as an index into its pixels,
+/// and the step to the next panel pixel's: the inverse of `Screen::to_panel`. Across a panel row
+/// the logical screen is walked along a row, backwards along one, or down or up a column.
+fn walk(rot: i32, pw: i32, ph: i32, stride: isize, x: i32, row: i32) -> (isize, isize) {
+    let (lx, ly, step) = match rot & 3 {
+        1 => (ph - 1 - row, x, stride),
+        2 => (pw - 1 - x, ph - 1 - row, -1),
+        3 => (row, pw - 1 - x, -stride),
+        _ => (x, row, 1),
+    };
+    (ly as isize * stride + lx as isize, step)
+}
+
+/// One panel row of a large fast frame, in one pass: `plane.len()` pixels of the logical screen
+/// (`px`, walked from `from` by `step`) as the fast kind's two values, 0 and 15, the dots that
+/// `live_dot` makes of a gray at panel place (x, y) onward; and as ink into the shared screen's
+/// row, when there is one.
+fn fast_row(px: &[u8], mut from: isize, step: isize, invert: bool, x: i32, y: i32, plane: &mut [u8], mut shared: Option<&mut [u8]>) {
+    for (i, out) in plane.iter_mut().enumerate() {
+        let v = px[from as usize];
+        from += step;
+        let v = if invert { 255 - v } else { v };
+        *out = live_dot(v, x + i as i32, y) >> 4;
+        if let Some(s) = shared.as_deref_mut() {
+            s[i] = 255 - v;
+        }
+    }
+}
+
+/// From this share of the panel on, a fast update is written by `fast_row` (the module's notes).
+const DIRECT_FROM: i64 = 8;
 
 impl Screen {
     pub(crate) fn open(&mut self, w: &mut i32, h: &mut i32, dpi: &mut f32) -> i32 {
@@ -204,6 +245,15 @@ impl Screen {
                 Ok(s) => self.fast = Some(s),
                 // (gray alone still shows everything, live ink included, only slower)
                 Err(e) => qlog_str(&format!("display: no fast session ({e}); live ink goes the gray way")),
+            }
+        }
+        self.planes = None;
+        if self.fast.is_some() {
+            match Planes::open(&self.firmware) {
+                // (the rectangle was already checked against this same buffer by the sessions)
+                Ok(p) if self.x + self.w <= p.width && self.y + self.h <= p.height => self.planes = Some(p),
+                Ok(_) => {}
+                Err(e) => qlog_str(&format!("display: large fast frames go the slower way ({e})")),
             }
         }
         if self.gray.is_none() && self.shared.is_none() {
@@ -237,6 +287,7 @@ impl Screen {
     pub(crate) fn close(&mut self) {
         self.gray = None;
         self.fast = None;
+        self.planes = None;
         self.shared = None;
         self.open = false;
     }
@@ -336,16 +387,7 @@ impl Screen {
         let rot = self.rot & 3;
         let mut shared = self.shared.as_mut().map(|s| s.bytes());
         for row in r.y..r.y + r.h {
-            // The logical pixel under this row's first panel pixel, and the step to the next one's
-            // (the inverse of to_panel: across a panel row the logical screen is walked along a
-            // row, backwards along one, or down or up a column).
-            let (lx, ly, step) = match rot {
-                1 => (ph - 1 - row, r.x, stride),
-                2 => (pw - 1 - r.x, ph - 1 - row, -1),
-                3 => (row, pw - 1 - r.x, -stride),
-                _ => (r.x, row, 1),
-            };
-            let mut from = ly as isize * stride + lx as isize;
+            let (mut from, step) = walk(rot, pw, ph, stride, r.x, row);
             let to = row as usize * w + r.x as usize;
             let dst = &mut self.rgba[to * 4..(to + r.w as usize) * 4];
             for i in 0..r.w as usize {
@@ -462,9 +504,50 @@ impl Screen {
             // what the queue refused last time goes with this one
             r = rect_intersect(rect_union(r, self.owed_fast), whole);
         }
-        self.stage(screen, r, fast);
         let (left, top, right, bottom) = (r.x, r.y, r.x + r.w, r.y + r.h);
-        let result = if fast {
+        let direct = fast && self.planes.is_some() && r.w as i64 * r.h as i64 * DIRECT_FROM >= self.w as i64 * self.h as i64;
+        if !direct {
+            self.stage(screen, r, fast);
+        }
+        let began = std::time::Instant::now();
+        let result = if direct {
+            // A large fast frame, written here in one pass (the module's notes). The gray session
+            // no longer knows what is there, as after any fast update.
+            self.gray_stale = rect_union(self.gray_stale, r);
+            let (pw, ph, stride, invert, rot) = (self.w, self.h, screen.stride as isize, self.invert, self.rot);
+            let (x0, y0, w) = (self.x as usize, self.y as usize, self.w as usize);
+            let planes = self.planes.as_mut().unwrap();
+            let (pstride, index) = (planes.stride, planes.binary_plane);
+            let plane = planes.plane(index);
+            let mut shared = self.shared.as_mut().map(|s| s.bytes());
+            for row in top..bottom {
+                let (from, step) = walk(rot, pw, ph, stride, left, row);
+                let at = (row as usize + y0) * pstride + left as usize + x0;
+                let to = row as usize * w + left as usize;
+                fast_row(
+                    &screen.px,
+                    from,
+                    step,
+                    invert,
+                    left,
+                    row,
+                    &mut plane[at..at + r.w as usize],
+                    shared.as_deref_mut().map(|s| &mut s[to..to + r.w as usize]),
+                );
+            }
+            let result = match planes.update(left + self.x, top + self.y, right + self.x, bottom + self.y, index, 9, 1) {
+                Ok(true) => Ok(Presented::Sent),
+                Ok(false) => Ok(Presented::Busy),
+                Err(e) => Err(e),
+            };
+            // (the first few are written down with what they took, to hold against the 80 to 110 ms
+            // the session's way took for the same frame)
+            if self.direct_logged < 6 {
+                self.direct_logged += 1;
+                qlog_str(&format!("display: a fast frame of {}x{} written in one pass took {} ms", r.w, r.h, began.elapsed().as_millis()));
+            }
+            result
+        } else if fast {
             // Forced, always: the fast session knows nothing of what the gray one has drawn there
             // since (the module's notes, 2), and its rects are the pen's, small. The gray session
             // is then the one that no longer knows what is there.
@@ -636,6 +719,46 @@ mod tests {
                 }
             }
             assert_eq!(inside, r.w * r.h);
+        }
+    }
+
+    #[test]
+    fn a_large_fast_frame_written_in_one_pass_is_what_the_session_would_have_sent() {
+        let (pw, ph) = (16, 24);
+        for rot in 0..4 {
+            for invert in [false, true] {
+                let mut s = bare(pw, ph, rot);
+                s.invert = invert;
+                let (lw, lh) = s.logical();
+                let c = numbered(lw, lh);
+                let r = s.to_panel(Rect { x: 3, y: 2, w: 9, h: 11 });
+                // the session's way: staged as dots into RGBA, of which the core sends the upper four bits
+                s.stage(&c, r, true);
+                // the one pass, into a plane of its own with a longer row than the panel's
+                let pstride = pw as usize + 5;
+                let mut plane = vec![9u8; pstride * ph as usize];
+                let mut ink = vec![9u8; (pw * ph) as usize];
+                for row in r.y..r.y + r.h {
+                    let (from, step) = walk(rot, pw, ph, c.stride as isize, r.x, row);
+                    let at = row as usize * pstride + r.x as usize;
+                    let to = (row * pw + r.x) as usize;
+                    fast_row(&c.px, from, step, invert, r.x, row, &mut plane[at..at + r.w as usize], Some(&mut ink[to..to + r.w as usize]));
+                }
+                for y in 0..ph {
+                    for x in 0..pw {
+                        let inside = x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+                        let got = plane[y as usize * pstride + x as usize];
+                        if inside {
+                            let staged = s.rgba[((y * pw + x) * 4) as usize];
+                            assert!(staged == 0 || staged == 255);
+                            assert_eq!(got, staged >> 4, "rot {rot} invert {invert} at {x},{y}");
+                        } else {
+                            assert_eq!(got, 9, "rot {rot}: {x},{y} outside the rect was written");
+                            assert_eq!(ink[(y * pw + x) as usize], 9);
+                        }
+                    }
+                }
+            }
         }
     }
 
