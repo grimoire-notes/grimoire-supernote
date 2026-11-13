@@ -91,8 +91,8 @@ class ShellActivity : Activity(), Core.Listener {
             syncLayer()
             lostFocus = true
         } else if (lostFocus && core.running) {
-            // The system's window is gone and has left its traces: the whole picture again, with
-            // the firmware's flash (the core's platform answers with "refresh").
+            // The system's window is gone and has left its traces, and its own rendering of this
+            // layer: the core's platform draws the whole picture again through the driver.
             lostFocus = false
             screen.systemGaveBack()
         } else syncLayer()
@@ -170,22 +170,10 @@ class ShellActivity : Activity(), Core.Listener {
     }
 
     override fun onRefresh() {
-        if (!driver) { screen.invalidate(); return }
-        // The core asked for a full refresh and has drawn the picture through the driver. The
-        // firmware's display manager can make the next frame the system draws a full flashing
-        // refresh: ask for that, then give it the frame (this layer, which is the same picture).
-        if (!flashedOnce) Log.i(Core.TAG, "shell: full refresh through the firmware (sendOneFullFrame, then one redraw)")
-        try {
-            val eink = getSystemService("eink")
-            eink?.javaClass?.getMethod("sendOneFullFrame")?.invoke(eink)
-        } catch (t: Throwable) {
-            if (!flashedOnce) Log.w(Core.TAG, "shell: the firmware's full refresh is not there: $t")
-        }
-        flashedOnce = true
-        behind = false
-        screen.invalidate()
+        // Only without the driver. (The firmware's own full-frame flash was tried for this and
+        // dropped: it redraws through the system's path, which renders grays in other tones.)
+        if (!driver) screen.invalidate()
     }
-    private var flashedOnce = false
 
     override fun onChanged() {
         // The core drew through the driver: the layer is behind until it is next needed (syncLayer).

@@ -30,8 +30,6 @@ pub struct Config {
     pub firmware: String,
     /// A file both processes map for the screen (the shell's layer paints from it), if any.
     pub screen_file: Option<String>,
-    /// A file with the flash's timings, for tuning on the device (screen.rs), if any.
-    pub flash_file: Option<String>,
     /// Where the shell's records come from, and where the few words to the shell go.
     pub input_fd: i32,
     pub output_fd: i32,
@@ -69,7 +67,6 @@ pub fn configure(c: Config) {
         s.screen.dpi = if c.dpi > 0.0 { c.dpi } else { 300.0 };
         s.screen.firmware = c.firmware;
         s.screen.screen_file = c.screen_file;
-        s.screen.flash_file = c.flash_file;
         s.pens.fd = c.input_fd;
         s.pens.dpi = if c.dpi > 0.0 { c.dpi } else { 300.0 };
         s.pens.w = c.w.max(1) as f32;
@@ -201,20 +198,20 @@ impl Platform for Tablet {
         }
     }
     fn input_poll(&self, ev: &mut InEvent, timeout_ms: i32) -> i32 {
-        let (got, repainted, fd) = with(|s| {
-            s.screen.commit();
-            let got = s.pens.poll(ev, timeout_ms);
-            let mut repainted = false;
-            if s.pens.exposed {
-                s.pens.exposed = false;
-                repainted = !s.pens.away && s.screen.repaint();
+        with(|s| {
+            if !s.pens.away {
+                s.screen.settle_owed();
             }
-            (got, repainted, s.output_fd)
-        });
-        if repainted {
-            say(fd, "refresh");
-        }
-        got
+            let got = s.pens.poll(ev, timeout_ms);
+            if s.pens.exposed {
+                // Something of the system's was over the app and is gone: the picture again.
+                s.pens.exposed = false;
+                if !s.pens.away {
+                    s.screen.repaint();
+                }
+            }
+            got
+        })
     }
     fn input_watch_fd(&self, fd: i32) {
         with(|s| s.pens.watch_fd = fd);
