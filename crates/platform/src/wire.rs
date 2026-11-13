@@ -7,10 +7,16 @@
 //! |---|---|
 //! | 1 PEN | u8 action, u8 tool, u8 buttons, u8 flags, f32 x, f32 y, f32 pressure, f32 tilt_x, f32 tilt_y, i64 time |
 //! | 2 TOUCH | u8 action, u8 count, u8 index, u8 0, i64 time, then count times: i32 id, f32 x, f32 y, f32 major, f32 pressure |
-//! | 3 KEY | u8 action, u8 from, u16 repeat count, i32 key code, i32 scan code, i64 time |
+//! | 3 KEY | u8 action, u8 from, u16 repeat count, i32 key code, i32 scan code, i64 time, i32 device |
 //! | 4 LIFE | u8 what |
 //! | 5 BATTERY | i8 percent, u8 charging |
 //! | 6 TURN | u8 quarter turns clockwise the tablet is held at (0 upright), from the system's sensor |
+//! | 7 HID | i32 device, u8 came (1) or went (0), u8 controller (1) or keyboard (0), u16 vendor, u16 product, u8 name length, the name |
+//! | 8 HAT | i32 device, u8 axis (0 across, 1 down), i8 value (-1, 0, 1) |
+//!
+//! A key's scan code is the device's own number for it (the Linux input code), which is what the
+//! core's shortcuts are written in; `device` is the system's id for the keyboard or controller it
+//! came from, as HID announced it (-1 from a shell that does not say).
 //!
 //! Positions are screen pixels. Times are nanoseconds on the clock the system stamps input with
 //! (CLOCK_MONOTONIC). Tilt is in degrees from upright, x lean and y lean.
@@ -21,6 +27,8 @@ pub const KEY: u16 = 3;
 pub const LIFE: u16 = 4;
 pub const BATTERY: u16 = 5;
 pub const TURN: u16 = 6;
+pub const HID: u16 = 7;
+pub const HAT: u16 = 8;
 
 pub const HEADER: usize = 4;
 
@@ -95,7 +103,11 @@ pub enum Record {
     Pen(Pen),
     Touch(Touch),
     /// `code` is the system's name for the key, `scan` the device's own number for it.
-    Key { down: bool, from: u8, repeat: u16, code: i32, scan: i32, t_ns: i64 },
+    Key { down: bool, from: u8, repeat: u16, code: i32, scan: i32, t_ns: i64, device: i32 },
+    /// A keyboard or controller came or went.
+    Hid { device: i32, came: bool, controller: bool, vendor: u16, product: u16, name: Vec<u8> },
+    /// A controller's direction pad, where it reports one as an axis.
+    Hat { device: i32, axis: u8, value: i8 },
     Life(u8),
     Battery { percent: i32, charging: bool },
     /// How the tablet is held: quarter turns clockwise, 0..3.
@@ -161,7 +173,17 @@ pub fn parse(buf: &[u8]) -> Option<(Record, usize)> {
             code: i32_at(p, 4),
             scan: i32_at(p, 8),
             t_ns: i64_at(p, 12),
+            device: if len >= 24 { i32_at(p, 20) } else { -1 },
         },
+        HID if len >= 11 && len >= 11 + p[10] as usize => Record::Hid {
+            device: i32_at(p, 0),
+            came: p[4] != 0,
+            controller: p[5] != 0,
+            vendor: u16::from_le_bytes([p[6], p[7]]),
+            product: u16::from_le_bytes([p[8], p[9]]),
+            name: p[11..11 + p[10] as usize].to_vec(),
+        },
+        HAT if len >= 6 => Record::Hat { device: i32_at(p, 0), axis: p[4], value: p[5] as i8 },
         LIFE if len >= 1 => Record::Life(p[0]),
         BATTERY if len >= 2 => Record::Battery { percent: p[0] as i8 as i32, charging: p[1] != 0 },
         TURN if len >= 1 => Record::Turn(p[0] & 3),
@@ -194,13 +216,29 @@ pub fn encode(record: &Record, out: &mut Vec<u8>) {
             }
             TOUCH
         }
-        Record::Key { down, from, repeat, code, scan, t_ns } => {
+        Record::Key { down, from, repeat, code, scan, t_ns, device } => {
             out.extend_from_slice(&[if *down { 0 } else { 1 }, *from]);
             out.extend_from_slice(&repeat.to_le_bytes());
             out.extend_from_slice(&code.to_le_bytes());
             out.extend_from_slice(&scan.to_le_bytes());
             out.extend_from_slice(&t_ns.to_le_bytes());
+            out.extend_from_slice(&device.to_le_bytes());
             KEY
+        }
+        Record::Hid { device, came, controller, vendor, product, name } => {
+            out.extend_from_slice(&device.to_le_bytes());
+            out.extend_from_slice(&[*came as u8, *controller as u8]);
+            out.extend_from_slice(&vendor.to_le_bytes());
+            out.extend_from_slice(&product.to_le_bytes());
+            let n = name.len().min(255);
+            out.push(n as u8);
+            out.extend_from_slice(&name[..n]);
+            HID
+        }
+        Record::Hat { device, axis, value } => {
+            out.extend_from_slice(&device.to_le_bytes());
+            out.extend_from_slice(&[*axis, *value as u8]);
+            HAT
         }
         Record::Life(what) => {
             out.push(*what);
@@ -230,7 +268,9 @@ mod tests {
         let records = vec![
             Record::Pen(Pen { action: PEN_DOWN, tool: TOOL_ERASER, buttons: BUTTON_FIRST, flags: 1, x: 12.5, y: 2559.75, pressure: 0.5, tilt_x: -30.0, tilt_y: 12.0, t_ns: 8_520_422_738_000 }),
             Record::Touch(Touch { action: TOUCH_MORE, index: 1, t_ns: 77, fingers: vec![Finger { id: 0, x: 1.0, y: 2.0, major: 60.0, pressure: 0.5 }, Finger { id: 3, x: 100.0, y: 200.0, major: 90.0, pressure: 0.9 }] }),
-            Record::Key { down: true, from: FROM_STRIP, repeat: 3, code: 309, scan: 199, t_ns: 5 },
+            Record::Key { down: true, from: FROM_STRIP, repeat: 3, code: 309, scan: 199, t_ns: 5, device: 7 },
+            Record::Hid { device: 12, came: true, controller: true, vendor: 0x2dc8, product: 0x6101, name: b"A controller".to_vec() },
+            Record::Hat { device: 12, axis: 1, value: -1 },
             Record::Life(LIFE_PAUSE),
             Record::Battery { percent: -1, charging: true },
             Record::Turn(3),

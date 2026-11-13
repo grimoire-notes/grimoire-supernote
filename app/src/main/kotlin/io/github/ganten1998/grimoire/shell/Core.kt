@@ -29,6 +29,8 @@ class Core(private val context: Context, private val listener: Listener) {
         fun onChanged()
         /** Through the driver: a redraw went out that should also wipe the ghosts of earlier pictures. */
         fun onFlash()
+        /** The core's "Sleep after: never" (true), or any other setting of it (false). */
+        fun onAwake(keep: Boolean)
         /** The program ended, with its exit status. */
         fun onExit(status: Int)
     }
@@ -90,6 +92,7 @@ class Core(private val context: Context, private val listener: Listener) {
                         "refresh" -> main.post { listener.onRefresh() }
                         "changed" -> main.post { listener.onChanged() }
                         "flash" -> main.post { listener.onFlash() }
+                        "awake" -> { val keep = parts[1] == "1"; main.post { listener.onAwake(keep) } }
                     }
                 } catch (_: Throwable) { Log.w(TAG, "a word not understood: $line") }
             }

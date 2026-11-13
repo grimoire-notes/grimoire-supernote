@@ -249,9 +249,11 @@ impl Platform for Tablet {
     fn input_watch_fd(&self, fd: i32) {
         with(|s| s.pens.watch_fd = fd);
     }
-    fn input_shortcuts_enable(&self, _enabled: bool) {}
-    fn input_hids(&self, _out: &mut [InputHid]) -> i32 {
-        0
+    fn input_shortcuts_enable(&self, enabled: bool) {
+        with(|s| s.pens.set_keys_on(enabled));
+    }
+    fn input_hids(&self, out: &mut [InputHid]) -> i32 {
+        with(|s| s.pens.hid_list(out))
     }
     fn input_set_orientation(&self, quarter_turns: i32) {
         with(|s| s.pens.rot = quarter_turns & 3);
@@ -309,7 +311,11 @@ impl Platform for Tablet {
     fn sys_kindle_ui(&self, _run: bool) -> bool {
         false
     }
-    fn sys_prevent_sleep(&self, _prevent: bool) {}
+    // "Sleep after: never": the system sleeps by its own clock, and the shell can ask it not to
+    // while the app is in front. (Sending the tablet to sleep is not an app's to do: sys_request_sleep.)
+    fn sys_prevent_sleep(&self, prevent: bool) {
+        say(with(|s| s.output_fd), if prevent { "awake 1" } else { "awake 0" });
+    }
     fn sys_activity(&self) {}
     fn sys_battery(&self) -> Battery {
         with(|s| s.pens.battery)

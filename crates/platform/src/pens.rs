@@ -8,8 +8,20 @@
 //! the two-finger sessions (pinch, pan) and the gestures (two fingers down opens the Graph).
 
 use crate::wire::{self, Record};
+use grimoire::hidkeys::{hidkeys_event, hidkeys_mods, hidkeys_name, hidkeys_pointer_mods, hidkeys_set_mods_held, HidKeys, HidKind, HidPress};
 use grimoire::prelude::*;
 use std::collections::VecDeque;
+
+/// A keyboard or controller the shell announced: what the core's own devices keep of one
+/// (input_evdev.rs), with the system's id for it in place of a device node.
+struct Hid {
+    device: i32,
+    name: FixedStr<41>,
+    kind: HidKind,
+    vendor: u16,
+    product: u16,
+    keys: HidKeys,
+}
 
 pub(crate) struct Pens {
     /// where the records come from (the shell's pipe), or -1
@@ -23,6 +35,10 @@ pub(crate) struct Pens {
     /// how the tablet is held, as the shell's sensor last said (quarter turns clockwise); None
     /// until it says anything (no sensor, or not yet)
     pub turn: Option<i32>,
+    /// the keyboards and controllers attached now, and whether their keys are read at all (the
+    /// core says: only while its Shortcuts setting is on, as on its other devices)
+    hids: Vec<Hid>,
+    keys_on: bool,
     /// the system may have drawn on the panel since the display half last looked (the app was
     /// away, the side strip was touched)
     pub system_drew: bool,
@@ -57,6 +73,8 @@ impl Default for Pens {
             h: 1.0,
             rot: 0,
             turn: None,
+            hids: Vec::new(),
+            keys_on: false,
             system_drew: false,
             pen_at: 0,
             buf: Vec::new(),
@@ -112,8 +130,118 @@ impl Pens {
         for e in &out.ev[..out.n] {
             let mut e = *e;
             e.t_ms = now;
+            e.key_mods |= self.pointer_mods(e.type_);
             self.queue.push_back(e);
         }
+    }
+
+    // ---- keyboards and controllers --------------------------------------------------------------
+
+    /// The modifier keys held on the keyboards, for a pen or touch event (a modifier alone is no
+    /// event: Shift held while New page is tapped opens its count pad).
+    fn pointer_mods(&self, t: InType) -> u32 {
+        hidkeys_pointer_mods(t, self.hids.iter().filter(|h| h.kind == HidKind::Keyboard).map(|h| &h.keys))
+    }
+
+    fn mods_sync(&self) {
+        hidkeys_set_mods_held(self.hids.iter().fold(0, |m, h| m | hidkeys_mods(&h.keys)));
+    }
+
+    fn announce(&mut self, i: usize, type_: InType) {
+        if !self.keys_on {
+            return;
+        }
+        let h = &self.hids[i];
+        let e = InEvent {
+            type_,
+            gamepad: h.kind == HidKind::Gamepad,
+            t_ms: now_ms(),
+            hid_name: h.name,
+            hid_vendor: h.vendor,
+            hid_product: h.product,
+            ..InEvent::default()
+        };
+        self.queue.push_back(e);
+    }
+
+    /// A keyboard or controller came or went.
+    fn hid(&mut self, device: i32, came: bool, controller: bool, vendor: u16, product: u16, raw: &[u8]) {
+        let at = self.hids.iter().position(|h| h.device == device);
+        if came {
+            if at.is_some() {
+                return;
+            }
+            let mut shown = String::new();
+            hidkeys_name(&mut shown, 41, raw);
+            let kind = if controller { HidKind::Gamepad } else { HidKind::Keyboard };
+            self.hids.push(Hid { device, name: FixedStr::from_str(&shown), kind, vendor, product, keys: HidKeys::default() });
+            grimoire::util::qlog_str(&format!("input: {} \"{shown}\" came", if controller { "controller" } else { "keyboard" }));
+            self.announce(self.hids.len() - 1, InType::HidAttach);
+        } else if let Some(i) = at {
+            // (what it held gets no release: the core lets a held action go at the detach itself)
+            self.announce(i, InType::HidDetach);
+            self.hids.remove(i);
+            self.mods_sync();
+        }
+    }
+
+    /// One key, button or direction of an announced device, in the Linux input numbers the core's
+    /// shortcuts are written in (type 1 a key with value 1 down and 0 up; type 3 a direction pad's
+    /// axis 16 or 17). The core's own rules decide what it is: a new press, a release, or nothing
+    /// (a repeat, a modifier alone).
+    fn key(&mut self, device: i32, type_: i32, code: i32, value: i32) {
+        if !self.keys_on {
+            return;
+        }
+        let Some(i) = self.hids.iter().position(|h| h.device == device) else { return };
+        let mut out = [HidPress::default(); 2];
+        let h = &mut self.hids[i];
+        let n = hidkeys_event(&mut h.keys, h.kind, type_, code, value, &mut out);
+        let (name, vendor, product) = (h.name, h.vendor, h.product);
+        for p in &out[..n as usize] {
+            self.queue.push_back(InEvent {
+                type_: if p.up { InType::KeyUp } else { InType::Key },
+                value: p.code,
+                key_mods: p.mods as u32,
+                gamepad: p.gamepad,
+                t_ms: now_ms(),
+                hid_name: name,
+                hid_vendor: vendor,
+                hid_product: product,
+                ..InEvent::default()
+            });
+        }
+        if type_ == 1 {
+            self.mods_sync();
+        }
+    }
+
+    /// The core's Shortcuts setting: keys are read only while it is on. Turned on, it hears of the
+    /// devices that are there.
+    pub(crate) fn set_keys_on(&mut self, on: bool) {
+        if on == self.keys_on {
+            return;
+        }
+        self.keys_on = on;
+        if on {
+            for i in 0..self.hids.len() {
+                self.announce(i, InType::HidAttach);
+            }
+        } else {
+            for h in &mut self.hids {
+                h.keys = HidKeys::default();
+            }
+            self.mods_sync();
+        }
+    }
+
+    /// The devices attached, for the core's Shortcuts sheet.
+    pub(crate) fn hid_list(&self, out: &mut [InputHid]) -> i32 {
+        let n = self.hids.len().min(out.len());
+        for (o, h) in out.iter_mut().zip(&self.hids) {
+            *o = InputHid { name: h.name, gamepad: h.kind == HidKind::Gamepad, held: false, switch_layout: false, vendor: h.vendor, product: h.product };
+        }
+        n as i32
     }
 
     /// A place on the panel, in the system's upright pixels, on the core's logical screen: the
@@ -216,6 +344,7 @@ impl Pens {
         e.eraser = p.tool == wire::TOOL_ERASER;
         e.side_button = self.side;
         e.side_button2 = self.side2;
+        e.key_mods |= self.pointer_mods(type_);
         if let Some(hook) = self.sample_hook {
             hook(&mut e);
         }
@@ -299,15 +428,19 @@ impl Pens {
                 e.value = quarters as i32;
                 self.queue.push_back(e);
             }
-            Record::Key { from, .. } => {
+            Record::Key { down, from, repeat, scan, device, .. } => {
                 // The side strip's two slides are the system's on the owner's tablet (up: its full
                 // refresh, down: its side menu), and the strip sends keys for any touch of it, a
                 // resting hand included. None is the core's. A touch of it only says that the
                 // system may be about to draw.
                 if from == wire::FROM_STRIP {
                     self.system_drew = true;
+                } else if repeat == 0 && scan > 0 {
+                    self.key(device, 1, scan, down as i32);
                 }
             }
+            Record::Hid { device, came, controller, vendor, product, name } => self.hid(device, came, controller, vendor, product, &name),
+            Record::Hat { device, axis, value } => self.key(device, 3, 16 + (axis & 1) as i32, value as i32),
             Record::Life(_) | Record::Other(_) => {}
         }
     }
@@ -503,6 +636,62 @@ mod tests {
         // the panel's top left is the logical top right when held that way
         let down = ev.iter().find(|e| e.type_ == InType::TouchDown).expect("the finger's down");
         assert_eq!((down.x, down.y), (2559.0, 0.0));
+        // SAFETY: closing the two descriptors this test made.
+        unsafe { libc::close(r); libc::close(w); }
+    }
+
+    #[test]
+    fn a_keyboard_and_a_controller_reach_the_core_as_its_own_devices_do() {
+        let (r, w) = pipe();
+        let mut p = Pens { fd: r, w: 1920.0, h: 2560.0, ..Pens::default() };
+        assert_eq!(p.open(), 0);
+        let key = |device, scan, down| Record::Key { down, from: wire::FROM_KEYBOARD, repeat: 0, code: 0, scan, t_ns: 0, device };
+        // Shortcuts off: the devices are known, and nothing of them is an event.
+        send(w, &[
+            Record::Hid { device: 4, came: true, controller: false, vendor: 0x05ac, product: 0x024f, name: b"  A  keyboard\x01".to_vec() },
+            key(4, 30, true),
+            key(4, 30, false),
+        ]);
+        assert!(drain(&mut p).is_empty());
+        let mut list = [InputHid::default(); 4];
+        assert_eq!(p.hid_list(&mut list), 1);
+        assert!(!list[0].gamepad && list[0].vendor == 0x05ac);
+        // On: the core hears of what is attached, then of what comes.
+        p.set_keys_on(true);
+        send(w, &[Record::Hid { device: 9, came: true, controller: true, vendor: 0, product: 0, name: b"Pad".to_vec() }]);
+        let ev = drain(&mut p);
+        assert_eq!(ev.iter().map(|e| (e.type_, e.gamepad)).collect::<Vec<_>>(), vec![(InType::HidAttach, false), (InType::HidAttach, true)]);
+        assert_eq!(ev[1].hid_name.as_str(), "Pad");
+        // Shift is held, never an event; the key under it carries it, and so does a pen that lands.
+        send(w, &[
+            key(4, 42, true),
+            key(4, 30, true),
+            Record::Key { down: true, from: wire::FROM_KEYBOARD, repeat: 1, code: 0, scan: 30, t_ns: 0, device: 4 },
+            key(4, 30, false),
+            Record::Pen(Pen { action: wire::PEN_DOWN, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 5.0, y: 5.0, pressure: 0.5, tilt_x: 0.0, tilt_y: 0.0, t_ns: 1 }),
+            key(4, 42, false),
+        ]);
+        let ev = drain(&mut p);
+        assert_eq!(ev.iter().map(|e| e.type_).collect::<Vec<_>>(), vec![InType::Key, InType::KeyUp, InType::PenDown]);
+        assert_eq!((ev[0].value, ev[0].key_mods, ev[0].gamepad), (30, KEYMOD_SHIFT as u32, false));
+        assert_eq!(ev[0].hid_vendor, 0x05ac);
+        assert_eq!(ev[2].key_mods, KEYMOD_SHIFT as u32);
+        // A controller's button, its direction pad as an axis, and its going.
+        send(w, &[
+            key(9, 304, true),
+            key(9, 304, false),
+            Record::Hat { device: 9, axis: 1, value: -1 },
+            Record::Hat { device: 9, axis: 1, value: 0 },
+            key(77, 30, true), // (a device nobody announced)
+            Record::Hid { device: 9, came: false, controller: true, vendor: 0, product: 0, name: Vec::new() },
+        ]);
+        let ev = drain(&mut p);
+        assert_eq!(
+            ev.iter().map(|e| (e.type_, e.value, e.gamepad)).collect::<Vec<_>>(),
+            vec![(InType::Key, 304, true), (InType::KeyUp, 304, true), (InType::Key, 544, true), (InType::KeyUp, 544, true), (InType::HidDetach, 0, true)]
+        );
+        assert_eq!(p.hid_list(&mut list), 1);
+        hidkeys_set_mods_held(0);
         // SAFETY: closing the two descriptors this test made.
         unsafe { libc::close(r); libc::close(w); }
     }

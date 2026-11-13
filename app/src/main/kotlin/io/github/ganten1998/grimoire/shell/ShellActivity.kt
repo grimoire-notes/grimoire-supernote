@@ -10,6 +10,7 @@ import android.graphics.Point
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.input.InputManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Bundle
@@ -20,9 +21,11 @@ import android.util.Log
 import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.View
+import android.view.WindowManager
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
@@ -118,6 +121,7 @@ class ShellActivity : Activity(), Core.Listener {
     override fun onResume() {
         super.onResume()
         if (!Environment.isExternalStorageManager()) { askForFiles(); return }
+        if (!started && !notes.getBoolean(NOTE_ERASER, false)) { eraserNote(); return }
         clearNotice()
         syncLayer()
         if (!started) {
@@ -171,6 +175,7 @@ class ShellActivity : Activity(), Core.Listener {
 
     override fun onDestroy() {
         watchTurn(false)
+        if (watching) (getSystemService(Context.INPUT_SERVICE) as? InputManager)?.unregisterInputDeviceListener(deviceListener)
         try { unregisterReceiver(battery) } catch (_: Throwable) { }
         core.stop(wire)
         screen.detach()
@@ -203,6 +208,14 @@ class ShellActivity : Activity(), Core.Listener {
         // A program just started knows nothing of how the tablet is held: the next reading tells it.
         turn = -1
         watchTurn(true)
+        // Nor of the keyboards and controllers that are there.
+        hids.clear()
+        watchDevices()
+    }
+
+    override fun onAwake(keep: Boolean) {
+        if (keep) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     override fun onDamage(r: Rect) {
@@ -287,6 +300,26 @@ class ShellActivity : Activity(), Core.Listener {
         frame.addView(box, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
     }
 
+    private val notes by lazy { getSharedPreferences("notes", Context.MODE_PRIVATE) }
+
+    /**
+     * Once, before the first start: the one setting of the tablet's that Grimoire's pen handling
+     * depends on and cannot see or change. (On the owner's tablet, 2026-11-11: with it off, a pen's
+     * eraser end is reported as a plain tip; with it on, as an eraser, with pressure and tilt.)
+     */
+    private fun eraserNote() {
+        say("If your pen has an eraser on its other end (the Kindle Scribe's pen does), the tablet reports it as " +
+            "an eraser only with Compatibility Mode on:\n\n" +
+            "Settings > Display & Input > Stylus > Stylus & Eraser > Compatibility Mode\n\n" +
+            "Without it the eraser end writes like the tip. Supernote's own pens have no eraser end and need nothing.",
+            "OK") {
+            notes.edit().putBoolean(NOTE_ERASER, true).apply()
+            clearNotice()
+            syncLayer()
+            screen.post { start() }
+        }
+    }
+
     private fun askForFiles() {
         say("Grimoire keeps its notebooks in Document/Grimoire, where the Files app and USB can see them.\n\n" +
             "For that it needs the \"all files access\" permission. Turn it on for Grimoire on the next page, then come back.",
@@ -302,24 +335,117 @@ class ShellActivity : Activity(), Core.Listener {
     private companion object {
         /** From the core's last word for a flash to the call (ms). */
         const val FLASH_AFTER_MS = 300L
+        const val NOTE_ERASER = "eraser-end-1"
         /** A quarter turn counts within this many degrees of its middle. */
         const val TURN_WITHIN = 30
+        /** The core's key number for a controller's left analog trigger; the right one is the next (hidkeys.rs). */
+        const val TRIGGER_LEFT = 0x2fe
     }
 
-    // ---- keys ---------------------------------------------------------------------------------------
+    // ---- keyboards and controllers ------------------------------------------------------------------
+
+    /**
+     * The keyboards and controllers the core has been told of, by the system's id: only what is
+     * plugged in or paired from outside (the tablet's own keys, its side strip and its cover switch
+     * are the system's). Each maps to whether it is a controller.
+     */
+    private val hids = HashMap<Int, Boolean>()
+    /** A controller's direction pad and triggers as last sent, by device: hat x, hat y, left, right. */
+    private val axes = HashMap<Int, IntArray>()
+    private var watching = false
+
+    private val deviceListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(id: Int) { announce(InputDevice.getDevice(id)) }
+        override fun onInputDeviceChanged(id: Int) { }
+        override fun onInputDeviceRemoved(id: Int) {
+            val controller = hids.remove(id) ?: return
+            axes.remove(id)
+            if (core.running) { wire.hid(id, false, controller, 0, 0, ""); core.send(wire) }
+        }
+    }
+
+    /** Whether the device is a keyboard (false) or a controller (true) from outside; null for anything else. */
+    private fun outside(d: InputDevice): Boolean? {
+        if (d.isVirtual || !d.isExternal) return null
+        val pad = InputDevice.SOURCE_GAMEPAD
+        val stick = InputDevice.SOURCE_JOYSTICK
+        return when {
+            d.sources and pad == pad || d.sources and stick == stick -> true
+            d.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC -> false
+            else -> null
+        }
+    }
+
+    private fun announce(d: InputDevice?) {
+        if (d == null || !core.running || hids.containsKey(d.id)) return
+        val controller = outside(d) ?: return
+        hids[d.id] = controller
+        wire.hid(d.id, true, controller, d.vendorId, d.productId, d.name ?: "")
+        core.send(wire)
+    }
+
+    private fun watchDevices() {
+        if (!watching) {
+            watching = true
+            (getSystemService(Context.INPUT_SERVICE) as? InputManager)?.registerInputDeviceListener(deviceListener, null)
+        }
+        for (id in InputDevice.getDeviceIds()) announce(InputDevice.getDevice(id))
+    }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (core.running && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
+            val device = event.device
             // (the tablet's side strip is an input device of its own, "ratta-slide" on the owner's)
-            val from = when {
-                event.device?.name?.contains("slide", ignoreCase = true) == true -> Wire.FROM_STRIP
-                event.source and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD -> Wire.FROM_CONTROLLER
-                else -> Wire.FROM_KEYBOARD
+            if (device?.name?.contains("slide", ignoreCase = true) == true) {
+                wire.key(event.action == KeyEvent.ACTION_DOWN, Wire.FROM_STRIP, event.repeatCount, event.keyCode,
+                    event.scanCode, event.eventTime * 1_000_000L, event.deviceId)
+                core.send(wire)
+            } else if (device != null) {
+                announce(device)
+                val controller = hids[device.id]
+                if (controller != null) {
+                    // A keyboard's or controller's key is the core's and nobody else's: left to the
+                    // system, Esc would close the app as "back", and the arrows would look for a focus.
+                    wire.key(event.action == KeyEvent.ACTION_DOWN, if (controller) Wire.FROM_CONTROLLER else Wire.FROM_KEYBOARD,
+                        event.repeatCount, event.keyCode, event.scanCode, event.eventTime * 1_000_000L, device.id)
+                    core.send(wire)
+                    return true
+                }
             }
-            wire.key(event.action == KeyEvent.ACTION_DOWN, from, event.repeatCount, event.keyCode, event.scanCode,
-                event.eventTime * 1_000_000L)
-            core.send(wire)
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    /**
+     * A controller's direction pad and analog triggers come as axes. The pad goes on as it is; a
+     * trigger is a button for the core, pressed past half its travel and let go at a quarter (the
+     * core's own rule, hidkeys.rs), under the two key numbers the core keeps for them.
+     */
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        val stick = InputDevice.SOURCE_JOYSTICK
+        if (core.running && event.source and stick == stick && event.action == MotionEvent.ACTION_MOVE) {
+            val device = event.device
+            if (device != null) {
+                announce(device)
+                if (hids[device.id] == true) {
+                    val was = axes.getOrPut(device.id) { IntArray(4) }
+                    val hat = intArrayOf(Math.round(event.getAxisValue(MotionEvent.AXIS_HAT_X)), Math.round(event.getAxisValue(MotionEvent.AXIS_HAT_Y)))
+                    for (axis in 0..1) if (hat[axis] != was[axis]) { was[axis] = hat[axis]; wire.hat(device.id, axis, hat[axis]) }
+                    val pull = floatArrayOf(
+                        maxOf(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE)),
+                        maxOf(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS)))
+                    for (side in 0..1) {
+                        val held = if (was[2 + side] != 0) pull[side] > 0.25f else pull[side] > 0.5f
+                        if (held != (was[2 + side] != 0)) {
+                            was[2 + side] = if (held) 1 else 0
+                            wire.key(held, Wire.FROM_CONTROLLER, 0, 0, TRIGGER_LEFT + side, event.eventTime * 1_000_000L, device.id)
+                        }
+                    }
+                    if (!wire.isEmpty) core.send(wire)
+                    return true
+                }
+            }
+        }
+        return super.dispatchGenericMotionEvent(event)
     }
 }

@@ -30,10 +30,23 @@ class Wire {
         buffer.putInt(id).putFloat(x).putFloat(y).putFloat(major).putFloat(pressure)
     }
 
-    fun key(down: Boolean, from: Int, repeat: Int, code: Int, scan: Int, timeNs: Long) {
-        buffer.putShort(KEY).putShort(20)
+    fun key(down: Boolean, from: Int, repeat: Int, code: Int, scan: Int, timeNs: Long, device: Int) {
+        buffer.putShort(KEY).putShort(24)
         buffer.put(if (down) 0 else 1).put(from.toByte()).putShort(repeat.coerceIn(0, 65535).toShort())
-        buffer.putInt(code).putInt(scan).putLong(timeNs)
+        buffer.putInt(code).putInt(scan).putLong(timeNs).putInt(device)
+    }
+
+    /** A keyboard or controller came or went. */
+    fun hid(device: Int, came: Boolean, controller: Boolean, vendor: Int, product: Int, name: String) {
+        val bytes = name.toByteArray(Charsets.UTF_8).let { if (it.size > 120) it.copyOf(120) else it }
+        buffer.putShort(HID).putShort((11 + bytes.size).toShort())
+        buffer.putInt(device).put(if (came) 1 else 0).put(if (controller) 1 else 0)
+        buffer.putShort(vendor.toShort()).putShort(product.toShort()).put(bytes.size.toByte()).put(bytes)
+    }
+
+    /** A controller's direction pad where it is an axis: axis 0 across, 1 down; value -1, 0 or 1. */
+    fun hat(device: Int, axis: Int, value: Int) {
+        buffer.putShort(HAT).putShort(6).putInt(device).put(axis.toByte()).put(value.toByte())
     }
 
     fun life(what: Int) { buffer.putShort(LIFE).putShort(1).put(what.toByte()) }
@@ -52,6 +65,8 @@ class Wire {
         const val LIFE: Short = 4
         const val BATTERY: Short = 5
         const val TURN: Short = 6
+        const val HID: Short = 7
+        const val HAT: Short = 8
 
         const val PEN_DOWN = 0
         const val PEN_MOVE = 1

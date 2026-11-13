@@ -4,6 +4,9 @@
          there need this, granted by the owner on the app's Settings page. -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
+    <!-- Share and Live view: Grimoire's own small web server on the local network, started only
+         from its Share screen. Nothing is fetched from anywhere. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher" android:theme="@style/ShellTheme"
         android:allowBackup="false">
         <activity android:name=".ShellActivity" android:exported="true"

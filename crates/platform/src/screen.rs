@@ -6,7 +6,7 @@
 //! | the core asks | the panel gets |
 //! |---|---|
 //! | Fast (live ink) | a fast binary update: the rect in black and white dots (an ordered dither) |
-//! | Ui | a gray update of the rect |
+//! | Ui | a gray update of the rect; a flash after it when it is half the panel or more (note 5) |
 //! | Clean | a gray update of the rect, then a flash (note 5) |
 //! | Full | a gray update of the whole screen, then a flash (note 5) |
 //!
@@ -539,7 +539,12 @@ impl Screen {
             }
         }
         // (an update still owed goes out at the next round of the loop, before the shell acts on the word)
-        if !fast && matches!(mode, RefreshMode::Full | RefreshMode::Clean) {
+        // A flash follows a Full and a Clean, and any other gray update that changed half the
+        // panel or more: since the core's 2.1.0-beta.2 a page turn at the fitted view is a Ui of
+        // the whole screen, which on its own devices leaves nothing behind and here leaves the
+        // page before (the module's notes, 5).
+        let half = r.w as i64 * r.h as i64 * 2 >= self.w as i64 * self.h as i64;
+        if !fast && (half || matches!(mode, RefreshMode::Full | RefreshMode::Clean)) {
             Word::Flash
         } else {
             Word::None
