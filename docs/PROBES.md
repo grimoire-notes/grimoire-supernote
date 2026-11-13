@@ -96,6 +96,12 @@ Display
   panel after it, in the driver's tones. It comes by itself, within a second of the call, with
   no Android frame (build 0.7, the timed test). `(true, 1)` ("with data") flashes and puts the
   Android layer back. Grimoire's flash is the first.
+- The second update of a stroke waits 43 to 58 ms whenever the stroke begins more than about a
+  quarter of a second after the last update, with the pen-up gray update ("Settle") on or off
+  (build 0.7, 12 strokes). The keep-warm rounds of that run gave no data: the toggle moved the
+  pad, the sessions closed, and every update was refused.
+- The side strip sends keys for any touch of it (310 with repeats while held, 301, 300). Its
+  two slides are the system's: up is its full refresh, down its side menu.
 - The framework's two lists of mode names (`EPD_*` and `EINK_SHOW_MODE_*`) both call 2 the full
   gray update and 7 a partial or automatic one. A region update in mode 2 is accepted and does
   not flash (build 0.7): the picture stays as a mode 7 update leaves it. Those names do not
