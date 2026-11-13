@@ -7,9 +7,10 @@
 //! |---|---|
 //! | 1 PEN | u8 action, u8 tool, u8 buttons, u8 flags, f32 x, f32 y, f32 pressure, f32 tilt_x, f32 tilt_y, i64 time |
 //! | 2 TOUCH | u8 action, u8 count, u8 index, u8 0, i64 time, then count times: i32 id, f32 x, f32 y, f32 major, f32 pressure |
-//! | 3 KEY | u8 action, u8 0, u16 0, i32 key code, i32 scan code, i64 time |
+//! | 3 KEY | u8 action, u8 from, u16 repeat count, i32 key code, i32 scan code, i64 time |
 //! | 4 LIFE | u8 what |
 //! | 5 BATTERY | i8 percent, u8 charging |
+//! | 6 TURN | u8 quarter turns clockwise the tablet is held at (0 upright), from the system's sensor |
 //!
 //! Positions are screen pixels. Times are nanoseconds on the clock the system stamps input with
 //! (CLOCK_MONOTONIC). Tilt is in degrees from upright, x lean and y lean.
@@ -19,6 +20,7 @@ pub const TOUCH: u16 = 2;
 pub const KEY: u16 = 3;
 pub const LIFE: u16 = 4;
 pub const BATTERY: u16 = 5;
+pub const TURN: u16 = 6;
 
 pub const HEADER: usize = 4;
 
@@ -34,6 +36,11 @@ pub const TOOL_ERASER: u8 = 1;
 /// PEN buttons (bits).
 pub const BUTTON_FIRST: u8 = 1;
 pub const BUTTON_SECOND: u8 = 2;
+
+/// KEY from: a keyboard or anything unnamed, a game controller, the tablet's own side strip.
+pub const FROM_KEYBOARD: u8 = 0;
+pub const FROM_CONTROLLER: u8 = 1;
+pub const FROM_STRIP: u8 = 2;
 
 /// TOUCH actions: the first finger down, any finger moved, a further finger down or up (index
 /// says which), the last finger up, and the system taking the contacts away.
@@ -87,9 +94,12 @@ pub struct Touch {
 pub enum Record {
     Pen(Pen),
     Touch(Touch),
-    Key { down: bool, code: i32, scan: i32, t_ns: i64 },
+    /// `code` is the system's name for the key, `scan` the device's own number for it.
+    Key { down: bool, from: u8, repeat: u16, code: i32, scan: i32, t_ns: i64 },
     Life(u8),
     Battery { percent: i32, charging: bool },
+    /// How the tablet is held: quarter turns clockwise, 0..3.
+    Turn(u8),
     /// A kind this build does not know, or a payload too short for its kind: skipped.
     Other(u16),
 }
@@ -144,9 +154,17 @@ pub fn parse(buf: &[u8]) -> Option<(Record, usize)> {
             }
             Record::Touch(Touch { action: p[0], index: p[2], t_ns: i64_at(p, 4), fingers })
         }
-        KEY if len >= 20 => Record::Key { down: p[0] == 0, code: i32_at(p, 4), scan: i32_at(p, 8), t_ns: i64_at(p, 12) },
+        KEY if len >= 20 => Record::Key {
+            down: p[0] == 0,
+            from: p[1],
+            repeat: u16::from_le_bytes([p[2], p[3]]),
+            code: i32_at(p, 4),
+            scan: i32_at(p, 8),
+            t_ns: i64_at(p, 12),
+        },
         LIFE if len >= 1 => Record::Life(p[0]),
         BATTERY if len >= 2 => Record::Battery { percent: p[0] as i8 as i32, charging: p[1] != 0 },
+        TURN if len >= 1 => Record::Turn(p[0] & 3),
         other => Record::Other(other),
     };
     Some((record, HEADER + len))
@@ -176,8 +194,9 @@ pub fn encode(record: &Record, out: &mut Vec<u8>) {
             }
             TOUCH
         }
-        Record::Key { down, code, scan, t_ns } => {
-            out.extend_from_slice(&[if *down { 0 } else { 1 }, 0, 0, 0]);
+        Record::Key { down, from, repeat, code, scan, t_ns } => {
+            out.extend_from_slice(&[if *down { 0 } else { 1 }, *from]);
+            out.extend_from_slice(&repeat.to_le_bytes());
             out.extend_from_slice(&code.to_le_bytes());
             out.extend_from_slice(&scan.to_le_bytes());
             out.extend_from_slice(&t_ns.to_le_bytes());
@@ -190,6 +209,10 @@ pub fn encode(record: &Record, out: &mut Vec<u8>) {
         Record::Battery { percent, charging } => {
             out.extend_from_slice(&[*percent as i8 as u8, *charging as u8]);
             BATTERY
+        }
+        Record::Turn(quarters) => {
+            out.push(*quarters);
+            TURN
         }
         Record::Other(kind) => *kind,
     };
@@ -207,9 +230,10 @@ mod tests {
         let records = vec![
             Record::Pen(Pen { action: PEN_DOWN, tool: TOOL_ERASER, buttons: BUTTON_FIRST, flags: 1, x: 12.5, y: 2559.75, pressure: 0.5, tilt_x: -30.0, tilt_y: 12.0, t_ns: 8_520_422_738_000 }),
             Record::Touch(Touch { action: TOUCH_MORE, index: 1, t_ns: 77, fingers: vec![Finger { id: 0, x: 1.0, y: 2.0, major: 60.0, pressure: 0.5 }, Finger { id: 3, x: 100.0, y: 200.0, major: 90.0, pressure: 0.9 }] }),
-            Record::Key { down: true, code: 309, scan: 199, t_ns: 5 },
+            Record::Key { down: true, from: FROM_STRIP, repeat: 3, code: 309, scan: 199, t_ns: 5 },
             Record::Life(LIFE_PAUSE),
             Record::Battery { percent: -1, charging: true },
+            Record::Turn(3),
         ];
         let mut bytes = Vec::new();
         for r in &records {

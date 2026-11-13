@@ -18,7 +18,9 @@ import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -124,15 +126,51 @@ class ShellActivity : Activity(), Core.Listener {
         } else if (core.running) {
             wire.life(Wire.LIFE_RESUME); core.send(wire)
         }
+        watchTurn(true)
+    }
+
+    // ---- how the tablet is held ---------------------------------------------------------------------
+
+    /**
+     * The window stays upright (the manifest locks it): the panel, the driver's rectangle and the
+     * system's own gestures all are. What turns is the core's screen, which it lays out for the way
+     * the tablet is held when its own setting says to follow that. The shell only reports it, from
+     * the system's sensor: quarter turns clockwise, as the core counts them.
+     */
+    private var turnSensor: OrientationEventListener? = null
+    /** What the core was last told, -1 for nothing yet. */
+    private var turn = -1
+    private var turnSaid = false
+    private var turns = 0
+
+    private fun watchTurn(on: Boolean) {
+        if (!on) { turnSensor?.disable(); return }
+        val sensor = turnSensor ?: object : OrientationEventListener(this) {
+            override fun onOrientationChanged(degrees: Int) {
+                // (lying flat the sensor cannot tell: it stays as it was)
+                if (degrees == ORIENTATION_UNKNOWN || !core.running) return
+                val quarter = ((degrees + 45) / 90) % 4
+                // A new quarter only well inside it, so a tablet held between two does not flip back and forth.
+                val off = (degrees - quarter * 90 + 360) % 360
+                if (quarter == turn || minOf(off, 360 - off) > TURN_WITHIN) return
+                turn = quarter
+                if (turns++ < 40) core.note("shell: the tablet is held $quarter quarter(s) clockwise (the sensor says $degrees degrees)")
+                wire.turn(quarter); core.send(wire)
+            }
+        }.also { turnSensor = it }
+        if (sensor.canDetectOrientation()) sensor.enable()
+        else if (!turnSaid && core.running) { turnSaid = true; core.note("shell: no rotation sensor: the screen stays upright") }
     }
 
     override fun onPause() {
+        watchTurn(false)
         screen.removeCallbacks(flash)
         if (core.running) { wire.life(Wire.LIFE_PAUSE); core.send(wire) }
         super.onPause()
     }
 
     override fun onDestroy() {
+        watchTurn(false)
         try { unregisterReceiver(battery) } catch (_: Throwable) { }
         core.stop(wire)
         screen.detach()
@@ -162,6 +200,9 @@ class ShellActivity : Activity(), Core.Listener {
 
     override fun onReady(w: Int, h: Int) {
         screen.attach(screenFile, w, h)
+        // A program just started knows nothing of how the tablet is held: the next reading tells it.
+        turn = -1
+        watchTurn(true)
     }
 
     override fun onDamage(r: Rect) {
@@ -261,13 +302,22 @@ class ShellActivity : Activity(), Core.Listener {
     private companion object {
         /** From the core's last word for a flash to the call (ms). */
         const val FLASH_AFTER_MS = 300L
+        /** A quarter turn counts within this many degrees of its middle. */
+        const val TURN_WITHIN = 30
     }
 
     // ---- keys ---------------------------------------------------------------------------------------
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (core.running && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
-            wire.key(event.action == KeyEvent.ACTION_DOWN, event.keyCode, event.scanCode, event.eventTime * 1_000_000L)
+            // (the tablet's side strip is an input device of its own, "ratta-slide" on the owner's)
+            val from = when {
+                event.device?.name?.contains("slide", ignoreCase = true) == true -> Wire.FROM_STRIP
+                event.source and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD -> Wire.FROM_CONTROLLER
+                else -> Wire.FROM_KEYBOARD
+            }
+            wire.key(event.action == KeyEvent.ACTION_DOWN, from, event.repeatCount, event.keyCode, event.scanCode,
+                event.eventTime * 1_000_000L)
             core.send(wire)
         }
         return super.dispatchKeyEvent(event)

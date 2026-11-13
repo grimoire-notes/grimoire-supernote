@@ -18,6 +18,13 @@ pub(crate) struct Pens {
     pub watch_fd: i32,
     pub w: f32,
     pub h: f32,
+    /// the core's logical screen is the panel turned this many quarters clockwise
+    pub rot: i32,
+    /// how the tablet is held, as the shell's sensor last said (quarter turns clockwise); None
+    /// until it says anything (no sensor, or not yet)
+    pub turn: Option<i32>,
+    /// side strip keys written to the log so far
+    strip_logged: u32,
     buf: Vec<u8>,
     queue: VecDeque<InEvent>,
     ended: bool,
@@ -45,6 +52,9 @@ impl Default for Pens {
             watch_fd: -1,
             w: 1.0,
             h: 1.0,
+            rot: 0,
+            turn: None,
+            strip_logged: 0,
             buf: Vec::new(),
             queue: VecDeque::new(),
             ended: false,
@@ -102,9 +112,35 @@ impl Pens {
         }
     }
 
-    fn event(&self, type_: InType, x: f32, y: f32, t_ns: i64) -> InEvent {
+    /// A place on the panel, in the system's upright pixels, on the core's logical screen: the
+    /// panel turned `rot` quarters clockwise, as the core's own devices map it (panel_to_logical).
+    pub(crate) fn to_logical(&self, px: f32, py: f32) -> (f32, f32) {
+        let (w, h) = (self.w - 1.0, self.h - 1.0);
+        match self.rot & 3 {
+            1 => (h - py, px),
+            2 => (w - px, h - py),
+            3 => (py, w - px),
+            _ => (px, py),
+        }
+    }
+
+    /// And back.
+    pub(crate) fn to_panel(&self, lx: f32, ly: f32) -> (f32, f32) {
+        let (w, h) = (self.w - 1.0, self.h - 1.0);
+        match self.rot & 3 {
+            1 => (ly, h - lx),
+            2 => (w - lx, h - ly),
+            3 => (w - ly, lx),
+            _ => (lx, ly),
+        }
+    }
+
+    /// An event at a place on the panel (px, py): x and y on the logical screen, nx and ny the
+    /// panel's own, as on the core's other devices.
+    fn event(&self, type_: InType, px: f32, py: f32, t_ns: i64) -> InEvent {
         let (k_ms, k_us) = kernel_times(t_ns);
-        InEvent { type_, x, y, nx: x / self.w, ny: y / self.h, t_ms: now_ms(), k_ms, k_us, ..InEvent::default() }
+        let (x, y) = self.to_logical(px, py);
+        InEvent { type_, x, y, nx: px / self.w, ny: py / self.h, t_ms: now_ms(), k_ms, k_us, ..InEvent::default() }
     }
 
     fn pen(&mut self, p: wire::Pen) {
@@ -121,11 +157,12 @@ impl Pens {
         }
         self.tpen.prox = near;
         self.tpen.touching = touching;
+        let (lx, ly) = self.to_logical(p.x, p.y);
         if touching {
-            self.tpen.last = (p.x, p.y);
+            self.tpen.last = (lx, ly);
         }
         match p.action {
-            wire::PEN_HOVER => self.tpen.hover = Some((p.x, p.y, k_ms)),
+            wire::PEN_HOVER => self.tpen.hover = Some((lx, ly, k_ms)),
             wire::PEN_LEAVE => {
                 self.tpen.left_ms = now_ms();
                 self.tpen.hover = None;
@@ -158,8 +195,13 @@ impl Pens {
         };
         let mut e = self.event(type_, p.x, p.y, p.t_ns);
         e.pressure = if matches!(type_, InType::PenDown | InType::PenMove) { p.pressure.clamp(0.0, 1.0) } else { 0.0 };
-        e.tilt_x = p.tilt_x;
-        e.tilt_y = p.tilt_y;
+        // A lean turns like a step on the screen does (the core's calib_tilt).
+        (e.tilt_x, e.tilt_y) = match self.rot & 3 {
+            1 => (-p.tilt_y, p.tilt_x),
+            2 => (-p.tilt_x, -p.tilt_y),
+            3 => (p.tilt_y, -p.tilt_x),
+            _ => (p.tilt_x, p.tilt_y),
+        };
         e.eraser = p.tool == wire::TOOL_ERASER;
         e.side_button = self.side;
         e.side_button2 = self.side2;
@@ -170,11 +212,12 @@ impl Pens {
     }
 
     fn contact(&self, f: &wire::Finger) -> TgContact {
+        let (x, y) = self.to_logical(f.x, f.y);
         TgContact {
             id: f.id,
             slot: f.id,
-            x: f.x,
-            y: f.y,
+            x,
+            y,
             nx: f.x / self.w,
             ny: f.y / self.h,
             // (the system scales the panel's 0..255 contact size up by about 12.5; the recognizer's
@@ -237,8 +280,27 @@ impl Pens {
             Record::Life(wire::LIFE_QUIT) => self.queue.push_back(self.event(InType::Quit, 0.0, 0.0, 0)),
             Record::Life(wire::LIFE_EXPOSED) => self.exposed = true,
             Record::Battery { percent, charging } => self.battery = Battery { percent, charging },
-            // (keys: the side strip's and a keyboard's, once their codes are mapped)
-            Record::Key { .. } | Record::Life(_) | Record::Other(_) => {}
+            Record::Turn(quarters) => {
+                // The core turns its screen when its settings say to follow the device.
+                self.turn = Some(quarters as i32);
+                let mut e = self.event(InType::Orientation, 0.0, 0.0, 0);
+                e.value = quarters as i32;
+                self.queue.push_back(e);
+            }
+            Record::Key { down, from, repeat, code, scan, t_ns } => {
+                // Not the core's yet: which gesture of the side strip sends which key is still being
+                // learned on the owner's tablet. Its first keys are written down for that.
+                if from == wire::FROM_STRIP && self.strip_logged < 80 {
+                    self.strip_logged += 1;
+                    grimoire::util::qlog_str(&format!(
+                        "keys: side strip key {code} (scan {scan}) {}{} at {} ms",
+                        if down { "down" } else { "up" },
+                        if repeat > 0 { format!(", repeat {repeat}") } else { String::new() },
+                        kernel_times(t_ns).0
+                    ));
+                }
+            }
+            Record::Life(_) | Record::Other(_) => {}
         }
     }
 
@@ -394,6 +456,45 @@ mod tests {
         // the system's times as the core's two clocks
         assert_eq!((ev[1].k_ms, ev[1].k_us), (1002, 1_002_000));
         assert_eq!(ev[6].k_us, 1_008_500);
+        // SAFETY: closing the two descriptors this test made.
+        unsafe { libc::close(r); libc::close(w); }
+    }
+
+    #[test]
+    fn a_turned_screen_turns_the_pen_the_fingers_and_the_lean() {
+        // The panel's corners on each logical screen, as the core's own devices map them, and back.
+        let mut p = Pens { w: 1920.0, h: 2560.0, ..Pens::default() };
+        let corners = [(0.0, 0.0), (1919.0, 0.0), (1919.0, 2559.0), (0.0, 2559.0)]; // clockwise from the top left
+        for (rot, top_left_is) in [(0, 0usize), (1, 3), (2, 2), (3, 1)] {
+            p.rot = rot;
+            // held `rot` quarters clockwise, the logical top left is the panel corner that far back
+            assert_eq!(p.to_logical(corners[top_left_is].0, corners[top_left_is].1), (0.0, 0.0), "rot {rot}");
+            for (x, y) in corners {
+                let (lx, ly) = p.to_logical(x, y);
+                assert_eq!(p.to_panel(lx, ly), (x, y), "rot {rot}");
+            }
+        }
+        // A stroke held one quarter clockwise: the place, the panel's own nx and ny, and the lean.
+        let (r, w) = pipe();
+        let mut p = Pens { fd: r, w: 1920.0, h: 2560.0, ..Pens::default() };
+        assert_eq!(p.open(), 0);
+        send(w, &[Record::Turn(1)]);
+        let ev = drain(&mut p);
+        assert_eq!((ev.len(), ev[0].type_, ev[0].value), (1, InType::Orientation, 1));
+        assert_eq!(p.turn, Some(1));
+        p.rot = 1; // (the core answers the event with input_set_orientation)
+        send(w, &[
+            Record::Pen(Pen { action: wire::PEN_DOWN, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 480.0, y: 2559.0, pressure: 0.5, tilt_x: 10.0, tilt_y: -5.0, t_ns: 1_000_000 }),
+            Record::Pen(Pen { action: wire::PEN_UP, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 480.0, y: 2559.0, pressure: 0.0, tilt_x: 10.0, tilt_y: -5.0, t_ns: 2_000_000 }),
+            Record::Touch(Touch { action: wire::TOUCH_DOWN, index: 0, t_ns: 3_000_000, fingers: vec![Finger { id: 0, x: 0.0, y: 0.0, major: 60.0, pressure: 0.5 }] }),
+        ]);
+        let ev = drain(&mut p);
+        assert_eq!((ev[0].type_, ev[0].x, ev[0].y), (InType::PenDown, 0.0, 480.0));
+        assert_eq!((ev[0].nx, ev[0].ny), (0.25, 2559.0 / 2560.0));
+        assert_eq!((ev[0].tilt_x, ev[0].tilt_y), (5.0, 10.0));
+        // the panel's top left is the logical top right when held that way
+        let down = ev.iter().find(|e| e.type_ == InType::TouchDown).expect("the finger's down");
+        assert_eq!((down.x, down.y), (2559.0, 0.0));
         // SAFETY: closing the two descriptors this test made.
         unsafe { libc::close(r); libc::close(w); }
     }

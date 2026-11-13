@@ -30,9 +30,10 @@ class Wire {
         buffer.putInt(id).putFloat(x).putFloat(y).putFloat(major).putFloat(pressure)
     }
 
-    fun key(down: Boolean, code: Int, scan: Int, timeNs: Long) {
+    fun key(down: Boolean, from: Int, repeat: Int, code: Int, scan: Int, timeNs: Long) {
         buffer.putShort(KEY).putShort(20)
-        buffer.put(if (down) 0 else 1).put(0).putShort(0).putInt(code).putInt(scan).putLong(timeNs)
+        buffer.put(if (down) 0 else 1).put(from.toByte()).putShort(repeat.coerceIn(0, 65535).toShort())
+        buffer.putInt(code).putInt(scan).putLong(timeNs)
     }
 
     fun life(what: Int) { buffer.putShort(LIFE).putShort(1).put(what.toByte()) }
@@ -41,12 +42,16 @@ class Wire {
         buffer.putShort(BATTERY).putShort(2).put(percent.toByte()).put(if (charging) 1 else 0)
     }
 
+    /** How the tablet is held: quarter turns clockwise from upright, 0..3. */
+    fun turn(quarters: Int) { buffer.putShort(TURN).putShort(1).put(quarters.toByte()) }
+
     companion object {
         const val PEN: Short = 1
         const val TOUCH: Short = 2
         const val KEY: Short = 3
         const val LIFE: Short = 4
         const val BATTERY: Short = 5
+        const val TURN: Short = 6
 
         const val PEN_DOWN = 0
         const val PEN_MOVE = 1
@@ -62,6 +67,10 @@ class Wire {
         const val TOUCH_LESS = 3
         const val TOUCH_UP = 4
         const val TOUCH_CANCEL = 5
+
+        const val FROM_KEYBOARD = 0
+        const val FROM_CONTROLLER = 1
+        const val FROM_STRIP = 2
 
         const val LIFE_PAUSE = 0
         const val LIFE_RESUME = 1

@@ -13,7 +13,6 @@ mod screen;
 
 use grimoire::platform::Platform;
 use grimoire::prelude::*;
-use grimoire::util::qlog_str;
 use std::cell::RefCell;
 use std::io::Write;
 
@@ -134,14 +133,8 @@ impl Platform for Tablet {
         }
     }
     fn display_set_orientation(&self, quarter_turns: i32, w: &mut i32, h: &mut i32) {
-        // Upright only for now: the turned screens need the presenter's and the pen's turn, both to come.
-        if quarter_turns & 3 != 0 {
-            qlog_str(&format!("display: a turn of {} quarters was asked for; the screen stays upright", quarter_turns & 3));
-        }
-        with(|s| {
-            *w = s.screen.w;
-            *h = s.screen.h;
-        });
+        // The panel and the shell's window stay upright; the core's screen is turned onto them.
+        (*w, *h) = with(|s| s.screen.set_rotation(quarter_turns));
     }
     fn display_set_invert(&self, on: bool) {
         with(|s| s.screen.set_invert(on));
@@ -149,7 +142,9 @@ impl Platform for Tablet {
     fn display_pen_mode(&self, on: bool) {
         with(|s| s.screen.set_pen_mode(on));
     }
-    fn display_live_ink(&self, _on: bool) {}
+    fn display_live_ink(&self, on: bool) {
+        with(|s| s.screen.live_ink(on));
+    }
     // The panel cannot be read back (the driver's planes are scratch the system writes too), so
     // nothing here can tell what another process drew. The shell repaints the core's screen
     // whenever the system redraws, which is the same guard from the other side.
@@ -184,6 +179,8 @@ impl Platform for Tablet {
     fn input_set_calib(&self, _pen: Option<&InputCalib>, _touch: Option<&InputCalib>) {}
     fn input_default_calib(&self, _pen: Option<&mut InputCalib>, _touch: Option<&mut InputCalib>) {}
     fn input_caps(&self) -> InputCaps {
+        // How the tablet is held comes from the shell's sensor, once it has said anything.
+        let turn = with(|s| s.pens.turn);
         InputCaps {
             pen_button2: true,
             has_pen: true,
@@ -191,8 +188,8 @@ impl Platform for Tablet {
             has_tilt: true,
             has_touch: true,
             has_power: false,
-            has_orientation: false,
-            orientation: 0,
+            has_orientation: turn.is_some(),
+            orientation: turn.unwrap_or(0),
             pen_name: FixedStr::from_str("pen"),
             touch_name: FixedStr::from_str("touch"),
             touch_slots: 10,
@@ -227,10 +224,11 @@ impl Platform for Tablet {
     fn input_hids(&self, _out: &mut [InputHid]) -> i32 {
         0
     }
-    fn input_set_orientation(&self, _quarter_turns: i32) {}
+    fn input_set_orientation(&self, quarter_turns: i32) {
+        with(|s| s.pens.rot = quarter_turns & 3);
+    }
     fn input_logical_to_panel(&self, lx: f32, ly: f32, px: &mut f32, py: &mut f32) {
-        *px = lx;
-        *py = ly;
+        (*px, *py) = with(|s| s.pens.to_panel(lx, ly));
     }
     // The shell hands over every event while the app is in front: there is nothing to take or give
     // back. Taking it "back" after a wake still drops what was half read before the sleep.

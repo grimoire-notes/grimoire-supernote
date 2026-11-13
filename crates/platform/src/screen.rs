@@ -34,6 +34,11 @@
 //!    Full and Clean are the refreshes that are meant to wipe that, so after their gray update
 //!    the shell is asked for a flash (`Word::Flash`); how it gets one is the shell's business.
 //!
+//! Turned: the core draws a logical screen (the panel's size, or its sides swapped when the tablet
+//! is held sideways) and names rects on it. The panel, the driver's sessions, the shared screen
+//! and the shell's window stay upright: `stage` turns the pixels as it copies them, and everything
+//! past it is in the panel's own pixels.
+//!
 //! Without the driver (an unknown layout, a firmware that refuses): the shell draws. Either way
 //! each present copies its rect into the screen both processes share, because the shell repaints
 //! from it when the system redraws around something of its own (its toolbar), and the platform
@@ -121,6 +126,8 @@ pub(crate) struct Screen {
     pub dpi: f32,
     pub firmware: String,
     pub screen_file: Option<String>,
+    /// the core's logical screen is the panel turned this many quarters clockwise
+    rot: i32,
     open: bool,
     gray: Option<Session>,
     fast: Option<Session>,
@@ -135,6 +142,13 @@ pub(crate) struct Screen {
     owed_gray: Rect,
     presents: u32,
     failed: u32,
+    /// fast updates since the stroke under way began (display_live_ink), for the log line below
+    stroke_updates: u32,
+    /// when the driver last took an update of any kind (now_ms), and how long before the stroke
+    /// under way that was
+    last_update: u32,
+    idle_before_stroke: u32,
+    slow_logged: u32,
 }
 
 /// What the display half wants said to the shell after a present.
@@ -197,6 +211,7 @@ impl Screen {
             }
         ));
         self.open = true;
+        self.rot = 0;
         self.owed_fast = RECT_EMPTY;
         self.owed_gray = RECT_EMPTY;
         *w = self.w;
@@ -212,9 +227,48 @@ impl Screen {
         self.open = false;
     }
 
+    /// The logical screen's size: the panel's, sides swapped when held sideways.
+    fn logical(&self) -> (i32, i32) {
+        if self.rot & 1 != 0 {
+            (self.h, self.w)
+        } else {
+            (self.w, self.h)
+        }
+    }
+
+    /// The tablet is held `quarter_turns` clockwise from upright; answers the logical size.
+    pub(crate) fn set_rotation(&mut self, quarter_turns: i32) -> (i32, i32) {
+        let rot = quarter_turns & 3;
+        if rot != self.rot {
+            self.rot = rot;
+            let (w, h) = self.logical();
+            qlog_str(&format!("display: turned {rot} quarters, the logical screen is {w}x{h}"));
+        }
+        self.logical()
+    }
+
+    /// A rect of the logical screen as the panel's (the core's own mapping of a pixel, to_fb: 1 is
+    /// (ly, H-1-lx), 2 is (W-1-lx, H-1-ly), 3 is (W-1-ly, lx), W and H the panel's).
+    fn to_panel(&self, r: Rect) -> Rect {
+        match self.rot & 3 {
+            1 => Rect { x: r.y, y: self.h - (r.x + r.w), w: r.h, h: r.w },
+            2 => Rect { x: self.w - (r.x + r.w), y: self.h - (r.y + r.h), w: r.w, h: r.h },
+            3 => Rect { x: self.w - (r.y + r.h), y: r.x, w: r.h, h: r.w },
+            _ => r,
+        }
+    }
+
     pub(crate) fn set_invert(&mut self, on: bool) {
         self.invert = on;
     }
+    /// A stroke of live ink begins (on) or ends: the count the slow-update log line goes by.
+    pub(crate) fn live_ink(&mut self, on: bool) {
+        if on {
+            self.stroke_updates = 0;
+            self.idle_before_stroke = if self.last_update == 0 { 0 } else { now_ms().wrapping_sub(self.last_update) };
+        }
+    }
+
     pub(crate) fn set_pen_mode(&mut self, on: bool) {
         self.pen_mode = on;
     }
@@ -230,17 +284,30 @@ impl Screen {
         self.presents == 0 && self.failed >= 5
     }
 
-    /// Copies r of `screen` into the session's RGBA (as gray, or as black and white dots for the
-    /// fast mode) and into the shared screen (always as gray).
+    /// Copies the panel rect r out of `screen` (the logical screen, turned as it is copied) into
+    /// the session's RGBA (as gray, or as black and white dots for the fast mode) and into the
+    /// shared screen (always as gray).
     fn stage(&mut self, screen: &Canvas, r: Rect, binary: bool) {
         let (w, invert) = (self.w as usize, self.invert);
+        let (pw, ph, stride) = (self.w, self.h, screen.stride as isize);
+        let rot = self.rot & 3;
         let mut shared = self.shared.as_mut().map(|s| s.bytes());
         for row in r.y..r.y + r.h {
-            let from = row as usize * screen.stride as usize + r.x as usize;
-            let src = &screen.px[from..from + r.w as usize];
+            // The logical pixel under this row's first panel pixel, and the step to the next one's
+            // (the inverse of to_panel: across a panel row the logical screen is walked along a
+            // row, backwards along one, or down or up a column).
+            let (lx, ly, step) = match rot {
+                1 => (ph - 1 - row, r.x, stride),
+                2 => (pw - 1 - r.x, ph - 1 - row, -1),
+                3 => (row, pw - 1 - r.x, -stride),
+                _ => (r.x, row, 1),
+            };
+            let mut from = ly as isize * stride + lx as isize;
             let to = row as usize * w + r.x as usize;
             let dst = &mut self.rgba[to * 4..(to + r.w as usize) * 4];
-            for (i, &v) in src.iter().enumerate() {
+            for i in 0..r.w as usize {
+                let v = screen.px[from as usize];
+                from += step;
                 let v = if invert { 255 - v } else { v };
                 let shown = if binary { live_dot(v, r.x + i as i32, row) } else { v };
                 dst[i * 4] = shown;
@@ -320,14 +387,18 @@ impl Screen {
     /// Nothing goes to the driver then, which would draw over whoever has the panel; the shared
     /// screen is still kept current, and the app repaints everything when it is back.
     pub(crate) fn present(&mut self, screen: &Canvas, r: Rect, mode: RefreshMode, away: bool) -> Word {
-        if !self.open || screen.w != self.w || screen.h != self.h || screen.px.len() < screen.stride as usize * screen.h as usize {
+        let (lw, lh) = self.logical();
+        if !self.open || screen.w != lw || screen.h != lh || screen.px.len() < screen.stride as usize * screen.h as usize {
             return Word::None;
         }
         let whole = Rect { x: 0, y: 0, w: self.w, h: self.h };
-        let mut r = rect_intersect(if mode == RefreshMode::Full { whole } else { r }, whole);
+        let logical = Rect { x: 0, y: 0, w: lw, h: lh };
+        let r = rect_intersect(if mode == RefreshMode::Full { logical } else { r }, logical);
         if rect_is_empty(r) {
             return Word::None;
         }
+        // From here on r is the panel's.
+        let mut r = self.to_panel(r);
         if away {
             self.stage(screen, r, false);
             return Word::None;
@@ -348,7 +419,21 @@ impl Screen {
         // Forced, always: a session's own record of what it sent says nothing of what the other
         // session or the system has drawn there since (the module's notes, 2).
         let result = if fast {
-            self.fast.as_mut().unwrap().present(&self.rgba, left, top, right, bottom, true)
+            let began = std::time::Instant::now();
+            let result = self.fast.as_mut().unwrap().present(&self.rgba, left, top, right, bottom, true);
+            // The driver answers a fast update in well under a millisecond, except now and then
+            // early in a stroke that follows a pause (41 to 59 ms in the probe). Written down when
+            // it happens here, to learn how often and after what.
+            let took = began.elapsed().as_millis() as u32;
+            self.stroke_updates += 1;
+            if took >= 20 && self.slow_logged < 60 {
+                self.slow_logged += 1;
+                qlog_str(&format!(
+                    "display: a fast update waited {took} ms (update {} of its stroke, which began {} ms after the update before it)",
+                    self.stroke_updates, self.idle_before_stroke
+                ));
+            }
+            result
         } else {
             let gray = self.gray.as_mut().unwrap();
             let mut result = gray.present(&self.rgba, left, top, right, bottom, true);
@@ -364,6 +449,7 @@ impl Screen {
         match result {
             Ok(Presented::Sent) | Ok(Presented::Unchanged) => {
                 self.presents += 1;
+                self.last_update = now_ms() | 1;
                 if fast {
                     self.owed_fast = RECT_EMPTY;
                 }
@@ -417,6 +503,74 @@ mod tests {
             }
         }
         n
+    }
+
+    /// A screen with no driver and no shared file: enough for `stage`.
+    fn bare(w: i32, h: i32, rot: i32) -> Screen {
+        Screen { w, h, rot, rgba: vec![7u8; (w * h * 4) as usize], ..Screen::default() }
+    }
+
+    /// A logical screen whose every pixel says where it is.
+    fn numbered(w: i32, h: i32) -> Canvas {
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, w, h), 0);
+        for y in 0..h {
+            for x in 0..w {
+                c.px[(y * c.stride + x) as usize] = ((x * 7 + y * 13) % 251) as u8;
+            }
+        }
+        c
+    }
+
+    /// Where the core's own devices put logical (lx, ly) on a W x H panel (display_fbink.rs, to_fb).
+    fn core_to_fb(rot: i32, pw: i32, ph: i32, lx: i32, ly: i32) -> (i32, i32) {
+        match rot {
+            1 => (ly, ph - 1 - lx),
+            2 => (pw - 1 - lx, ph - 1 - ly),
+            3 => (pw - 1 - ly, lx),
+            _ => (lx, ly),
+        }
+    }
+
+    #[test]
+    fn a_turned_screen_lands_on_the_panel_as_the_core_maps_it() {
+        let (pw, ph) = (12, 20);
+        for rot in 0..4 {
+            let mut s = bare(pw, ph, rot);
+            let (lw, lh) = s.logical();
+            assert_eq!((lw, lh), if rot & 1 != 0 { (ph, pw) } else { (pw, ph) });
+            let c = numbered(lw, lh);
+            // the whole screen
+            let whole = s.to_panel(Rect { x: 0, y: 0, w: lw, h: lh });
+            assert_eq!((whole.x, whole.y, whole.w, whole.h), (0, 0, pw, ph), "rot {rot}");
+            s.stage(&c, whole, false);
+            for ly in 0..lh {
+                for lx in 0..lw {
+                    let (px, py) = core_to_fb(rot, pw, ph, lx, ly);
+                    assert_eq!(s.rgba[((py * pw + px) * 4) as usize], c.px[(ly * c.stride + lx) as usize], "rot {rot} at {lx},{ly}");
+                }
+            }
+            // a rect alone: its pixels and no others
+            let mut s = bare(pw, ph, rot);
+            let r = Rect { x: 2, y: 3, w: 5, h: 4 };
+            let pr = s.to_panel(r);
+            s.stage(&c, pr, false);
+            let mut inside = 0;
+            for ly in 0..lh {
+                for lx in 0..lw {
+                    let (px, py) = core_to_fb(rot, pw, ph, lx, ly);
+                    let got = &s.rgba[((py * pw + px) * 4) as usize..][..4];
+                    if lx >= r.x && lx < r.x + r.w && ly >= r.y && ly < r.y + r.h {
+                        assert_eq!(got, [c.px[(ly * c.stride + lx) as usize]; 3].iter().copied().chain([255]).collect::<Vec<u8>>().as_slice(), "rot {rot} at {lx},{ly}");
+                        assert!(px >= pr.x && px < pr.x + pr.w && py >= pr.y && py < pr.y + pr.h, "rot {rot}: {lx},{ly} outside the panel rect");
+                        inside += 1;
+                    } else {
+                        assert_eq!(got, [7, 7, 7, 7], "rot {rot}: {lx},{ly} was written");
+                    }
+                }
+            }
+            assert_eq!(inside, r.w * r.h);
+        }
     }
 
     #[test]
