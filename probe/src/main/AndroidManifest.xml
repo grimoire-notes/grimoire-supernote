@@ -3,7 +3,7 @@
     <!-- Only the storage probe uses this, and only after the owner grants it in Settings. -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
-    <application android:label="@string/app_name" android:theme="@style/ProbeTheme"
+    <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher" android:theme="@style/ProbeTheme"
         android:allowBackup="false" android:hasFragileUserData="false">
         <activity android:name=".ProbeActivity" android:exported="true"
             android:screenOrientation="portrait"
