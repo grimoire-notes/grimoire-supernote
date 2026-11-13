@@ -119,7 +119,7 @@ class ProbeActivity : Activity() {
         addView(row(
             button("Android layer: bitmap") { b -> pad.showBitmap = !pad.showBitmap
                 b.text = "Android layer: " + if (pad.showBitmap) "bitmap" else "white"
-                log.line("Android layer draws ${if (pad.showBitmap) "the bitmap" else "plain white"}") },
+                log.line("Android layer draws ${if (pad.showBitmap) "the bitmap" else "plain white"}") }.also { layerButton = it },
             button("Full frame") { fullFrame() },
             button("Close sessions") { pad.closeSessions(); log.line("sessions closed") },
             button("Lifecycle mark") { log.line("mark ${now()} focus=${hasWindowFocus()} ${pad.sessions}") },
@@ -129,6 +129,11 @@ class ProbeActivity : Activity() {
             button("Storage: write") { storageWrite() },
             button("Storage: delete") { storageDelete() },
             button("Driver matrix") { log.line(pad.matrix()) },
+        ))
+        addView(row(
+            button("Refresh: picture") { refreshTest('P') },
+            button("Refresh A: no data") { refreshTest('A') },
+            button("Refresh B: with data") { refreshTest('B') },
         ))
         addView(status, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         addView(View(this@ProbeActivity).apply { setBackgroundColor(Color.BLACK) },
@@ -278,6 +283,25 @@ class ProbeActivity : Activity() {
             log.line("eink.sendOneFullFrame() returned $r; the pad's layer was redrawn for it")
         } catch (t: Throwable) { log.line("eink.sendOneFullFrame() failed: $t cause=${t.cause}") }
     }
+
+    // ---- on a tap: the firmware's own screen refresh --------------------------------------------
+
+    private var layerButton: Button? = null
+
+    /** The picture through the driver, then (A, B) `EinkManager.screenRefresh(withData, 1)`. */
+    private fun refreshTest(variant: Char) {
+        layerButton?.text = "Android layer: white"
+        log.line(pad.refreshTest(variant) { withData -> screenRefresh(withData) })
+    }
+
+    private fun screenRefresh(withData: Boolean): String = try {
+        val eink = getSystemService("eink")
+        if (eink == null) "no 'eink' service" else {
+            val m = eink.javaClass.getMethod("screenRefresh", Boolean::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+            m.invoke(eink, withData, 1)
+            "eink.screenRefresh($withData, 1) returned"
+        }
+    } catch (t: Throwable) { "eink.screenRefresh($withData, 1) failed: $t cause=${t.cause}" }
 
     // ---- on a tap: shared storage ---------------------------------------------------------------
 

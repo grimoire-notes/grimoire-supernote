@@ -280,6 +280,60 @@ class PadView(context: Context, private val log: ProbeLog) : View(context) {
         return "matrix: started (about 4 s)"
     }
 
+    /**
+     * A picture drawn through the driver only, over an Android layer that is plain white, and then
+     * (variants A and B) the firmware's own screen refresh, 3 s later. What it answers: does that
+     * refresh flash, does it keep the driver's picture (or bring back the layer's white), and are
+     * the two "ghost" squares clean after it. Variant P draws the picture and stops, for the
+     * "before" photo. No button is touched between the picture and the refresh: a tap is an Android
+     * frame, and an Android frame replaces the driver's grays.
+     */
+    fun refreshTest(variant: Char, refresh: (Boolean) -> String): String {
+        if (!openGray() || !openBinary()) return "refresh test: the driver sessions did not open"
+        val all = Rect(0, 0, bitmap.width, bitmap.height)
+        val s = listOf(cell(5), cell(6), cell(7), cell(8))
+        val names = listOf("S1 gray black, stays", "S2 gray black, then gray white",
+            "S3 fast black, then gray white", "S4 fast black, stays")
+        // The layer first: plain white, and time for that frame to reach the panel.
+        postDelayed({
+            bitmap.eraseColor(Color.WHITE)
+            showBitmap = false
+        }, 700)
+        postDelayed({
+            log.line("refresh test $variant: clear fast=${result(present(binary, all, true))} gray=${result(present(gray, all, true))}")
+        }, 1500)
+        postDelayed({
+            val title = when (variant) {
+                'A' -> "Refresh test A: the firmware's refresh, no data, 3 s after this picture"
+                'B' -> "Refresh test B: the firmware's refresh, with data, 3 s after this picture"
+                else -> "Refresh test P: the picture alone (for the photo before)"
+            }
+            ramp(40, "driver mode 7: levels 0 to 15")
+            label.textSize = 24f
+            for (i in 0 until 4) canvas.drawText(names[i], s[i].left.toFloat(), (s[i].bottom + 34).toFloat(), label)
+            label.textSize = 34f
+            canvas.drawText(title, 40f, 700f, label)
+            canvas.drawText("Under this picture the Android layer is plain white.", 40f, 750f, label)
+            label.textSize = 30f
+            fillCell(s[0], Color.BLACK); fillCell(s[1], Color.BLACK)
+            val a = present(gray, Rect(0, 0, bitmap.width, 800), true)
+            fillCell(s[2], Color.BLACK); fillCell(s[3], Color.BLACK)
+            val b = present(binary, s[2], true); val c = present(binary, s[3], true)
+            log.line("refresh test $variant step 1: picture gray=${result(a)} S3 fast=${result(b)} S4 fast=${result(c)}")
+        }, 2400)
+        postDelayed({
+            fillCell(s[1], Color.WHITE); val a = present(gray, s[1], true)
+            fillCell(s[2], Color.WHITE); val b = present(gray, s[2], true)
+            log.line("refresh test $variant step 2: S2 gray white=${result(a)} S3 gray white=${result(b)}; the picture is done")
+            log.flush()
+        }, 4200)
+        if (variant != 'P') postDelayed({
+            log.line("refresh test $variant: ${refresh(variant == 'B')}")
+            log.flush()
+        }, 7200)
+        return "refresh test $variant: started (about ${if (variant == 'P') 4 else 8} s); do not touch the screen until it is over"
+    }
+
     /** The app's own layer redrawn now (what "Full frame" flashes is this). */
     fun redrawLayer() { invalidate() }
 
