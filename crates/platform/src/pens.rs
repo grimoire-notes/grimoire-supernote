@@ -59,6 +59,9 @@ pub(crate) struct Pens {
     pub away: bool,
     /// the shell said the system drew over the app and is gone: the panel is owed a clean repaint
     pub exposed: bool,
+    /// the shell said the screen went away, or came back, since the display half last looked
+    pub paused: bool,
+    pub resumed: bool,
     pub battery: Battery,
     pub sample_hook: Option<fn(&mut InEvent)>,
     pub batch_hook: Option<fn()>,
@@ -88,6 +91,8 @@ impl Default for Pens {
             touched: false,
             away: false,
             exposed: false,
+            paused: false,
+            resumed: false,
             battery: Battery { percent: -1, charging: false },
             sample_hook: None,
             batch_hook: None,
@@ -411,11 +416,13 @@ impl Pens {
             Record::Touch(t) => self.touch(t),
             Record::Life(wire::LIFE_PAUSE) => {
                 self.away = true;
+                (self.paused, self.resumed) = (true, false);
                 self.queue.push_back(self.event(InType::Sleep, 0.0, 0.0, 0));
             }
             Record::Life(wire::LIFE_RESUME) => {
                 self.away = false;
                 self.system_drew = true;
+                (self.paused, self.resumed) = (false, true);
                 self.queue.push_back(self.event(InType::Wake, 0.0, 0.0, 0));
             }
             Record::Life(wire::LIFE_QUIT) => self.queue.push_back(self.event(InType::Quit, 0.0, 0.0, 0)),

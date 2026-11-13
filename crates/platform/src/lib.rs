@@ -56,6 +56,20 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
 }
 
+/// What the shell's records said of the panel since the display half last looked, passed on to it:
+/// the screen went away or is back (screen.rs, note 8), the system may have drawn anywhere.
+fn panel_news(s: &mut State) {
+    if std::mem::take(&mut s.pens.paused) {
+        s.screen.slept();
+    }
+    if std::mem::take(&mut s.pens.resumed) {
+        s.screen.woke();
+    }
+    if std::mem::take(&mut s.pens.system_drew) {
+        s.screen.stale_all();
+    }
+}
+
 /// Before the core starts: where the panel, the shell's records and the shared screen are.
 pub fn configure(c: Config) {
     with(|s| {
@@ -112,9 +126,7 @@ impl Platform for Tablet {
     fn display_present(&self, screen: &Canvas, r: Rect, mode: RefreshMode) {
         let (word, fd, changed) = with(|s| {
             let away = s.pens.away;
-            if std::mem::take(&mut s.pens.system_drew) {
-                s.screen.stale_all();
-            }
+            panel_news(s);
             let word = s.screen.present(screen, r, mode, away);
             // Through the driver the shell sees nothing of this: say that the picture moved on, so
             // its own layer can follow (a system redraw shows that layer, whatever it holds).
@@ -227,15 +239,16 @@ impl Platform for Tablet {
                     }
                 }
             };
-            if std::mem::take(&mut s.pens.system_drew) {
-                s.screen.stale_all();
-            }
+            panel_news(s);
             let mut flash = false;
             if s.pens.exposed {
                 // Something of the system's was over the app and is gone: the picture again, and a
-                // flash for what the system's own drawing left under it.
+                // flash for what the system's own drawing left under it. Not after a wake, until
+                // the core's own two redraws have gone out: they are that repaint, and a third
+                // whole picture between them would meet one of them on its way (screen.rs, notes
+                // 6 and 8).
                 s.pens.exposed = false;
-                if !s.pens.away {
+                if !s.pens.away && !s.screen.waking() {
                     flash = s.screen.repaint();
                 }
             }

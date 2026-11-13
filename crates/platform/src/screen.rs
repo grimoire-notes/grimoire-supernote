@@ -42,6 +42,21 @@
 //! 7. **The driver dozes.** After about a quarter of a second without an update, the second update
 //!    that follows waits 41 to 59 ms (every stroke after a pause, with the pen-up gray update or
 //!    without it). `keep_warm` sends two pixels every 150 ms while the pen is near.
+//! 8. **The tablet's sleep is not the core's.** Told of a sleep, the core draws the picture its
+//!    own devices sleep on (the open page over the whole screen, without the toolbar), and at the
+//!    wake it draws its screen again at once and a second time 1.5 s later, for what the system
+//!    drew on its way out. Here the system shows a sleep screen of its own, and at the wake it
+//!    shows the shell's layer, which is painted from the shared screen. Through build 0.17 the
+//!    core's sleep picture was staged there, so it was what the wake showed, and what `repaint`
+//!    sent through the driver when the focus came back before the core had drawn; the editor's
+//!    redraw then followed a whole update still on its way (note 6), and the core's second
+//!    redraw, the one meant to settle all this, was skipped as the same gray update twice. The
+//!    owner, 2026-11-13: "the sleep screen leaves the toolbar mostly undrawn when screen is woken
+//!    (also the sleep screen stays in the background lightly)". So nothing the core presents
+//!    while the panel is away is staged or sent: the shared screen keeps the picture from before
+//!    the sleep, which is the one the core draws again. And after a wake the core's two whole
+//!    pictures are both forced, with one flash, after the second (`Waking`); `repaint` waits
+//!    until they are out.
 //!
 //! Turned: the core draws a logical screen (the panel's size, or its sides swapped when the tablet
 //! is held sideways) and names rects on it. The panel, the driver's sessions, the shared screen
@@ -55,9 +70,9 @@
 //! out through the same driver call, in the fast kind's mode and flags.
 //!
 //! Without the driver (an unknown layout, a firmware that refuses): the shell draws. Either way
-//! each present copies its rect into the screen both processes share, because the shell repaints
-//! from it when the system redraws around something of its own (its toolbar), and the platform
-//! repaints from it when that is gone.
+//! each present copies its rect into the screen both processes share (except while the panel is
+//! away: note 8), because the shell repaints from it when the system redraws around something of
+//! its own (its toolbar), and the platform repaints from it when that is gone.
 
 use fasteink_sys::{Mode, Planes, Presented, Session};
 use grimoire::prelude::*;
@@ -167,7 +182,38 @@ pub(crate) struct Screen {
     slow_logged: u32,
     direct_logged: u32,
     warm_refused: bool,
+    /// after a wake: the core's whole pictures still to be forced, and when the wake was (now_ms)
+    waking: Waking,
+    woke_at: u32,
+    wake_logged: u32,
 }
+
+/// After a wake (the module's notes, 8): how many of the core's whole pictures are still to be
+/// forced through. It draws its screen again at once, and a second time 1.5 s later (later still
+/// while a stroke is being drawn), when the system has finished drawing on its way out.
+#[derive(Default)]
+struct Waking(u8);
+
+impl Waking {
+    fn begin(&mut self) {
+        self.0 = 2;
+    }
+    fn end(&mut self) {
+        self.0 = 0;
+    }
+    fn on(&self) -> bool {
+        self.0 > 0
+    }
+    /// One of those whole pictures went out: true when it was the last, the one the flash follows.
+    fn sent(&mut self) -> bool {
+        self.0 = self.0.saturating_sub(1);
+        self.0 == 0
+    }
+}
+
+/// A wake whose second whole picture never came is over after this long (ms): `repaint` is not
+/// held back for ever by a core that redraws once.
+const WAKE_SETTLES_MS: u32 = 10_000;
 
 /// While the pen is near, the driver gets an update at least this often (ms).
 pub(crate) const WARM_EVERY_MS: u32 = 150;
@@ -332,6 +378,46 @@ impl Screen {
         self.gray_stale = Rect { x: 0, y: 0, w: self.w, h: self.h };
     }
 
+    /// The panel is the app's again after a sleep (or another app in front): the module's notes, 8.
+    pub(crate) fn woke(&mut self) {
+        if self.open && self.gray.is_some() {
+            self.waking.begin();
+            self.woke_at = now_ms();
+        }
+    }
+    /// The panel is not the app's any more.
+    pub(crate) fn slept(&mut self) {
+        self.waking.end();
+    }
+    /// True from a wake until the core's two whole pictures are out (or the wake is long past).
+    pub(crate) fn waking(&mut self) -> bool {
+        if self.waking.on() && now_ms().wrapping_sub(self.woke_at) >= WAKE_SETTLES_MS {
+            self.waking.end();
+        }
+        self.waking.on()
+    }
+    /// How long ago the driver last took an update (ms). (`last_update` may be a millisecond ahead.)
+    fn since_update(&self) -> u32 {
+        (now_ms().wrapping_sub(self.last_update) as i32).max(0) as u32
+    }
+    /// One of the two whole pictures after a wake went out: the flash follows the second.
+    fn settled(&mut self) -> Word {
+        let last = self.waking.sent();
+        if self.wake_logged < 8 {
+            self.wake_logged += 1;
+            qlog_str(&format!(
+                "display: awake again: the whole picture forced, {} ms after the wake ({})",
+                now_ms().wrapping_sub(self.woke_at),
+                if last { "the second: a flash follows" } else { "the first: the flash waits for the second" }
+            ));
+        }
+        if last {
+            Word::Flash
+        } else {
+            Word::None
+        }
+    }
+
     /// Two pixels of the panel's last row, as they are, through the fast session: nothing to see,
     /// and the driver stays awake (the module's notes, 7). Only when it has had nothing for
     /// WARM_EVERY_MS.
@@ -339,7 +425,7 @@ impl Screen {
         if !self.open || self.warm_refused || self.w < 2 || self.h < 1 {
             return;
         }
-        if self.last_update != 0 && now_ms().wrapping_sub(self.last_update) < WARM_EVERY_MS {
+        if self.last_update != 0 && self.since_update() < WARM_EVERY_MS {
             return;
         }
         let Some(fast) = self.fast.as_mut() else { return };
@@ -474,8 +560,10 @@ impl Screen {
     }
 
     /// `away`: the panel is not the app's now (the system sleeps, or another app is in front).
-    /// Nothing goes to the driver then, which would draw over whoever has the panel; the shared
-    /// screen is still kept current, and the app repaints everything when it is back.
+    /// Nothing goes to the driver then, which would draw over whoever has the panel, and nothing
+    /// into the shared screen, which keeps the picture from before: what the core draws while
+    /// away is its sleep picture, and the system shows the shell's layer first at the wake (the
+    /// module's notes, 8). The core draws everything again when it is back.
     pub(crate) fn present(&mut self, screen: &Canvas, r: Rect, mode: RefreshMode, away: bool) -> Word {
         let (lw, lh) = self.logical();
         if !self.open || screen.w != lw || screen.h != lh || screen.px.len() < screen.stride as usize * screen.h as usize {
@@ -490,7 +578,6 @@ impl Screen {
         // From here on r is the panel's.
         let mut r = self.to_panel(r);
         if away {
-            self.stage(screen, r, false);
             return Word::None;
         }
         if self.gray.is_none() {
@@ -505,6 +592,11 @@ impl Screen {
             r = rect_intersect(rect_union(r, self.owed_fast), whole);
         }
         let (left, top, right, bottom) = (r.x, r.y, r.x + r.w, r.y + r.h);
+        // After a wake the core's whole pictures go out whatever the gray session remembers (notes, 8).
+        let settling = !fast && r.w == self.w && r.h == self.h && self.waking();
+        if settling {
+            self.gray_stale = whole;
+        }
         let direct = fast && self.planes.is_some() && r.w as i64 * r.h as i64 * DIRECT_FROM >= self.w as i64 * self.h as i64;
         if !direct {
             self.stage(screen, r, fast);
@@ -552,7 +644,7 @@ impl Screen {
             // since (the module's notes, 2), and its rects are the pen's, small. The gray session
             // is then the one that no longer knows what is there.
             self.gray_stale = rect_union(self.gray_stale, r);
-            let idle = if self.last_update == 0 { 0 } else { now_ms().wrapping_sub(self.last_update) };
+            let idle = if self.last_update == 0 { 0 } else { self.since_update() };
             let began = std::time::Instant::now();
             let result = self.fast.as_mut().unwrap().present(&self.rgba, left, top, right, bottom, true);
             // The driver answers a small fast update in well under a millisecond. Written down
@@ -584,6 +676,9 @@ impl Screen {
                 // The panel has this picture from this session already, so nothing went out. A Full
                 // or a Clean still gets its flash: wiping what is left on the glass is what the
                 // core asked them for, and the flash needs no new update.
+                if settling {
+                    return self.settled();
+                }
                 return if matches!(mode, RefreshMode::Full | RefreshMode::Clean) { Word::Flash } else { Word::None };
             }
             Ok(Presented::Sent) | Ok(Presented::Unchanged) => {
@@ -622,6 +717,9 @@ impl Screen {
             }
         }
         // (an update still owed goes out at the next round of the loop, before the shell acts on the word)
+        if settling {
+            return self.settled();
+        }
         // A flash follows a Full and a Clean, and any other gray update that changed half the
         // panel or more: since the core's 2.1.0-beta.2 a page turn at the fitted view is a Ui of
         // the whole screen, which on its own devices leaves nothing behind and here leaves the
@@ -760,6 +858,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn after_a_wake_two_whole_pictures_are_forced_and_the_flash_follows_the_second() {
+        let mut w = Waking::default();
+        assert!(!w.on());
+        w.begin();
+        assert!(w.on());
+        assert!(!w.sent(), "the first: no flash yet");
+        assert!(w.on());
+        assert!(w.sent(), "the second: the flash");
+        assert!(!w.on());
+        // a sleep in between ends it, and the next wake starts over
+        w.begin();
+        assert!(!w.sent());
+        w.end();
+        assert!(!w.on());
+        w.begin();
+        assert!(!w.sent());
+        assert!(w.sent());
+    }
+
+    #[test]
+    fn nothing_presented_while_the_panel_is_away_reaches_the_shared_screen() {
+        let (pw, ph) = (12, 20);
+        let path = std::env::temp_dir().join(format!("grimoire-screen-away-{}", std::process::id()));
+        let mut s = bare(pw, ph, 0);
+        s.open = true;
+        let mut shared = Shared::open(path.to_str().unwrap(), (pw * ph) as usize).unwrap();
+        shared.bytes().fill(9);
+        s.shared = Some(shared);
+        let c = numbered(pw, ph);
+        let whole = Rect { x: 0, y: 0, w: pw, h: ph };
+        // away (the core's sleep picture): neither the shared screen nor the session's pixels
+        assert!(matches!(s.present(&c, whole, RefreshMode::Full, true), Word::None));
+        assert!(s.shared.as_mut().unwrap().bytes().iter().all(|&b| b == 9));
+        assert!(s.rgba.iter().all(|&b| b == 7));
+        // back: the same present is staged (no driver here, so the shell is asked to draw it)
+        assert!(matches!(s.present(&c, whole, RefreshMode::Full, false), Word::Refresh));
+        let ink = s.shared.as_mut().unwrap().bytes().to_vec();
+        for y in 0..ph {
+            for x in 0..pw {
+                assert_eq!(ink[(y * pw + x) as usize], 255 - c.px[(y * c.stride + x) as usize]);
+            }
+        }
+        drop(s);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

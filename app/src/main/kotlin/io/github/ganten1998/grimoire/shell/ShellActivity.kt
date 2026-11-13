@@ -90,6 +90,7 @@ class ShellActivity : Activity(), Core.Listener {
         // Something of the system's is coming over the app or has just gone (its toolbar, a
         // dialog): what the panel shows under and after it is this layer, so make it current.
         Log.i(Core.TAG, "shell: window focus $hasFocus")
+        lifeNote("shell: window focus $hasFocus")
         if (!hasFocus) {
             // (the tablet's toolbar: the finger that pulled it is the system's now)
             screen.systemTookOver()
@@ -104,11 +105,17 @@ class ShellActivity : Activity(), Core.Listener {
     }
     private var lostFocus = false
 
+    /** The moments around a sleep and a wake, into the program's log: the first hundred, they are rare. */
+    private fun lifeNote(line: String) {
+        if (core.running && lifeNotes++ < 100) core.note(line)
+    }
+    private var lifeNotes = 0
+
     /**
      * Redraws the shell's layer from the core's screen, if the core has drawn since the last time.
      * Only at the moments the layer is about to be shown (the system's toolbar, a focus change, a
-     * wake): a redraw of it is a second update of pixels the core already drew, which shows as a
-     * flicker of fresh ink, so it never happens just because the core drew.
+     * sleep, a wake): a redraw of it is a second update of pixels the core already drew, which shows
+     * as a flicker of fresh ink, so it never happens just because the core drew.
      */
     private fun syncLayer() {
         if (!behind) return
@@ -128,6 +135,7 @@ class ShellActivity : Activity(), Core.Listener {
             // (after the first layout: the program needs the view's place on the panel)
             screen.post { start() }
         } else if (core.running) {
+            lifeNote("shell: resume (window focus ${hasWindowFocus()})")
             wire.life(Wire.LIFE_RESUME); core.send(wire)
         }
         watchTurn(true)
@@ -169,6 +177,11 @@ class ShellActivity : Activity(), Core.Listener {
     override fun onPause() {
         watchTurn(false)
         screen.removeCallbacks(flash)
+        // What the system shows first at the wake is this layer as it is now: the core's picture
+        // of this moment. (What the core draws once it is told of the sleep is the picture its own
+        // devices sleep on, and its platform keeps that out of the shared screen.)
+        syncLayer()
+        lifeNote("shell: pause")
         if (core.running) { wire.life(Wire.LIFE_PAUSE); core.send(wire) }
         super.onPause()
     }
@@ -251,7 +264,12 @@ class ShellActivity : Activity(), Core.Listener {
      * service is the firmware's own: where it is missing or refuses, nothing happens.
      */
     private val flash = Runnable {
-        if (flashRefused || !core.running || !hasWindowFocus() || lostFocus) return@Runnable
+        if (flashRefused || !core.running) return@Runnable
+        if (!hasWindowFocus() || lostFocus) {
+            // (something of the system's is over the app: the repaint that follows it brings its own)
+            lifeNote("shell: no flash asked for, the window has no focus")
+            return@Runnable
+        }
         try {
             val eink = getSystemService("eink")
             if (eink == null) { flashRefused = true; core.note("shell: no 'eink' service, so no flash"); return@Runnable }
