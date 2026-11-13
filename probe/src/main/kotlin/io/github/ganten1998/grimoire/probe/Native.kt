@@ -24,6 +24,13 @@ object Native {
     @JvmStatic external fun present(handle: Long, bitmap: Bitmap, left: Int, top: Int, right: Int,
                                     bottom: Int, force: Boolean): Int
     @JvmStatic external fun close(handle: Long)
+    /**
+     * One region update with a driver mode of the caller's choosing: the bitmap's rect into the gray
+     * plane at (x, y) of the driver buffer, then the request. 0, or the errno. Only for a test the
+     * owner starts by a tap.
+     */
+    @JvmStatic external fun rawUpdate(bitmap: Bitmap, x: Int, y: Int, left: Int, top: Int, right: Int,
+                                      bottom: Int, mode: Int, flags: Int, firmware: String): Int
     /** Forks without exec; the child queries the display node and reports through a pipe. A query only. */
     @JvmStatic external fun forkProbe(): String
 }

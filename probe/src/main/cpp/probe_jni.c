@@ -2,8 +2,8 @@
  * The probe's native side: the vendored e-ink core's own calls, handed to Kotlin, plus two
  * small read-only checks. No display logic here.
  *
- * Nothing in this file writes to the panel except n_present, which the app only reaches from
- * a button the owner taps.
+ * Nothing in this file writes to the panel except n_present and n_raw_update, which the app only
+ * reaches from a button the owner taps.
  */
 #include <jni.h>
 #include <android/bitmap.h>
@@ -155,6 +155,52 @@ static void n_close(JNIEnv *env, jclass clazz, jlong handle) {
 }
 
 /*
+ * One region update with a driver mode the vendored core does not send (it keeps to 7 and 9): the
+ * bitmap's rect goes into the gray plane (plane 0) the way the core writes it, four bits a pixel
+ * from the red channel, then one request with `mode` and `flags`. The layout is checked against
+ * the core's table first, as the core does. 0, or the errno.
+ */
+static jint n_raw_update(JNIEnv *env, jclass clazz, jobject bitmap, jint x, jint y, jint left, jint top,
+                         jint right, jint bottom, jint mode, jint flags, jstring firmware) {
+    (void)clazz;
+    long long stamp = stamp_of(env, firmware);
+    fe_driver driver;
+    int error = fe_driver_open_ebc(&driver);
+    if (error != 0) return -error;
+    fe_caps caps = {0, 0, -1};
+    int32_t info[32] = {0};
+    int result = fe_probe(&driver, stamp, &caps);
+    if (result == 0) result = driver.query(driver.ctx, info);
+    fe_image image;
+    if (result == 0 && lock(env, bitmap, &image) != 0) result = -EINVAL;
+    else if (result == 0) {
+        if (left < 0 || top < 0 || right <= left || bottom <= top || right > image.width || bottom > image.height
+                || x < 0 || y < 0 || image.width > caps.width - x || image.height > caps.height - y
+                || mode < 0 || mode > 255 || flags < 0 || flags > 255) result = -EINVAL;
+        else {
+            size_t length = ((size_t)info[3] * 3 + 95) & ~(size_t)63;
+            uint8_t *pixels = driver.map(driver.ctx, length);
+            if (!pixels) result = errno ? -errno : -ENOMEM;
+            else {
+                for (int row = top; row < bottom; row++) {
+                    const uint8_t *src = (const uint8_t *)image.pixels + (size_t)row * image.pitch + (size_t)left * 4;
+                    uint8_t *dst = pixels + (size_t)(row + y) * (size_t)info[2] + (size_t)(left + x);
+                    for (int column = left; column < right; column++, src += 4) *dst++ = src[0] >> 4;
+                }
+                __sync_synchronize();
+                fe_update update = {.left = left + x, .top = top + y, .right = right + x, .bottom = bottom + y,
+                                    .offset = 0, .mode = (uint8_t)mode, .flags = (uint8_t)flags};
+                result = driver.update(driver.ctx, &update);
+                driver.unmap(driver.ctx, pixels, length);
+            }
+        }
+        AndroidBitmap_unlockPixels(env, bitmap);
+    }
+    driver.close(driver.ctx);
+    return result < 0 ? -result : 0;
+}
+
+/*
  * Forks without exec, as the core's background workers do, and has the child open the display
  * node and ask for its info words. The child reports through a pipe and leaves with _exit. A
  * query only. Tells whether a forked child of the app's process is usable at all.
@@ -218,6 +264,7 @@ static const JNINativeMethod METHODS[] = {
     {"open", "(Landroid/graphics/Bitmap;IIILjava/lang/String;)J", (void *)n_open},
     {"present", "(JLandroid/graphics/Bitmap;IIIIZ)I", (void *)n_present},
     {"close", "(J)V", (void *)n_close},
+    {"rawUpdate", "(Landroid/graphics/Bitmap;IIIIIIIILjava/lang/String;)I", (void *)n_raw_update},
     {"forkProbe", "()Ljava/lang/String;", (void *)n_fork_probe},
 };
 

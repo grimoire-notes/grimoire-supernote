@@ -39,6 +39,9 @@ in its private folder. Everything else waits for a tap.
 | Android layer | Makes the Android layer draw plain white instead of the pad: what stays on the panel is the driver's. |
 | Full frame | Calls the firmware's `EinkManager.sendOneFullFrame()` and redraws the pad's layer once, so the firmware has a frame to send. |
 | Driver matrix | Ten squares, each two forced updates of the same pixels (fast then gray, gray then fast, fast then fast, 1.5 s apart or at once). For one photo before "Full frame" and one after. |
+| Refresh: picture / A: no data / B: with data | A ramp, text and four squares through the driver only, over an Android layer that is plain white. A and B then call the firmware's `EinkManager.screenRefresh(false, 1)` or `(true, 1)` 3 s later (build 0.6). |
+| Refresh A, timed | The same picture and call A, then a square a second through the driver for ten seconds, four quiet seconds, a bar, and one Android frame: when the flash comes, and whether it needs that frame (build 0.7). |
+| Driver flash: mode 2 | The same picture, then its top 800 rows again as one region update in driver mode 2, sent by the probe's own native code (the vendored core sends 7 and 9 only). A second ramp below a line must not change (build 0.7). |
 | Close sessions | Closes the driver sessions. |
 | Lifecycle mark | Writes a mark line: the signal that a probe run is finished. |
 | All-files access | Opens the Settings page for the permission. |
@@ -86,6 +89,15 @@ Display
   agree on a gray picture.
 - The vendored core skips an update equal to what the same session last sent. Two sessions that
   draw the same pixels must force every update, or one leaves the other's picture on the panel.
+- Driver mode 7 never flashes: it moves the pixels that changed and no others. Faint ghosts of
+  earlier screens stay on the panel (the owner's photos of build 0.10, and the pad's background
+  in the picture test).
+- `EinkManager.screenRefresh(false, 1)` ("no data") flashes, late, and the driver's picture is on
+  the panel after it, in the driver's tones. `(true, 1)` ("with data") flashes and puts the
+  Android layer back. Open after build 0.6: whether the first comes by itself or only with the
+  next Android frame, and how late.
+- The framework's two lists of mode names (`EPD_*` and `EINK_SHOW_MODE_*`) both call 2 the full
+  gray update and 7 a partial or automatic one. Mode 2 through the region update is untried.
 
 Lifecycle and storage
 - Sleep: `onPause`, `onStop`, `SCREEN_OFF`. Wake: `USER_PRESENT`, `onStart`, `onResume`,

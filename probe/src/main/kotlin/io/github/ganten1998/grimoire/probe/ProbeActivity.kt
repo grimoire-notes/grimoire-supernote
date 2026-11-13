@@ -135,6 +135,10 @@ class ProbeActivity : Activity() {
             button("Refresh A: no data") { refreshTest('A') },
             button("Refresh B: with data") { refreshTest('B') },
         ))
+        addView(row(
+            button("Refresh A, timed") { timedRefresh() },
+            button("Driver flash: mode 2") { driverFlash(2) },
+        ))
         addView(status, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         addView(View(this@ProbeActivity).apply { setBackgroundColor(Color.BLACK) },
             LinearLayout.LayoutParams(MATCH_PARENT, 3))
@@ -292,6 +296,18 @@ class ProbeActivity : Activity() {
     private fun refreshTest(variant: Char) {
         layerButton?.text = "Android layer: white"
         log.line(pad.refreshTest(variant) { withData -> screenRefresh(withData) })
+    }
+
+    /** The picture, the refresh "no data", then a square a second: when does the flash come, and by itself? */
+    private fun timedRefresh() {
+        layerButton?.text = "Android layer: white"
+        log.line(pad.timedRefreshTest({ screenRefresh(false) }) { log.line("timed refresh: an Android frame now"); log.flush(); show() })
+    }
+
+    /** The picture, then its top part again as one driver update in another mode. */
+    private fun driverFlash(mode: Int) {
+        layerButton?.text = "Android layer: white"
+        log.line(pad.driverFlashTest(mode))
     }
 
     private fun screenRefresh(withData: Boolean): String = try {
