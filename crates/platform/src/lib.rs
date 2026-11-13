@@ -324,6 +324,16 @@ impl Platform for Tablet {
     fn sys_wall_clock(&self) -> i64 {
         wall_time()
     }
+    // The system joins networks, pairs keyboards and controllers and installs apps here, KOReader is
+    // not this app's host, and the pen and the fingers arrive as screen pixels: Settings has no
+    // row or button for any of the five.
+    fn sys_services(&self) -> Services {
+        Services { wifi: false, pairing: false, updates: false, koreader: false, calibration: false }
+    }
+    // What the core's texts say in place of "Kindle".
+    fn sys_device_name(&self) -> &'static str {
+        "Supernote"
+    }
 }
 
 /// Flushes what the process wrote to its standard error (the core's log lines), before it leaves.
