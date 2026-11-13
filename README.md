@@ -32,9 +32,8 @@ git clone --recurse-submodules <this repo>      # or, in a clone made without: g
 ```
 
 `crates/platform` and `crates/grimoire-tablet` depend on `core/rust` with the core's
-`external-platform` feature. Until the core's platform interface and its lock folder are on the
-core's `main` (its pull requests 68 and 69), the submodule sits on the branch that has both
-(`62-lock-folder`); after that it follows `main`.
+`external-platform` feature. Everything the port needs is on the core's `main` (its pull requests
+68, 69, 72 and 73, merged 2026-11-13), and the submodule follows `main`: it sits on a commit of it.
 
 A change the port needs in the core is made in the public repo, by its rules (an issue, a branch, a
 pull request), in words that name no platform. Then the submodule moves to the commit that has it.
