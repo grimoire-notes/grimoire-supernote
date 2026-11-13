@@ -19,6 +19,3 @@ target/
 # Built by tools/build-native.sh
 probe/src/main/jniLibs/
 app/src/main/jniLibs/
-
-# The Grimoire core checkout this repo builds against (a local link for now; see README)
-/core

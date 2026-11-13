@@ -4,8 +4,9 @@ The Supernote port of Grimoire, on the library model: this repo holds the Androi
 e-ink presenter and the Android platform code, and takes Grimoire's Rust core as a dependency.
 The core is never copied in here.
 
-Status: Phase 1 (the first build that runs Grimoire itself). Nothing here is released, and this
-repo stays private and local until the owner says otherwise.
+Status: it runs on the owner's Manta with his notebooks (writing, the flash that clears ghosts,
+rotation, import, the Graph). Nothing here is released. The repo is private; the public Grimoire
+repo does not mention it, and nothing from here goes there.
 
 ## Layout
 
@@ -18,20 +19,25 @@ repo stays private and local until the owner says otherwise.
 | `crates/inkchild/` | The probe's child program (pipe-fed ink, with timings). |
 | `probe/` | The Phase 0 probe app. Every action past reading waits for a tap. See `docs/PROBES.md`. |
 | `third_party/fasteink/` | The vendored MIT e-ink region-update core (plain C), unchanged. See `VENDORED.md` there. |
-| `core` | Not in the repo: a link to the Grimoire core checkout this builds against (below). |
+| `core` | A submodule: the public Grimoire repo, at the commit this builds against (below). |
 | `docs/` | Notes for this repo. |
 
 ## The core
 
-Grimoire's core is a dependency, never a copy. Until its platform seam is merged upstream, this repo
-builds against a local checkout of the seam branch through a link:
+Grimoire's core is a dependency, never a copy: `core` is a submodule of the public repo
+(`ganten1998/grimoire-scribe`).
 
 ```
-ln -s ~/Library/Caches/grimoire-seam core     # the core checkout, on its platform-seam branch
+git clone --recurse-submodules <this repo>      # or, in a clone made without: git submodule update --init
 ```
 
 `crates/platform` and `crates/grimoire-tablet` depend on `core/rust` with the core's
-`external-platform` feature. After the merge the link becomes a git dependency or a submodule.
+`external-platform` feature. Until the core's platform interface and its lock folder are on the
+core's `main` (its pull requests 68 and 69), the submodule sits on the branch that has both
+(`62-lock-folder`); after that it follows `main`.
+
+A change the port needs in the core is made in the public repo, by its rules (an issue, a branch, a
+pull request), in words that name no platform. Then the submodule moves to the commit that has it.
 
 ## How it runs
 
@@ -60,7 +66,9 @@ third_party/fasteink/scripts/test_core.sh   # the e-ink core's desktop checks, n
 
 - Every action on the tablet goes through the owner first.
 - Nothing that identifies the device (serial, pairing data) is committed.
-- No pushes, no remotes and no new collaborators without the owner's explicit yes.
+- The repo is private (GitHub, mirrored to Codeberg). Making it public, or adding anyone to it,
+  is the owner's decision.
+- Nothing about this port goes into the public Grimoire repo: no code, no file, no commit message.
 
 ## Licence
 

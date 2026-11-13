@@ -1,0 +1,3 @@
+[submodule "core"]
+	path = core
+	url = https://github.com/ganten1998/grimoire-scribe.git
