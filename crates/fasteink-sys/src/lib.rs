@@ -128,13 +128,35 @@ impl Session {
         if width <= 0 || height <= 0 || pixels.len() < width as usize * height as usize * 4 {
             return Err("canvas smaller than its size".into());
         }
-        let build = CString::new(firmware).map_err(|_| "firmware name holds a NUL".to_string())?;
         let mut driver = fe_driver { ctx: std::ptr::null_mut(), query: None, map: None, unmap: None, update: None, close: None };
         // SAFETY: fe_driver_open_ebc fills the struct we own, or returns a negative errno and leaves it.
         let opened = unsafe { fe_driver_open_ebc(&mut driver) };
         if opened != 0 {
             return Err(format!("open the display node: {}", std::io::Error::from_raw_os_error(-opened)));
         }
+        Session::open_on(driver, mode, firmware, x, y, pixels, width, height)
+    }
+
+    /// `open` on a driver of the caller's: the display node's own (`open`), or a stand-in that a
+    /// test keeps in memory. The session takes the driver over and closes it, also when it fails.
+    pub fn open_on(driver: fe_driver, mode: Mode, firmware: &str, x: i32, y: i32, pixels: &[u8], width: i32, height: i32) -> Result<Session, String> {
+        let close = |driver: &fe_driver| {
+            if let Some(close) = driver.close {
+                // SAFETY: the driver is ours until the core takes it, and is closed once.
+                unsafe { close(driver.ctx) };
+            }
+        };
+        if width <= 0 || height <= 0 || pixels.len() < width as usize * height as usize * 4 {
+            close(&driver);
+            return Err("canvas smaller than its size".into());
+        }
+        let build = match CString::new(firmware) {
+            Ok(build) => build,
+            Err(_) => {
+                close(&driver);
+                return Err("firmware name holds a NUL".into());
+            }
+        };
         // SAFETY: build is NUL-terminated and outlives the call.
         let stamp = unsafe { fe_firmware_stamp(build.as_ptr()) };
         let image = fe_image { pixels: pixels.as_ptr(), pitch: width as usize * 4, width, height };

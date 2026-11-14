@@ -44,6 +44,10 @@ pub(crate) struct Pens {
     pub system_drew: bool,
     /// when the pen's last record came (now_ms)
     pen_at: u32,
+    /// since when the pen has been near without a second's silence (now_ms)
+    near_since: u32,
+    /// the tip came down and the display half has not been told: how long the pen had been near (ms)
+    stroke_start: Option<u32>,
     buf: Vec<u8>,
     queue: VecDeque<InEvent>,
     ended: bool,
@@ -80,6 +84,8 @@ impl Default for Pens {
             keys_on: false,
             system_drew: false,
             pen_at: 0,
+            near_since: 0,
+            stroke_start: None,
             buf: Vec::new(),
             queue: VecDeque::new(),
             ended: false,
@@ -280,17 +286,31 @@ impl Pens {
         InEvent { type_, x, y, nx: px / self.w, ny: py / self.h, t_ms: now_ms(), k_ms, k_us, ..InEvent::default() }
     }
 
-    /// The pen is near the screen and not writing, as far as its records say (one within the last
-    /// second: a pen that went without a leave is not near for ever).
-    pub(crate) fn hovering(&self) -> bool {
-        self.tpen.prox && !self.tpen.touching && now_ms().wrapping_sub(self.pen_at) < 1000
+    /// The driver should be kept awake: the pen said something within the last WARM_AFTER_MS,
+    /// near, writing or just gone. A hand that lifts between two words takes the pen out of the
+    /// digitizer's reach for a moment, and a pen that rests on the glass says nothing new.
+    pub(crate) fn warm_wanted(&self) -> bool {
+        self.pen_at != 0 && now_ms().wrapping_sub(self.pen_at) < crate::screen::WARM_AFTER_MS
+    }
+
+    /// The tip came down since this was last asked: how long the pen had been near before (ms).
+    pub(crate) fn take_stroke_start(&mut self) -> Option<u32> {
+        self.stroke_start.take()
     }
 
     fn pen(&mut self, p: wire::Pen) {
+        let before = self.pen_at;
         self.pen_at = now_ms();
         let k_ms = kernel_times(p.t_ns).0;
         let near = p.action != wire::PEN_LEAVE;
         let touching = matches!(p.action, wire::PEN_DOWN | wire::PEN_MOVE);
+        // (for the display half's notes on a stroke's first updates: screen.rs, `stroke_began`)
+        if near && (!self.tpen.prox || before == 0 || self.pen_at.wrapping_sub(before) >= 1000) {
+            self.near_since = self.pen_at;
+        }
+        if touching && !self.tpen.touching {
+            self.stroke_start = Some(self.pen_at.wrapping_sub(self.near_since));
+        }
         if ((near && !self.tpen.prox) || (touching && !self.tpen.touching)) && touchgest_busy(&self.tg) {
             // The pen arrived (or touched) while a finger, likely the palm, was down: that touch ends
             // with the off-screen cancel, a pinch with its end, before the pen's own event. The pen
@@ -568,6 +588,38 @@ mod tests {
             out.push(e);
         }
         out
+    }
+
+    #[test]
+    fn a_tip_coming_down_is_told_once_with_how_long_the_pen_was_near() {
+        let (r, w) = pipe();
+        let mut p = Pens { fd: r, w: 1920.0, h: 2560.0, ..Pens::default() };
+        assert_eq!(p.open(), 0);
+        assert!(!p.warm_wanted(), "no pen yet");
+        let pen = |action, t_ns| Record::Pen(Pen { action, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 100.0, y: 1280.0, pressure: 0.25, tilt_x: 0.0, tilt_y: 0.0, t_ns });
+        send(w, &[pen(wire::PEN_HOVER, 1_000_000_000)]);
+        drain(&mut p);
+        assert_eq!(p.take_stroke_start(), None, "near, not down");
+        assert!(p.warm_wanted());
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        send(w, &[pen(wire::PEN_DOWN, 1_030_000_000), pen(wire::PEN_MOVE, 1_032_000_000)]);
+        drain(&mut p);
+        let near = p.take_stroke_start().expect("the tip came down");
+        assert!((25..500).contains(&near), "near for {near} ms");
+        assert_eq!(p.take_stroke_start(), None, "told once");
+        // a second stroke without leaving: near since the same moment; and the keep-awake is
+        // wanted while the pen writes and after it has gone
+        send(w, &[pen(wire::PEN_UP, 1_034_000_000), pen(wire::PEN_DOWN, 1_036_000_000)]);
+        drain(&mut p);
+        assert!(p.take_stroke_start().expect("down again") >= near);
+        assert!(p.warm_wanted());
+        send(w, &[pen(wire::PEN_UP, 1_038_000_000), pen(wire::PEN_LEAVE, 1_040_000_000)]);
+        drain(&mut p);
+        assert!(p.warm_wanted(), "for a while after the pen has gone");
+        // gone and back: near anew
+        send(w, &[pen(wire::PEN_HOVER, 1_050_000_000), pen(wire::PEN_DOWN, 1_052_000_000)]);
+        drain(&mut p);
+        assert!(p.take_stroke_start().expect("down after coming back") < 25);
     }
 
     #[test]

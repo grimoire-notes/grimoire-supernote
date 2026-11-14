@@ -213,11 +213,11 @@ impl Platform for Tablet {
             if !s.pens.away {
                 s.screen.settle_owed();
             }
-            // While the pen is near and not writing the driver is kept awake, so the wait is cut
+            // While the pen has said anything lately the driver is kept awake, so the wait is cut
             // into pieces of the keep-awake's length (a wait for ever too: it ends at an event).
             let mut left = timeout_ms;
             let got = loop {
-                let warm = s.pens.hovering() && !s.pens.away && s.screen.driver();
+                let warm = s.pens.warm_wanted() && !s.pens.away && s.screen.driver();
                 let piece = if !warm {
                     left
                 } else if left < 0 {
@@ -226,8 +226,16 @@ impl Platform for Tablet {
                     left.min(screen::WARM_EVERY_MS as i32)
                 };
                 let got = s.pens.poll(ev, piece);
-                if s.pens.hovering() && !s.pens.away {
-                    s.screen.keep_warm();
+                if let Some(near_ms) = s.pens.take_stroke_start() {
+                    s.screen.stroke_began(near_ms);
+                }
+                // (never while the panel is someone else's: the whole picture is drawn again after)
+                if !s.pens.away {
+                    if s.pens.warm_wanted() {
+                        s.screen.keep_warm();
+                    } else {
+                        s.screen.warm_rest();
+                    }
                 }
                 if got != 0 || !warm || left == 0 {
                     break got;
