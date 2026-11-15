@@ -39,15 +39,20 @@
 //!    sends the Full alone). Forced through, the second met the first still on its way, and small
 //!    strokes came out wrong until the next whole redraw. So the gray session's own skip is let
 //!    work where nothing else has drawn since it last sent (`gray_stale` is where something has).
-//! 7. **The driver dozes.** After about a quarter of a second without an update, the second update
-//!    that follows waits 41 to 59 ms (every stroke after a pause, with the pen-up gray update or
-//!    without it). In the logs of builds 0.17 to 0.19 the wait and the time since the update
-//!    before it add up to 46 to 66 ms: the driver looks busy for about that long after the update
-//!    that wakes it. `keep_warm` sends two pixels every 150 ms while the pen has said anything in
-//!    the last three seconds (through 0.20: only while it hovered, which a hand that lifts
-//!    between two words ends). Whether an update of unchanged pixels keeps the driver awake is
-//!    not known, so build 0.21 flips the two pixels in every other run of it, and writes down
-//!    each stroke's first updates with what came before them (`stroke_began`): its log decides.
+//! 7. **The driver dozes, and only a real change keeps it awake.** After about a quarter of a
+//!    second without an update, one of a stroke's first updates waits 41 to 65 ms: the driver is
+//!    busy for about that long after the update that wakes it. An update of unchanged pixels does
+//!    not keep it awake. Build 0.21 flipped two pixels in every other run of the keep-awake and
+//!    wrote down every stroke's first updates (the owner's writing, 2026-11-14): with the two
+//!    pixels as they were, 12 of 20 strokes after a pause waited 30 to 65 ms; with the two pixels
+//!    flipped and put back by turns, none of 17 did, at pauses of two seconds and with the pen
+//!    lifted well away between strokes. So `keep_warm` flips the last two pixels of the panel's
+//!    last row every 150 ms, and puts them back when it ends, while the pen or a finger has said
+//!    anything in the last three seconds (a hand that lifts between two words takes the pen out
+//!    of the digitizer's reach, and a palm often lands before the tip does). A pen that arrives
+//!    after a longer pause still meets the wake: the flip goes out at its first record, and the
+//!    tip that lands within the driver's 50 to 65 ms waits for the rest of them. Strokes whose
+//!    start waited are written down (`stroke_began`), with a count of all of them at each pause.
 //! 8. **The tablet's sleep is not the core's.** Told of a sleep, the core draws the picture its
 //!    own devices sleep on (the open page over the whole screen, without the toolbar), and at the
 //!    wake it draws its screen again at once and a second time 1.5 s later, for what the system
@@ -191,14 +196,15 @@ pub(crate) struct Screen {
     slow_logged: u32,
     direct_logged: u32,
     warm_refused: bool,
-    /// the keep-awake's runs so far; every other one flips its two pixels (the notes, 7)
-    warm_runs: u32,
-    warm_flips: bool,
-    /// the two pixels' own dots, while they stand flipped on the panel
+    /// the keep-awake's two pixels' own dots, while they stand flipped on the panel (the notes, 7)
     warm_flipped: Option<[u8; 2]>,
-    /// the stroke whose first updates are being written down, and how many strokes there were
+    /// the stroke whose first updates are being taken down; how many strokes there were, how many
+    /// of them waited at their start, and how many of those are in the log
     stroke: Option<StrokeNote>,
     strokes: u32,
+    strokes_slow: u32,
+    strokes_logged: u32,
+    strokes_told: u32,
     /// after a wake: the core's whole pictures still to be forced, and when the wake was (now_ms)
     waking: Waking,
     woke_at: u32,
@@ -240,13 +246,14 @@ pub(crate) const WARM_AFTER_MS: u32 = 3000;
 /// What an update was, for the notes on a stroke's first updates.
 const KIND_INK: u8 = 1;
 const KIND_WARM: u8 = 2;
-const KIND_WARM_FLIP: u8 = 3;
 const KIND_GRAY: u8 = 4;
 const KIND_LARGE: u8 = 5;
 
-/// How many of a stroke's first fast updates are written down, and of how many strokes.
+/// How many of a stroke's first fast updates are taken down; from what wait on (ms) a stroke's
+/// start counts as one that waited; and how many of those go into the log.
 const STROKE_FIRST: usize = 4;
-const STROKES_LOGGED: u32 = 150;
+const STROKE_WAITED_MS: u32 = 10;
+const STROKES_LOGGED: u32 = 60;
 
 /// One stroke's first fast updates and what the driver had before them (the notes, 7).
 #[derive(Clone, Debug, PartialEq)]
@@ -279,7 +286,6 @@ impl StrokeNote {
         let before = match self.before {
             KIND_INK => "ink",
             KIND_WARM => "keep-awake",
-            KIND_WARM_FLIP => "keep-awake flipped",
             KIND_GRAY => "gray",
             KIND_LARGE => "large fast frame",
             _ => "none",
@@ -413,6 +419,7 @@ impl Screen {
     }
 
     pub(crate) fn close(&mut self) {
+        self.strokes_told();
         self.gray = None;
         self.fast = None;
         self.planes = None;
@@ -470,6 +477,9 @@ impl Screen {
     /// The panel is not the app's any more.
     pub(crate) fn slept(&mut self) {
         self.waking.end();
+        self.strokes_told();
+        // (the whole picture is drawn again at the wake, the keep-awake's two pixels with it)
+        self.warm_flipped = None;
     }
     /// True from a wake until the core's two whole pictures are out (or the wake is long past).
     pub(crate) fn waking(&mut self) -> bool {
@@ -492,14 +502,13 @@ impl Screen {
         self.last_kind = kind;
     }
     /// The pen's tip came down after being near for `near_ms`: the first fast updates that follow
-    /// are written down with what the driver had before them (the notes, 7), for the first
-    /// STROKES_LOGGED strokes.
+    /// are taken down with what the driver had before them (the notes, 7).
     pub(crate) fn stroke_began(&mut self, near_ms: u32) {
         self.stroke_done();
-        self.strokes += 1;
-        if self.strokes > STROKES_LOGGED || self.fast.is_none() {
+        if self.fast.is_none() {
             return;
         }
+        self.strokes += 1;
         let gap_ms = if self.last_update == 0 { None } else { Some(self.since_update()) };
         let awake_ms = match gap_ms {
             // (`awake_since` may be a millisecond ahead, as `last_update` may)
@@ -517,12 +526,28 @@ impl Screen {
             apart: [0; STROKE_FIRST],
         });
     }
-    /// The note on a stroke's first updates goes into the log, when it has any.
+    /// The note on a stroke's first updates is closed: into the log when one of them waited (the
+    /// first STROKES_LOGGED such strokes).
     fn stroke_done(&mut self) {
         if let Some(note) = self.stroke.take() {
-            if note.n > 0 {
-                qlog_str(&note.line());
+            if note.waited[..note.n].iter().any(|w| *w >= STROKE_WAITED_MS) {
+                self.strokes_slow += 1;
+                if self.strokes_logged < STROKES_LOGGED {
+                    self.strokes_logged += 1;
+                    qlog_str(&note.line());
+                }
             }
+        }
+    }
+    /// How the strokes' starts went since this was last said (at a pause and at the end).
+    pub(crate) fn strokes_told(&mut self) {
+        self.stroke_done();
+        if self.strokes > self.strokes_told {
+            self.strokes_told = self.strokes;
+            qlog_str(&format!(
+                "display: {} strokes so far, {} of them waited {STROKE_WAITED_MS} ms or more at their start",
+                self.strokes, self.strokes_slow
+            ));
         }
     }
     /// One of the two whole pictures after a wake went out: the flash follows the second.
@@ -543,9 +568,9 @@ impl Screen {
         }
     }
 
-    /// Two pixels of the panel's last row through the fast session, so that the driver stays awake
-    /// (the module's notes, 7): as they are, or in every other run of it flipped and put back by
-    /// turns. Only when the driver has had nothing for WARM_EVERY_MS.
+    /// Two pixels of the panel's last row through the fast session, flipped and put back by turns,
+    /// so that the driver stays awake: only an update that changes something does that (the
+    /// module's notes, 7). Only when the driver has had nothing for WARM_EVERY_MS.
     pub(crate) fn keep_warm(&mut self) {
         if !self.open || self.warm_refused || self.w < 2 || self.h < 1 {
             return;
@@ -553,11 +578,7 @@ impl Screen {
         if self.last_update != 0 && self.since_update() < WARM_EVERY_MS {
             return;
         }
-        if self.last_update == 0 || self.since_update() >= DOZE_MS {
-            self.warm_runs += 1;
-            self.warm_flips = self.warm_runs % 2 == 0;
-        }
-        let flip = self.warm_flips && self.warm_flipped.is_none();
+        let flip = self.warm_flipped.is_none();
         self.warm_send(flip);
     }
     /// The keep-awake is over for now: its two pixels are put back if they stand flipped.
@@ -571,13 +592,16 @@ impl Screen {
             return;
         }
         let stood = self.warm_flipped;
+        if !flip && stood.is_none() {
+            return;
+        }
         self.warm_dots(flip);
         let (x, y) = (self.w - 2, self.h - 1);
         self.gray_stale = rect_union(self.gray_stale, Rect { x, y, w: 2, h: 1 });
         let sent = self.fast.as_mut().unwrap().present(&self.rgba, x, y, x + 2, y + 1, true);
         match sent {
             Ok(Presented::Sent) | Ok(Presented::Unchanged) => {
-                self.took_update(if flip || stood.is_some() { KIND_WARM_FLIP } else { KIND_WARM });
+                self.took_update(KIND_WARM);
                 return;
             }
             Ok(Presented::Busy) => {}
@@ -1084,14 +1108,14 @@ mod tests {
 
     #[test]
     fn a_strokes_note_takes_its_first_updates_and_says_what_came_before() {
-        let mut note = StrokeNote { number: 7, near_ms: 120, gap_ms: Some(30), before: KIND_WARM_FLIP, awake_ms: 450, n: 0, waited: [0; STROKE_FIRST], apart: [0; STROKE_FIRST] };
+        let mut note = StrokeNote { number: 7, near_ms: 120, gap_ms: Some(30), before: KIND_WARM, awake_ms: 450, n: 0, waited: [0; STROKE_FIRST], apart: [0; STROKE_FIRST] };
         assert!(!note.add(0, 30));
         assert!(!note.add(41, 9));
-        assert_eq!(note.line(), "display: stroke 7: near 120 ms; before: keep-awake flipped, 30 ms earlier, awake 450 ms; waited 0 41 ms; apart 30 9 ms");
+        assert_eq!(note.line(), "display: stroke 7: near 120 ms; before: keep-awake, 30 ms earlier, awake 450 ms; waited 0 41 ms; apart 30 9 ms");
         assert!(!note.add(0, 2));
         assert!(note.add(1, 4), "full at the fourth");
         assert!(note.add(9, 9), "and takes no more");
-        assert_eq!(note.line(), "display: stroke 7: near 120 ms; before: keep-awake flipped, 30 ms earlier, awake 450 ms; waited 0 41 0 1 ms; apart 30 9 2 4 ms");
+        assert_eq!(note.line(), "display: stroke 7: near 120 ms; before: keep-awake, 30 ms earlier, awake 450 ms; waited 0 41 0 1 ms; apart 30 9 2 4 ms");
         let first = StrokeNote { number: 1, near_ms: 0, gap_ms: None, before: 0, awake_ms: 0, n: 1, waited: [3, 0, 0, 0], apart: [0; STROKE_FIRST] };
         assert_eq!(first.line(), "display: stroke 1: near 0 ms; before: none, never, awake 0 ms; waited 3 ms; apart 0 ms");
     }
@@ -1122,7 +1146,8 @@ mod tests {
         s.keep_warm();
         s.warm_rest();
         s.stroke_began(10);
-        assert_eq!((s.rgba[at(0)], s.rgba[at(1)], s.warm_flipped, s.stroke.is_none(), s.strokes), (255, 0, None, true, 1));
+        s.strokes_told();
+        assert_eq!((s.rgba[at(0)], s.rgba[at(1)], s.warm_flipped, s.stroke.is_none(), s.strokes), (255, 0, None, true, 0));
     }
 
     /// A driver kept in memory, with the tablet's layout: every update it takes is written down.
@@ -1187,16 +1212,21 @@ mod tests {
         let at = |i: i32| (((h - 1) * w + w - 2 + i) * 4) as usize;
         let c = numbered(w, h);
 
-        // the first run of it sends the two pixels as they are, and not again within its time
+        // the keep-awake flips the two pixels, and not again within its time
+        let own = [live_dot(s.rgba[at(0)], w - 2, h - 1), live_dot(s.rgba[at(1)], w - 1, h - 1)];
         s.keep_warm();
-        let own = [s.rgba[at(0)], s.rgba[at(1)]];
-        assert!(own.iter().all(|d| *d == 0 || *d == 255));
-        assert_eq!((sent(), last(), s.last_kind, s.warm_flipped), (1, (w - 2, h - 1, w, h, 9), KIND_WARM, None));
-        assert_eq!([panel(0), panel(1)], [own[0] >> 4, own[1] >> 4]);
+        assert_eq!((sent(), last(), s.last_kind, s.warm_flipped), (1, (w - 2, h - 1, w, h, 9), KIND_WARM, Some(own)));
+        assert_eq!([s.rgba[at(0)], s.rgba[at(1)]], [255 - own[0], 255 - own[1]]);
+        assert_eq!([panel(0), panel(1)], [(255 - own[0]) >> 4, (255 - own[1]) >> 4]);
         s.keep_warm();
         assert_eq!(sent(), 1);
+        // at its next turn it puts them back, and so on by turns
+        s.last_update = s.last_update.wrapping_sub(200);
+        s.keep_warm();
+        assert_eq!((sent(), s.last_kind, s.warm_flipped), (2, KIND_WARM, None));
+        assert_eq!([panel(0), panel(1)], [own[0] >> 4, own[1] >> 4]);
 
-        // a stroke: its first four fast updates are taken down with what came before, then the note is done
+        // a stroke: its first four fast updates are taken down with what came before, then the note is closed
         s.stroke_began(40);
         {
             let note = s.stroke.as_ref().expect("a note");
@@ -1207,28 +1237,20 @@ mod tests {
             assert_eq!(s.stroke.as_ref().map(|n| n.n), Some(i as usize));
             s.present(&c, Rect { x: 4 + i, y: 4, w: 3, h: 3 }, RefreshMode::Fast, false);
         }
-        assert!(s.stroke.is_none(), "written down at the fourth");
-        assert_eq!((sent(), last(), s.last_kind), (5, (7, 4, 10, 7, 9), KIND_INK));
+        assert!(s.stroke.is_none(), "closed at the fourth");
+        assert_eq!((sent(), last(), s.last_kind), (6, (7, 4, 10, 7, 9), KIND_INK));
+        assert_eq!((s.strokes, s.strokes_slow), (1, 0), "none of them waited");
         s.present(&c, Rect { x: 9, y: 4, w: 3, h: 3 }, RefreshMode::Fast, false);
-        assert_eq!(sent(), 6);
+        assert_eq!(sent(), 7);
 
-        // after a doze the next run flips them, puts them back at its next turn, and so on
-        s.last_update = s.last_update.wrapping_sub(1000);
-        s.keep_warm();
-        assert_eq!((sent(), s.last_kind, s.warm_flipped), (7, KIND_WARM_FLIP, Some(own)));
-        assert_eq!([panel(0), panel(1)], [(255 - own[0]) >> 4, (255 - own[1]) >> 4]);
-        s.last_update = s.last_update.wrapping_sub(200);
-        s.keep_warm();
-        assert_eq!((sent(), s.last_kind, s.warm_flipped), (8, KIND_WARM_FLIP, None));
-        assert_eq!([panel(0), panel(1)], [own[0] >> 4, own[1] >> 4]);
         // the end of the keep-awake puts them back when they stand flipped, and sends nothing otherwise
         s.warm_rest();
-        assert_eq!(sent(), 8);
-        s.last_update = s.last_update.wrapping_sub(200);
+        assert_eq!(sent(), 7);
+        s.last_update = s.last_update.wrapping_sub(1000);
         s.keep_warm();
-        assert!(s.warm_flipped.is_some());
+        assert_eq!((sent(), s.warm_flipped), (8, Some(own)));
         s.warm_rest();
-        assert_eq!((sent(), s.warm_flipped), (10, None));
+        assert_eq!((sent(), s.warm_flipped), (9, None));
         assert_eq!([s.rgba[at(0)], s.rgba[at(1)], panel(0), panel(1)], [own[0], own[1], own[0] >> 4, own[1] >> 4]);
 
         // a flip the driver's queue did not take leaves them as they were
@@ -1236,19 +1258,25 @@ mod tests {
         // SAFETY: as above.
         unsafe { (*fast).busy = true };
         s.keep_warm();
-        assert_eq!((sent(), s.warm_flipped, s.rgba[at(0)], s.rgba[at(1)]), (10, None, own[0], own[1]));
+        assert_eq!((sent(), s.warm_flipped, s.rgba[at(0)], s.rgba[at(1)]), (9, None, own[0], own[1]));
         // and a picture drawn over them while they stand flipped has them as the picture has them
         s.keep_warm();
-        assert_eq!((sent(), s.warm_flipped), (11, Some(own)));
+        assert_eq!((sent(), s.warm_flipped), (10, Some(own)));
         s.present(&c, Rect { x: w - 4, y: h - 4, w: 4, h: 4 }, RefreshMode::Fast, false);
-        assert_eq!((sent(), s.warm_flipped, last()), (12, None, (w - 4, h - 4, w, h, 9)));
+        assert_eq!((sent(), s.warm_flipped, last()), (11, None, (w - 4, h - 4, w, h, 9)));
         assert_eq!(s.rgba[at(1)], live_dot(c.px[((h - 1) * c.stride + w - 1) as usize], w - 1, h - 1));
         assert_eq!(panel(1), s.rgba[at(1)] >> 4);
 
-        // the second stroke follows ink at once: the driver has been awake since the last doze
+        // a stroke whose start waited is counted, and a sleep forgets the two pixels
         s.stroke_began(900);
-        let note = s.stroke.as_ref().expect("a second note");
-        assert_eq!((note.number, note.before), (2, KIND_INK));
+        assert_eq!(s.stroke.as_ref().map(|n| (n.number, n.before)), Some((2, KIND_INK)));
+        s.stroke.as_mut().unwrap().add(0, 3);
+        s.stroke.as_mut().unwrap().add(47, 1);
+        s.last_update = s.last_update.wrapping_sub(200);
+        s.keep_warm();
+        assert!(s.warm_flipped.is_some());
+        s.slept();
+        assert_eq!((s.strokes, s.strokes_slow, s.strokes_logged, s.strokes_told, s.warm_flipped), (2, 1, 1, 2, None));
     }
 
     #[test]

@@ -44,6 +44,8 @@ pub(crate) struct Pens {
     pub system_drew: bool,
     /// when the pen's last record came (now_ms)
     pen_at: u32,
+    /// when a finger's last record came (now_ms)
+    touch_at: u32,
     /// since when the pen has been near without a second's silence (now_ms)
     near_since: u32,
     /// the tip came down and the display half has not been told: how long the pen had been near (ms)
@@ -84,6 +86,7 @@ impl Default for Pens {
             keys_on: false,
             system_drew: false,
             pen_at: 0,
+            touch_at: 0,
             near_since: 0,
             stroke_start: None,
             buf: Vec::new(),
@@ -287,10 +290,12 @@ impl Pens {
     }
 
     /// The driver should be kept awake: the pen said something within the last WARM_AFTER_MS,
-    /// near, writing or just gone. A hand that lifts between two words takes the pen out of the
-    /// digitizer's reach for a moment, and a pen that rests on the glass says nothing new.
+    /// near, writing or just gone, or a finger did. A hand that lifts between two words takes the
+    /// pen out of the digitizer's reach for a moment, a pen that rests on the glass says nothing
+    /// new, and the palm often lands before the tip does.
     pub(crate) fn warm_wanted(&self) -> bool {
-        self.pen_at != 0 && now_ms().wrapping_sub(self.pen_at) < crate::screen::WARM_AFTER_MS
+        let lately = |at: u32| at != 0 && now_ms().wrapping_sub(at) < crate::screen::WARM_AFTER_MS;
+        lately(self.pen_at) || lately(self.touch_at)
     }
 
     /// The tip came down since this was last asked: how long the pen had been near before (ms).
@@ -398,6 +403,7 @@ impl Pens {
     fn touch(&mut self, t: wire::Touch) {
         let k_ms = kernel_times(t.t_ns).0;
         self.touched = true;
+        self.touch_at = now_ms();
         let mut out = TgOut::default();
         if t.action == wire::TOUCH_CANCEL {
             // The system took the contacts away (its own palm rejection as the pen comes near):
@@ -762,6 +768,7 @@ mod tests {
         assert_eq!(p.open(), 0);
         let f = |id, x: f32| Finger { id, x, y: 500.0, major: 60.0, pressure: 0.5 };
         let touch = |action, fingers: Vec<Finger>| Record::Touch(Touch { action, index: 0, t_ns: 5_000_000, fingers });
+        assert!(!p.warm_wanted(), "nothing has touched yet");
         send(w, &[
             touch(wire::TOUCH_DOWN, vec![f(0, 100.0)]),
             touch(wire::TOUCH_MOVE, vec![f(0, 120.0)]),
@@ -773,6 +780,7 @@ mod tests {
             touch(wire::TOUCH_UP, vec![f(5, 910.0)]),
         ]);
         let ev = drain(&mut p);
+        assert!(p.warm_wanted(), "a finger keeps the driver awake too: the palm often lands before the tip");
         let types: Vec<InType> = ev.iter().map(|e| e.type_).collect();
         // one finger: the stream as it always was (a lift that comes with a last place is a move
         // there, then the lift)
