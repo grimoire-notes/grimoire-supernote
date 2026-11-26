@@ -7,6 +7,8 @@
 //! record is a frame of the contacts down, and the recognizer answers with the one-finger stream,
 //! the two-finger sessions (pinch, pan) and the gestures (two fingers down opens the Graph).
 
+use crate::flash::PenNow;
+use crate::penstats::PenStats;
 use crate::wire::{self, Record};
 use grimoire::hidkeys::{hidkeys_event, hidkeys_mods, hidkeys_name, hidkeys_pointer_mods, hidkeys_set_mods_held, HidKeys, HidKind, HidPress};
 use grimoire::prelude::*;
@@ -46,6 +48,14 @@ pub(crate) struct Pens {
     pen_at: u32,
     /// when a finger's last record came (now_ms)
     touch_at: u32,
+    /// when the tip was last on the glass: its last down, move or up record (now_ms), 0 for never
+    tip_at: u32,
+    /// a finger is down: the last touch record was not the last lift or the system's cancel
+    fingers: bool,
+    /// when the tip came down since the flashes last looked (now_ms; flash.rs counts them)
+    downs: Vec<u32>,
+    /// the owner's writing, for the log (penstats.rs)
+    pub stats: PenStats,
     /// since when the pen has been near without a second's silence (now_ms)
     near_since: u32,
     /// the tip came down and the display half has not been told: how long the pen had been near (ms)
@@ -87,6 +97,10 @@ impl Default for Pens {
             system_drew: false,
             pen_at: 0,
             touch_at: 0,
+            tip_at: 0,
+            fingers: false,
+            downs: Vec::new(),
+            stats: PenStats::default(),
             near_since: 0,
             stroke_start: None,
             buf: Vec::new(),
@@ -298,6 +312,24 @@ impl Pens {
         lately(self.pen_at) || lately(self.touch_at)
     }
 
+    /// The pen and the fingers at `now`, as the flash's gate asks about them (flash.rs).
+    pub(crate) fn pen_now(&self, now: u32) -> PenNow {
+        // (a record read after `now` was taken may be a millisecond ahead of it)
+        let ago = |at: u32| (at != 0).then(|| (now.wrapping_sub(at) as i32).max(0) as u32);
+        PenNow {
+            touching: self.tpen.touching,
+            near: self.tpen.prox && !self.tpen.touching,
+            finger: self.fingers,
+            quiet_ms: ago(self.pen_at),
+            touch_ms: ago(self.tip_at),
+        }
+    }
+
+    /// When the tip came down since this was last asked (now_ms, oldest first).
+    pub(crate) fn take_downs(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.downs)
+    }
+
     /// The tip came down since this was last asked: how long the pen had been near before (ms).
     pub(crate) fn take_stroke_start(&mut self) -> Option<u32> {
         self.stroke_start.take()
@@ -309,12 +341,21 @@ impl Pens {
         let k_ms = kernel_times(p.t_ns).0;
         let near = p.action != wire::PEN_LEAVE;
         let touching = matches!(p.action, wire::PEN_DOWN | wire::PEN_MOVE);
+        if touching || p.action == wire::PEN_UP {
+            self.tip_at = self.pen_at;
+        }
         // (for the display half's notes on a stroke's first updates: screen.rs, `stroke_began`)
         if near && (!self.tpen.prox || before == 0 || self.pen_at.wrapping_sub(before) >= 1000) {
             self.near_since = self.pen_at;
         }
         if touching && !self.tpen.touching {
             self.stroke_start = Some(self.pen_at.wrapping_sub(self.near_since));
+            // (the work pump reads during long work too: each down keeps its own time, the
+            // newest 64 at most)
+            if self.downs.len() >= 64 {
+                self.downs.remove(0);
+            }
+            self.downs.push(self.pen_at);
         }
         if ((near && !self.tpen.prox) || (touching && !self.tpen.touching)) && touchgest_busy(&self.tg) {
             // The pen arrived (or touched) while a finger, likely the palm, was down: that touch ends
@@ -375,6 +416,8 @@ impl Pens {
         e.side_button = self.side;
         e.side_button2 = self.side2;
         e.key_mods |= self.pointer_mods(type_);
+        // (the wire's pressure, before any clamp; the lean as the core gets it)
+        self.stats.pen(p.action, p.pressure, e.tilt_x, e.tilt_y, self.pen_at);
         if let Some(hook) = self.sample_hook {
             hook(&mut e);
         }
@@ -404,6 +447,8 @@ impl Pens {
         let k_ms = kernel_times(t.t_ns).0;
         self.touched = true;
         self.touch_at = now_ms();
+        // (a further finger's lift leaves one down)
+        self.fingers = !matches!(t.action, wire::TOUCH_UP | wire::TOUCH_CANCEL);
         let mut out = TgOut::default();
         if t.action == wire::TOUCH_CANCEL {
             // The system took the contacts away (its own palm rejection as the pen comes near):
@@ -558,6 +603,7 @@ impl Pens {
         touchgest_cancel(&mut self.tg, now_ms(), &mut out);
         touchgest_frame(&mut self.tg, &TgFrame { k_ms: now_ms(), ..TgFrame::default() }, &TgPen::default(), &mut out);
         self.tpen = TgPen::default();
+        self.fingers = false;
     }
 
     pub(crate) fn close(&mut self) {
@@ -792,6 +838,93 @@ mod tests {
         assert!(touch_cancelled(&ev[5]) && ev[5].x == -10000.0);
         assert!(types.contains(&InType::PinchEnd), "{types:?}");
         assert!(!types[7..].contains(&InType::TouchDown), "{types:?}");
+        // SAFETY: closing the two descriptors this test made.
+        unsafe { libc::close(r); libc::close(w); }
+    }
+
+    #[test]
+    fn the_pen_and_the_fingers_as_the_flashs_gate_sees_them() {
+        let (r, w) = pipe();
+        let mut p = Pens { fd: r, w: 1920.0, h: 2560.0, ..Pens::default() };
+        assert_eq!(p.open(), 0);
+        let now = || now_ms();
+        assert_eq!(p.pen_now(now()), PenNow::default(), "no pen and no finger yet");
+        let pen = |action| Record::Pen(Pen { action, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 100.0, y: 900.0, pressure: 0.3, tilt_x: 0.0, tilt_y: 0.0, t_ns: 1 });
+        send(w, &[pen(wire::PEN_HOVER)]);
+        drain(&mut p);
+        let g = p.pen_now(now());
+        assert!(g.near && !g.touching && g.quiet_ms.is_some_and(|q| q < 100) && g.touch_ms.is_none(), "{g:?}");
+        assert!(p.take_downs().is_empty());
+        send(w, &[pen(wire::PEN_DOWN), pen(wire::PEN_MOVE)]);
+        drain(&mut p);
+        let g = p.pen_now(now());
+        assert!(g.touching && !g.near && g.touch_ms.is_some_and(|t| t < 100), "{g:?}");
+        // the tip's coming down, with its time, once (the flash's window counts it)
+        let downs = p.take_downs();
+        assert!(downs.len() == 1 && now().wrapping_sub(downs[0]) < 100, "{downs:?}");
+        assert!(p.take_downs().is_empty());
+        // lifted: near until it leaves, then neither; the times go on from its last records
+        send(w, &[pen(wire::PEN_UP)]);
+        drain(&mut p);
+        let g = p.pen_now(now());
+        assert!(g.near && !g.touching, "{g:?}");
+        send(w, &[pen(wire::PEN_LEAVE)]);
+        drain(&mut p);
+        let g = p.pen_now(now().wrapping_add(700));
+        assert!(!g.near && !g.touching && g.quiet_ms.is_some_and(|q| (700..800).contains(&q)) && g.touch_ms.is_some_and(|t| t >= 700), "{g:?}");
+        // a finger: down through a second one's lift, up at the last lift or the system's cancel
+        let f = |id, x: f32| Finger { id, x, y: 500.0, major: 60.0, pressure: 0.5 };
+        let touch = |action, fingers: Vec<Finger>| Record::Touch(Touch { action, index: 1, t_ns: 5_000_000, fingers });
+        send(w, &[touch(wire::TOUCH_DOWN, vec![f(0, 100.0)]), touch(wire::TOUCH_MORE, vec![f(0, 100.0), f(1, 900.0)]), touch(wire::TOUCH_LESS, vec![f(0, 100.0), f(1, 900.0)])]);
+        drain(&mut p);
+        assert!(p.pen_now(now()).finger);
+        send(w, &[touch(wire::TOUCH_UP, vec![f(0, 100.0)])]);
+        drain(&mut p);
+        assert!(!p.pen_now(now()).finger);
+        send(w, &[touch(wire::TOUCH_DOWN, vec![f(0, 100.0)]), touch(wire::TOUCH_CANCEL, vec![])]);
+        drain(&mut p);
+        assert!(!p.pen_now(now()).finger);
+        // after a wake nothing is held from before the sleep
+        send(w, &[touch(wire::TOUCH_DOWN, vec![f(0, 100.0)]), pen(wire::PEN_DOWN)]);
+        drain(&mut p);
+        p.reset();
+        let g = p.pen_now(now());
+        assert!(!g.finger && !g.touching && !g.near, "{g:?}");
+        // SAFETY: closing the two descriptors this test made.
+        unsafe { libc::close(r); libc::close(w); }
+    }
+
+    #[test]
+    fn a_scripted_run_of_strokes_is_summed_up_in_one_line_at_the_pause() {
+        let (r, w) = pipe();
+        let mut p = Pens { fd: r, w: 1920.0, h: 2560.0, ..Pens::default() };
+        assert_eq!(p.open(), 0);
+        // 20 strokes of a down and four moves: pressure k/100 and an x lean of k/2 degrees for the
+        // kth sample of the run (1 to 100), a hover and a leave around them (no samples), and each
+        // stroke settled 100 + 10 i ms after its lift
+        let ink = Rect { x: 50, y: 50, w: 30, h: 30 };
+        let mut k = 0;
+        for i in 0..20u32 {
+            let mut records = vec![Record::Pen(Pen { action: wire::PEN_HOVER, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 60.0, y: 60.0, pressure: 0.0, tilt_x: 70.0, tilt_y: 0.0, t_ns: 1 })];
+            for action in [wire::PEN_DOWN, wire::PEN_MOVE, wire::PEN_MOVE, wire::PEN_MOVE, wire::PEN_MOVE] {
+                k += 1;
+                records.push(Record::Pen(Pen { action, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 60.0, y: 60.0, pressure: k as f32 / 100.0, tilt_x: (k - 1) as f32 * 0.5, tilt_y: 0.0, t_ns: 1 }));
+            }
+            records.push(Record::Pen(Pen { action: wire::PEN_UP, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 60.0, y: 60.0, pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, t_ns: 1 }));
+            records.push(Record::Pen(Pen { action: wire::PEN_LEAVE, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 60.0, y: 60.0, pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, t_ns: 1 }));
+            send(w, &records);
+            drain(&mut p);
+            // (lib.rs tells the stats of the fast presents and of the refreshes)
+            p.stats.inked(ink);
+            let lifted = p.stats.lifted_at.expect("lifted");
+            p.stats.presented(ink, false, lifted.wrapping_add(100 + 10 * i));
+        }
+        let quiet = now_ms();
+        assert_eq!(p.stats.line_due(quiet), None, "not a pause yet");
+        assert_eq!(
+            p.stats.line_due(quiet.wrapping_add(crate::penstats::STATS_PAUSE_MS)).as_deref(),
+            Some("pen: 20 strokes, 100 samples, pressure p10 0.100 p25 0.250 p50 0.500 p75 0.750 p90 0.900 max 1.000 (raw), tilt p10 4.5 p50 24.5 p90 44.5 deg; settle p50 190 ms after the pen lifted")
+        );
         // SAFETY: closing the two descriptors this test made.
         unsafe { libc::close(r); libc::close(w); }
     }

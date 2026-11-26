@@ -3,16 +3,25 @@
 //! the e-ink driver, or through the shell where the driver is not ours to use. pens.rs turns the
 //! shell's input records (wire.rs) into the core's events.
 //!
+//! Between the two, flash.rs times the firmware's flash: the display half wants one after a Full,
+//! a Clean, a large Ui and a repaint (screen.rs, note 5), and the word goes to the shell from the
+//! main loop once the burst is over and the pen is out of the way, and once more when live ink met
+//! it all the same. The shell calls the firmware at once on the word. penstats.rs writes the owner's
+//! pen pressure, lean and settle times into the log at his pauses.
+//!
 //! The program that links this (crates/grimoire-tablet) calls `configure`, registers `TABLET` with
 //! the core and runs the core's main loop. All state is the main thread's, as the core's own is.
 
 pub mod wire;
 
+mod flash;
 mod pens;
+mod penstats;
 mod screen;
 
 use grimoire::platform::Platform;
 use grimoire::prelude::*;
+use grimoire::util::qlog_str;
 use std::cell::RefCell;
 use std::io::Write;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
@@ -38,14 +47,21 @@ pub struct Config {
 struct State {
     screen: screen::Screen,
     pens: pens::Pens,
+    /// when the firmware's flash is asked for (flash.rs)
+    flashes: flash::Flashes,
     output_fd: i32,
     /// when the shell was last told the panel changed (now_ms), 0 for never
     told_changed: u32,
 }
 
 thread_local! {
-    static STATE: RefCell<State> =
-        RefCell::new(State { screen: screen::Screen::default(), pens: pens::Pens::default(), output_fd: -1, told_changed: 0 });
+    static STATE: RefCell<State> = RefCell::new(State {
+        screen: screen::Screen::default(),
+        pens: pens::Pens::default(),
+        flashes: flash::Flashes::default(),
+        output_fd: -1,
+        told_changed: 0,
+    });
 }
 
 /// The shell is told that the panel changed at most this often (ms). It brings its own layer up
@@ -57,17 +73,57 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
 }
 
-/// What the shell's records said of the panel since the display half last looked, passed on to it:
-/// the screen went away or is back (screen.rs, note 8), the system may have drawn anywhere.
+/// What the shell's records said of the panel since the display half last looked, passed on to it
+/// and to the flashes: the screen went away or is back (screen.rs, note 8), the system may have
+/// drawn anywhere.
 fn panel_news(s: &mut State) {
     if std::mem::take(&mut s.pens.paused) {
         s.screen.slept();
+        s.flashes.slept();
     }
     if std::mem::take(&mut s.pens.resumed) {
         s.screen.woke();
+        s.flashes.woke();
     }
     if std::mem::take(&mut s.pens.system_drew) {
         s.screen.stale_all();
+        s.flashes.stale_all();
+    }
+}
+
+/// The flash's round (flash.rs): the word to the shell when it is due, and what the flashes and the
+/// pen's summary want in the log. Never while the panel is someone else's: a sleep forgets the flash.
+fn flash_round(s: &mut State) {
+    let now = now_ms();
+    if !s.pens.away && s.screen.driver() {
+        let pen = s.pens.pen_now(now);
+        let waking = s.screen.waking();
+        if s.flashes.poll(now, &pen, waking) {
+            say(s.output_fd, "flash");
+        }
+    }
+    for line in s.flashes.notes.drain(..) {
+        qlog_str(&line);
+    }
+    if let Some(line) = s.pens.stats.line_due(now) {
+        qlog_str(&line);
+    }
+}
+
+/// How long the loop may wait for input before `flash_round` is owed a look (ms): a flash held for
+/// the pen goes out on time, and the pen's summary at its pause, also when nothing comes.
+fn flash_wake_in(s: &mut State) -> Option<u32> {
+    let now = now_ms();
+    let flash = if !s.pens.away && s.screen.driver() {
+        let pen = s.pens.pen_now(now);
+        let waking = s.screen.waking();
+        s.flashes.wake_in(now, &pen, waking)
+    } else {
+        None
+    };
+    match (flash, s.pens.stats.wake_in(now)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -205,9 +261,32 @@ impl Platform for Tablet {
             let away = s.pens.away;
             panel_news(s);
             let word = s.screen.present(screen, r, mode, away);
+            let now = now_ms();
+            if !away {
+                if mode == RefreshMode::Fast {
+                    // (live ink, as the flash's window counts it; never the keep-awake, which is
+                    // not presented: screen.rs, note 7)
+                    if s.screen.driver() {
+                        s.flashes.writing(now, false);
+                    }
+                    s.pens.stats.inked(r);
+                } else {
+                    s.pens.stats.presented(r, mode == RefreshMode::Full, now);
+                }
+            }
+            // The flash is wanted now and said from the loop, when the pen lets it (flash.rs).
+            let word = match word {
+                screen::Word::Flash => {
+                    s.flashes.want(now);
+                    screen::Word::None
+                }
+                w => w,
+            };
+            for line in s.flashes.notes.drain(..) {
+                qlog_str(&line);
+            }
             // Through the driver the shell sees nothing of this: say that the picture moved on, so
             // its own layer can follow (a system redraw shows that layer, whatever it holds).
-            let now = now_ms();
             let changed = s.screen.driver() && !away && (s.told_changed == 0 || now.wrapping_sub(s.told_changed) >= CHANGED_EVERY_MS);
             if changed {
                 s.told_changed = now | 1;
@@ -221,7 +300,8 @@ impl Platform for Tablet {
             screen::Word::None => {}
             screen::Word::Damage(d) => say(fd, &format!("damage {} {} {} {}", d.x, d.y, d.w, d.h)),
             screen::Word::Refresh => say(fd, "refresh"),
-            screen::Word::Flash => say(fd, "flash"),
+            // (wanted above: flash_round says it)
+            screen::Word::Flash => {}
         }
     }
     fn display_set_orientation(&self, quarter_turns: i32, w: &mut i32, h: &mut i32) {
@@ -296,7 +376,7 @@ impl Platform for Tablet {
         let now = now_ms();
         LOOP_MS.store(now as u64, Relaxed);
         beat_at(now, false);
-        let (got, flash, fd) = with(|s| {
+        with(|s| {
             // What the work pump read during long work goes to the display half first: a large
             // fast frame still owed is not asked for again from planes the system has drawn on.
             panel_news(s);
@@ -305,19 +385,31 @@ impl Platform for Tablet {
             }
             // While the pen has said anything lately the driver is kept awake, so the wait is cut
             // into pieces of the keep-awake's length (a wait for ever too: it ends at an event).
+            // A flash held for the pen cuts it too, at when it may go (`flash_wake_in`).
             let mut left = timeout_ms;
             let got = loop {
                 let warm = s.pens.warm_wanted() && !s.pens.away && s.screen.driver();
-                let piece = if !warm {
+                let mut piece = if !warm {
                     left
                 } else if left < 0 {
                     screen::WARM_EVERY_MS as i32
                 } else {
                     left.min(screen::WARM_EVERY_MS as i32)
                 };
+                if let Some(ms) = flash_wake_in(s) {
+                    let ms = ms.min(i32::MAX as u32) as i32;
+                    piece = if piece < 0 { ms } else { piece.min(ms) };
+                }
+                let asked = std::time::Instant::now();
                 let got = s.pens.poll(ev, piece);
+                // (back before its time with nothing: the core's watched descriptor, or records that
+                // are no event; input.rs: the poll returns 0 early then)
+                let early = got == 0 && piece > 0 && (asked.elapsed().as_millis() as i64) + 1 < piece as i64;
                 if let Some(near_ms) = s.pens.take_stroke_start() {
                     s.screen.stroke_began(near_ms);
+                }
+                for at in s.pens.take_downs() {
+                    s.flashes.writing(at, true);
                 }
                 // (never while the panel is someone else's: the whole picture is drawn again after)
                 if !s.pens.away {
@@ -327,7 +419,9 @@ impl Platform for Tablet {
                         s.screen.warm_rest();
                     }
                 }
-                if got != 0 || !warm || left == 0 {
+                flash_round(s);
+                // (a piece that was the whole wait ends it, whatever came)
+                if got != 0 || piece == left || left == 0 || early {
                     break got;
                 }
                 if left > 0 {
@@ -338,7 +432,6 @@ impl Platform for Tablet {
                 }
             };
             panel_news(s);
-            let mut flash = false;
             if s.pens.exposed {
                 // Something of the system's was over the app and is gone: the picture again, and a
                 // flash for what the system's own drawing left under it. Not after a wake, until
@@ -346,16 +439,13 @@ impl Platform for Tablet {
                 // whole picture between them would meet one of them on its way (screen.rs, notes
                 // 6 and 8).
                 s.pens.exposed = false;
-                if !s.pens.away && !s.screen.waking() {
-                    flash = s.screen.repaint();
+                if !s.pens.away && !s.screen.waking() && s.screen.repaint() {
+                    s.flashes.want(now_ms());
                 }
             }
-            (got, flash, s.output_fd)
-        });
-        if flash {
-            say(fd, "flash");
-        }
-        got
+            flash_round(s);
+            got
+        })
     }
     fn input_watch_fd(&self, fd: i32) {
         with(|s| s.pens.watch_fd = fd);

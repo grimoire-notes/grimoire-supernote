@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.os.Bundle
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
@@ -180,7 +181,6 @@ class ShellActivity : Activity(), Core.Listener {
         // (away, the core may not be let run, and nobody waits on it)
         core.judging = false
         watchTurn(false)
-        screen.removeCallbacks(flash)
         // What the system shows first at the wake is this layer as it is now: the core's picture
         // of this moment. (What the core draws once it is told of the sleep is the picture its own
         // devices sleep on, and its platform keeps that out of the shared screen.)
@@ -258,10 +258,10 @@ class ShellActivity : Activity(), Core.Listener {
     }
 
     override fun onFlash() {
-        // One flash for a burst of redraws (pages turned quickly), a moment after the last of them,
-        // so the gray update it is for is on the panel first.
-        screen.removeCallbacks(flash)
-        screen.postDelayed(flash, FLASH_AFTER_MS)
+        // At once: the core's platform has already waited for the burst to end and for the pen to
+        // be out of the way (crates/platform/src/flash.rs). Through build 0.25 the wait was 300 ms
+        // here, whatever the pen did, and the flash met the writer's next word.
+        flash()
     }
 
     /**
@@ -271,21 +271,27 @@ class ShellActivity : Activity(), Core.Listener {
      * driver's picture and its tones on the panel after it; the same call "with data" put the
      * shell's layer there instead, which is why that one is not used. Found by name, since the
      * service is the firmware's own: where it is missing or refuses, nothing happens.
+     *
+     * Every call is written down with its time, so the log can set each one beside the platform's
+     * lines of the same flash (when it was said, what writing met it): uptime is the clock those
+     * use, CLOCK_MONOTONIC.
      */
-    private val flash = Runnable {
-        if (flashRefused || !core.running) return@Runnable
+    private fun flash() {
+        if (flashRefused || !core.running) return
         if (!hasWindowFocus() || lostFocus) {
             // (something of the system's is over the app: the repaint that follows it brings its own)
             lifeNote("shell: no flash asked for, the window has no focus")
-            return@Runnable
+            return
         }
         try {
             val eink = getSystemService("eink")
-            if (eink == null) { flashRefused = true; core.note("shell: no 'eink' service, so no flash"); return@Runnable }
+            if (eink == null) { flashRefused = true; core.note("shell: no 'eink' service, so no flash"); return }
+            val at = SystemClock.uptimeMillis()
             eink.javaClass.getMethod("screenRefresh", Boolean::class.javaPrimitiveType, Int::class.javaPrimitiveType)
                 .invoke(eink, false, 1)
             flashes++
-            if (flashes <= 3 || flashes % 50 == 0) core.note("shell: asked the firmware for a flash (#$flashes)")
+            val took = SystemClock.uptimeMillis() - at
+            core.note("shell: asked the firmware for a flash (#$flashes) at $at ms" + if (took >= 20) " (the call took $took ms)" else "")
         } catch (t: Throwable) {
             flashRefused = true
             core.note("shell: the firmware's screen refresh is not there: $t cause=${t.cause}")
@@ -296,7 +302,6 @@ class ShellActivity : Activity(), Core.Listener {
 
     override fun onExit(status: Int) {
         started = false
-        screen.removeCallbacks(flash)
         // (a crash's last lines too, where the notice's "see grimoire.log" can be followed)
         core.publish(root)
         if (status == 0) { finish(); return }
@@ -362,8 +367,6 @@ class ShellActivity : Activity(), Core.Listener {
     }
 
     private companion object {
-        /** From the core's last word for a flash to the call (ms). */
-        const val FLASH_AFTER_MS = 300L
         const val NOTE_ERASER = "eraser-end-1"
         /** A quarter turn counts within this many degrees of its middle. */
         const val TURN_WITHIN = 30
