@@ -75,7 +75,13 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 
 /// What the shell's records said of the panel since the display half last looked, passed on to it
 /// and to the flashes: the screen went away or is back (screen.rs, note 8), the system may have
-/// drawn anywhere.
+/// drawn anywhere (a resume), something of the system's is over the app (`covered`).
+///
+/// The last holds until the shell says it is gone: the system's window may draw again at any
+/// moment while it is there, so at every look the display half forgets what it knew of the panel
+/// (a whole gray picture sent meanwhile included) and the flashes let a repair go. Only what the
+/// system did draw counts: the side strip's keys, which a resting hand sends too, are nothing here
+/// (pens.rs, `take`).
 fn panel_news(s: &mut State) {
     if std::mem::take(&mut s.pens.paused) {
         s.screen.slept();
@@ -85,17 +91,25 @@ fn panel_news(s: &mut State) {
         s.screen.woke();
         s.flashes.woke();
     }
-    if std::mem::take(&mut s.pens.system_drew) {
+    if std::mem::take(&mut s.pens.system_drew) || s.pens.covered {
         s.screen.stale_all();
         s.flashes.stale_all();
     }
 }
 
+/// The panel is the app's to flash: not away, and nothing of the system's over it. (The shell
+/// would not ask the firmware then anyway; held here, a flash wanted waits for the exposure, whose
+/// repaint wants one too.)
+fn panel_ours(p: &pens::Pens) -> bool {
+    !p.away && !p.covered
+}
+
 /// The flash's round (flash.rs): the word to the shell when it is due, and what the flashes and the
-/// pen's summary want in the log. Never while the panel is someone else's: a sleep forgets the flash.
+/// pen's summary want in the log. Never while the panel is someone else's (`panel_ours`): a sleep
+/// forgets the flash, and one held under the system's window goes with the exposure's.
 fn flash_round(s: &mut State) {
     let now = now_ms();
-    if !s.pens.away && s.screen.driver() {
+    if panel_ours(&s.pens) && s.screen.driver() {
         let pen = s.pens.pen_now(now);
         let waking = s.screen.waking();
         if s.flashes.poll(now, &pen, waking) {
@@ -115,8 +129,8 @@ fn flash_round(s: &mut State) {
 /// What the piece read of the panel goes to the display half and the flashes before anything else
 /// is done with it. A pause and the resume read in one go leave the pen not away, and before
 /// `woke` a flash held since before the sleep would go out at the resume, ahead of the core's two
-/// wake pictures (screen.rs, notes 6 and 8); a side strip's touch read with the pen's lift would
-/// let a repair out before `stale_all` forgets it.
+/// wake pictures (screen.rs, notes 6 and 8); the system's window coming over the app, read with
+/// the pen's lift, would let a repair out before `stale_all` forgets it.
 fn poll_piece(s: &mut State, ev: &mut InEvent, piece: i32) -> (i32, bool) {
     let got = s.pens.poll(ev, piece);
     let watched = s.pens.watched;
@@ -152,7 +166,7 @@ fn piece_ends_wait(got: i32, piece: i32, left: i32, watched: bool) -> bool {
 /// the pen goes out on time, and the pen's summary at its pause, also when nothing comes.
 fn flash_wake_in(s: &mut State) -> Option<u32> {
     let now = now_ms();
-    let flash = if !s.pens.away && s.screen.driver() {
+    let flash = if panel_ours(&s.pens) && s.screen.driver() {
         let pen = s.pens.pen_now(now);
         let waking = s.screen.waking();
         s.flashes.wake_in(now, &pen, waking)
@@ -344,7 +358,16 @@ impl Platform for Tablet {
     }
     fn display_set_orientation(&self, quarter_turns: i32, w: &mut i32, h: &mut i32) {
         // The panel and the shell's window stay upright; the core's screen is turned onto them.
-        (*w, *h) = with(|s| s.screen.set_rotation(quarter_turns));
+        // (at a real turn, what the side strip and the system's window were doing goes into the
+        // log beside it: pens.rs, at_turn)
+        (*w, *h) = with(|s| {
+            let was = s.screen.rotation();
+            let size = s.screen.set_rotation(quarter_turns);
+            if s.screen.rotation() != was {
+                s.pens.at_turn(s.screen.rotation());
+            }
+            size
+        });
     }
     fn display_set_invert(&self, on: bool) {
         with(|s| s.screen.set_invert(on));
@@ -732,8 +755,8 @@ mod tests {
         assert!(nothing(&s), "forgotten in the piece that read the wake");
         assert_eq!(poll_piece(&mut s, &mut ev, 0), (1, false));
         assert_eq!(ev.type_, InType::Wake);
-        // A repair owed, and a touch of the side strip read with the pen's lift: let go in that
-        // piece too.
+        // A repair owed, and the system's window coming over the app read with the pen's lift:
+        // let go in that piece too.
         let t = now_ms();
         s.flashes.want(t);
         assert!(s.flashes.poll(t.wrapping_add(flash::FLASH_AFTER_MS), &flash::PenNow::default(), false));
@@ -743,13 +766,120 @@ mod tests {
         assert!(!s.flashes.poll(t.wrapping_add(flash::FLASH_AFTER_MS + flash::FLASH_SURE_MS + 1), &writing, false));
         assert!(!nothing(&s), "a repair is owed");
         let lift = wire::Record::Pen(wire::Pen { action: wire::PEN_UP, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 10.0, y: 10.0, pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, t_ns: 1 });
-        send(w, &[lift, wire::Record::Key { down: true, from: wire::FROM_STRIP, repeat: 0, code: 0, scan: 0, t_ns: 2, device: 1 }]);
+        send(w, &[lift, wire::Record::Life(wire::LIFE_COVERED)]);
         let (got, _) = poll_piece(&mut s, &mut ev, 0);
         assert_eq!((got, ev.type_), (1, InType::PenUp));
-        assert!(!s.pens.system_drew);
-        assert!(nothing(&s), "let go in the piece that read the strip");
+        assert!(!s.pens.system_drew && s.pens.covered);
+        assert!(nothing(&s), "let go in the piece that read the cover");
         close(r);
         close(w);
+    }
+
+    /// A State over a pipe of the shell's records, with the panel's picture known and a repair
+    /// owed: (the State, the pipe's write end, its read end).
+    fn known_and_owing() -> (State, i32, i32) {
+        let (r, w) = pipe();
+        let mut pens = pens::Pens::default();
+        (pens.fd, pens.w, pens.h) = (r, 100.0, 100.0);
+        let mut s = State { screen: screen::Screen::default(), pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0 };
+        assert_eq!(s.pens.open(), 0);
+        let t = now_ms();
+        s.flashes.want(t);
+        assert!(s.flashes.poll(t.wrapping_add(flash::FLASH_AFTER_MS), &flash::PenNow::default(), false));
+        s.flashes.writing(t.wrapping_add(flash::FLASH_AFTER_MS + 10), false);
+        let writing = flash::PenNow { touching: true, ..flash::PenNow::default() };
+        assert!(!s.flashes.poll(t.wrapping_add(flash::FLASH_AFTER_MS + flash::FLASH_SURE_MS + 1), &writing, false));
+        s.screen.picture_learned();
+        (s, w, r)
+    }
+
+    /// Whether a repair (or any flash) is still owed.
+    fn owing(s: &State) -> bool {
+        s.flashes.wake_in(now_ms(), &flash::PenNow::default(), false).is_some()
+    }
+
+    /// The side strip's keys as a hand resting on it while writing sends them (the system's log,
+    /// 2026-11-25): 310 held with its repeats, 309 down and up again and again, 301 and 300 held.
+    fn resting_hand() -> Vec<wire::Record> {
+        let key = |down, repeat, code, scan| wire::Record::Key { down, from: wire::FROM_STRIP, repeat, code, scan, t_ns: 1, device: 5 };
+        let mut keys = vec![key(true, 0, 310, 249)];
+        for i in 1..=4 {
+            keys.push(key(true, i, 310, 249));
+        }
+        for _ in 0..40 {
+            keys.push(key(true, 0, 309, 199));
+            keys.push(key(false, 0, 309, 199));
+        }
+        keys.extend([key(true, 0, 301, 191), key(true, 0, 300, 190), key(true, 1, 300, 190), key(false, 0, 300, 190), key(false, 0, 301, 191), key(false, 0, 310, 249)]);
+        keys
+    }
+
+    #[test]
+    fn a_resting_hand_on_the_side_strip_keeps_the_panels_picture_and_the_repair_owed() {
+        let (mut s, w, r) = known_and_owing();
+        let mut ev = InEvent::default();
+        assert!(s.screen.picture_known() && owing(&s));
+        // the keys alone, and with the pen's samples between them, as a hand writes: nothing of
+        // the panel or the flashes is forgotten, at any look (the loop's pieces, the presents')
+        send(w, &resting_hand());
+        assert_eq!(poll_piece(&mut s, &mut ev, 0), (0, false), "no event");
+        let hover = wire::Record::Pen(wire::Pen { action: wire::PEN_HOVER, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 10.0, y: 10.0, pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, t_ns: 2 });
+        let mut mixed = resting_hand();
+        mixed.insert(7, hover);
+        send(w, &mixed);
+        assert_eq!(poll_piece(&mut s, &mut ev, 0).0, 1);
+        assert_eq!(ev.type_, InType::PenHover);
+        panel_news(&mut s);
+        assert!(!s.pens.system_drew && !s.pens.covered);
+        assert!(s.screen.picture_known(), "the record still holds: live ink goes by the rule");
+        assert!(owing(&s), "the repair is still owed");
+        assert_eq!(s.pens.strip_keys, 2 * resting_hand().len() as u32);
+        assert!(panel_ours(&s.pens));
+        close(r);
+        close(w);
+    }
+
+    #[test]
+    fn the_systems_window_over_the_app_forgets_the_picture_and_the_repair_until_it_is_gone() {
+        for gone in [wire::LIFE_EXPOSED, wire::LIFE_PAUSE, wire::LIFE_RESUME] {
+            let (mut s, w, r) = known_and_owing();
+            let mut ev = InEvent::default();
+            // the window loses the focus (the side menu, the toolbar): both forgotten at once
+            send(w, &[wire::Record::Life(wire::LIFE_COVERED)]);
+            assert_eq!(poll_piece(&mut s, &mut ev, 0), (0, false));
+            assert!(s.pens.covered && !s.screen.picture_known() && !owing(&s), "{gone}");
+            // while it is there, a whole gray picture is no record (the system may draw again at
+            // any moment): forgotten at the next look; and no flash goes out, a new one waits
+            s.screen.picture_learned();
+            s.flashes.want(now_ms());
+            panel_news(&mut s);
+            assert!(!s.screen.picture_known(), "{gone}: still under the system's window");
+            assert!(!panel_ours(&s.pens) && owing(&s), "{gone}: the core's flash waits, not let go");
+            // a resting hand meanwhile changes nothing either way
+            send(w, &resting_hand());
+            poll_piece(&mut s, &mut ev, 0);
+            assert!(s.pens.covered, "{gone}");
+            // gone (the focus back, the exposure; or the panel went away, or came back): the
+            // record is the next whole picture's again
+            send(w, &[wire::Record::Life(gone)]);
+            poll_piece(&mut s, &mut ev, 0);
+            assert!(!s.pens.covered, "{gone}");
+            if gone == wire::LIFE_PAUSE {
+                // (away the cover is no news: the wake draws everything again)
+                send(w, &[wire::Record::Life(wire::LIFE_COVERED)]);
+                poll_piece(&mut s, &mut ev, 0);
+                assert!(!s.pens.covered && !s.pens.system_drew);
+                send(w, &[wire::Record::Life(wire::LIFE_RESUME)]);
+                poll_piece(&mut s, &mut ev, 0);
+                poll_piece(&mut s, &mut ev, 0);
+            }
+            s.screen.picture_learned();
+            panel_news(&mut s);
+            assert!(s.screen.picture_known(), "{gone}: known again");
+            assert!(panel_ours(&s.pens), "{gone}");
+            close(r);
+            close(w);
+        }
     }
 
     #[test]

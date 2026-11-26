@@ -45,7 +45,8 @@ pub const TOOL_ERASER: u8 = 1;
 pub const BUTTON_FIRST: u8 = 1;
 pub const BUTTON_SECOND: u8 = 2;
 
-/// KEY from: a keyboard or anything unnamed, a game controller, the tablet's own side strip.
+/// KEY from: a keyboard or anything unnamed, a game controller, the tablet's own side strip (the
+/// system's: pens.rs only counts its keys).
 pub const FROM_KEYBOARD: u8 = 0;
 pub const FROM_CONTROLLER: u8 = 1;
 pub const FROM_STRIP: u8 = 2;
@@ -60,12 +61,16 @@ pub const TOUCH_UP: u8 = 4;
 pub const TOUCH_CANCEL: u8 = 5;
 
 /// LIFE: the screen is no longer the user's (asleep, or another app in front), is the user's
-/// again, the shell is going away, and something of the system's was drawn over the app and is
-/// gone (the panel wants the app's picture again, cleanly).
+/// again, the shell is going away, something of the system's was drawn over the app and is gone
+/// (the panel wants the app's picture again, cleanly), and something of the system's is over the
+/// app now or on its way (its side menu, its toolbar, a dialog: the window lost the focus, the
+/// system's two-finger gesture, the system's own word that its side bar or status bar shows).
+/// COVERED holds until EXPOSED, a pause or a resume (pens.rs, `covered`).
 pub const LIFE_PAUSE: u8 = 0;
 pub const LIFE_RESUME: u8 = 1;
 pub const LIFE_QUIT: u8 = 2;
 pub const LIFE_EXPOSED: u8 = 3;
+pub const LIFE_COVERED: u8 = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Pen {
@@ -272,6 +277,7 @@ mod tests {
             Record::Hid { device: 12, came: true, controller: true, vendor: 0x2dc8, product: 0x6101, name: b"A controller".to_vec() },
             Record::Hat { device: 12, axis: 1, value: -1 },
             Record::Life(LIFE_PAUSE),
+            Record::Life(LIFE_COVERED),
             Record::Battery { percent: -1, charging: true },
             Record::Turn(3),
         ];

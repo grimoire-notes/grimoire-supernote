@@ -13,6 +13,7 @@ import android.graphics.drawable.GradientDrawable
 import android.hardware.input.InputManager
 import android.net.Uri
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.SystemClock
@@ -88,12 +89,14 @@ class ShellActivity : Activity(), Core.Listener {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) fullScreen()
-        // Something of the system's is coming over the app or has just gone (its toolbar, a
-        // dialog): what the panel shows under and after it is this layer, so make it current.
+        // Something of the system's is coming over the app or has just gone (its toolbar, its side
+        // menu, a dialog): what the panel shows under and after it is this layer, so make it
+        // current.
         Log.i(Core.TAG, "shell: window focus $hasFocus")
         lifeNote("shell: window focus $hasFocus")
         if (!hasFocus) {
-            // (the tablet's toolbar: the finger that pulled it is the system's now)
+            // (the tablet's toolbar: the finger that pulled it is the system's now; and the core
+            // is told the system's window is over the app, LIFE_COVERED)
             screen.systemTookOver()
             syncLayer()
             lostFocus = true
@@ -142,6 +145,55 @@ class ShellActivity : Activity(), Core.Listener {
             wire.life(Wire.LIFE_RESUME); core.send(wire)
         }
         watchTurn(true)
+        watchSystemBars(true)
+    }
+
+    // ---- the system's side bar and status bar -------------------------------------------------------
+
+    /**
+     * The system's own word that its side bar (the side strip's slide down, the side menu) or its
+     * status bar (the toolbar) shows, or is gone. Its launcher broadcasts it to whoever listens: the
+     * system's notes app, which draws on the panel itself as Grimoire does, answers it, and so does
+     * its keyboard (the system's log, 2026-11-25 and 26: "show:true" as the side menu's window is
+     * added, "show:false" as it is removed). It comes before that window takes the focus, so the
+     * core stops trusting the panel before the system draws there. "Gone" exposes the app only
+     * where the window has the focus (a bar that never took it); else the focus coming back does,
+     * as for the toolbar. Heard only while the app is in front (from onResume to onPause). The side
+     * strip's keys say none of this: a hand resting on the strip sends them too.
+     */
+    private val systemBars = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (!core.running) return
+            // Only a boolean "show" that says true is "shows". A word without it is not heard, and
+            // one under another type reads as "gone" (which does nothing while nothing covers):
+            // read as "shows", a "gone" sent that way would cover the app until the next pause.
+            // (Today's firmware puts a boolean: services.jar's sender does.)
+            if (!intent.hasExtra("show")) {
+                lifeNote("shell: the system's side bar or status bar said something without its \"show\"; not heard")
+                return
+            }
+            val show = intent.getBooleanExtra("show", false)
+            val from = intent.getStringExtra("from")?.let { ", from $it" } ?: ""
+            lifeNote("shell: the system's side bar or status bar ${if (show) "shows" else "is gone"} (its own word$from)")
+            if (show) {
+                syncLayer()
+                screen.systemBarsShow()
+            } else screen.systemBarsGone()
+        }
+    }
+    private var barsWatched = false
+
+    private fun watchSystemBars(on: Boolean) {
+        if (on == barsWatched) return
+        try {
+            if (on) {
+                val filter = IntentFilter(SYSTEM_BARS)
+                // (the system's own app sends it: received from outside the app)
+                if (Build.VERSION.SDK_INT >= 33) registerReceiver(systemBars, filter, Context.RECEIVER_EXPORTED)
+                else registerReceiver(systemBars, filter)
+            } else unregisterReceiver(systemBars)
+            barsWatched = on
+        } catch (_: Throwable) { }
     }
 
     // ---- how the tablet is held ---------------------------------------------------------------------
@@ -181,6 +233,8 @@ class ShellActivity : Activity(), Core.Listener {
         // (away, the core may not be let run, and nobody waits on it)
         core.judging = false
         watchTurn(false)
+        watchSystemBars(false)
+        screen.barsForgotten()
         // What the system shows first at the wake is this layer as it is now: the core's picture
         // of this moment. (What the core draws once it is told of the sleep is the picture its own
         // devices sleep on, and its platform keeps that out of the shared screen.)
@@ -195,6 +249,7 @@ class ShellActivity : Activity(), Core.Listener {
 
     override fun onDestroy() {
         watchTurn(false)
+        watchSystemBars(false)
         if (watching) (getSystemService(Context.INPUT_SERVICE) as? InputManager)?.unregisterInputDeviceListener(deviceListener)
         try { unregisterReceiver(battery) } catch (_: Throwable) { }
         core.stop(wire)
@@ -373,6 +428,8 @@ class ShellActivity : Activity(), Core.Listener {
         const val TURN_WITHIN = 30
         /** The core's key number for a controller's left analog trigger; the right one is the next (hidkeys.rs). */
         const val TRIGGER_LEFT = 0x2fe
+        /** The system launcher's word that its side bar or status bar shows (extra "show", a boolean). */
+        const val SYSTEM_BARS = "com.ratta.supernote.launcher.slidebarstatusbarstate"
     }
 
     // ---- keyboards and controllers ------------------------------------------------------------------
@@ -437,7 +494,9 @@ class ShellActivity : Activity(), Core.Listener {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (core.running && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
             val device = event.device
-            // (the tablet's side strip is an input device of its own, "ratta-slide" on the owner's)
+            // (the tablet's side strip is an input device of its own, "ratta-slide" on the owner's.
+            // Its keys go to the core, which only counts them: the system decides its slides from
+            // the strip's own reports, and a hand resting on it sends these keys all the time.)
             if (device?.name?.contains("slide", ignoreCase = true) == true) {
                 wire.key(event.action == KeyEvent.ACTION_DOWN, Wire.FROM_STRIP, event.repeatCount, event.keyCode,
                     event.scanCode, event.eventTime * 1_000_000L, event.deviceId)

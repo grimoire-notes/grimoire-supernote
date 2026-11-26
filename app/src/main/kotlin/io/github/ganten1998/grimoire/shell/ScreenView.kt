@@ -28,15 +28,57 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
     /** The touch under way became the system's (two fingers from the top): the core hears no more of it. */
     private var systems = false
     /**
-     * The system drew over the app (its toolbar) since the core last had the whole panel: at the
-     * next pen or finger that is the app's, the core is asked for its picture again, cleanly.
+     * Something of the system's is over the app, or was since the core last had the whole panel
+     * (its toolbar, its side menu): the core was told (LIFE_COVERED), and trusts nothing it knew
+     * of the panel meanwhile. When the focus comes back, or at the next pen or finger that is the
+     * app's, it is told the system's window is gone (LIFE_EXPOSED) and draws its picture again,
+     * cleanly. Only what the system really shows counts: the side strip's keys, which a hand
+     * resting on the strip sends too, are not a cover (crates/platform/src/pens.rs). (A pause and
+     * a resume end the core's cover; this one stays until the focus is back, as before, and the
+     * core lets that exposure go while the wake's own pictures are coming.)
      */
     private var covered = false
 
-    private fun uncover() {
-        if (!covered) return
+    /** Something of the system's is coming over the app (`why`, for the log): the core is told once. */
+    fun systemCovers(why: String) {
+        if (covered) return
+        covered = true
+        android.util.Log.i(Core.TAG, "shell: $why; the core is told the system's window is over the app")
+        wire.life(Wire.LIFE_COVERED)
+        sink(wire)
+    }
+
+    /**
+     * The system's side bar or status bar shows, by its own word (ShellActivity, systemBars), and
+     * has not said it is gone. Cleared at a pause, when its word is not heard, and when the focus
+     * comes back (`systemGaveBack`).
+     */
+    private var barsShowing = false
+
+    fun systemBarsShow() {
+        barsShowing = true
+        systemCovers("the system's side bar or status bar shows")
+    }
+
+    fun systemBarsGone() {
+        barsShowing = false
+        exposed("the system's side bar or status bar is gone")
+    }
+
+    fun barsForgotten() { barsShowing = false }
+
+    /** A pen or finger that is the app's. */
+    private fun uncover() = exposed("input is the app's again")
+
+    /**
+     * The system's window is gone (`why`, for the log), unless the focus is still away or the
+     * system's bar still shows: a pen over the part of the app the side menu leaves free is not
+     * its going. The focus coming back is (`systemGaveBack`).
+     */
+    private fun exposed(why: String) {
+        if (!covered || barsShowing || !hasWindowFocus()) return
         covered = false
-        android.util.Log.i(Core.TAG, "shell: input is the app's again; asking the core for a clean picture")
+        android.util.Log.i(Core.TAG, "shell: $why; asking the core for a clean picture")
         wire.life(Wire.LIFE_EXPOSED)
         sink(wire)
     }
@@ -44,7 +86,9 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
     /**
      * The window lost the focus to something of the system's (its toolbar comes with a finger at
      * the very top edge, and takes the focus a tenth of a second later, without a lift or a cancel
-     * for that finger): the finger is not the app's any more.
+     * for that finger; its side menu takes it too, as the system's log and the shell's lines of
+     * 2026-11-26 show side by side): the finger is not the app's any more, and the system's window
+     * is over the app.
      */
     fun systemTookOver() {
         if (fingerDown) {
@@ -53,12 +97,18 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
             wire.touch(Wire.TOUCH_CANCEL, 0, 0, System.nanoTime())
             sink(wire)
         }
+        systemCovers("the window lost the focus")
     }
 
     /** The system's window is gone again: the panel is owed the app's picture, cleanly. */
     fun systemGaveBack() {
         android.util.Log.i(Core.TAG, "shell: the focus is back; asking the core for a clean picture")
         covered = false
+        // (the system's window that had the focus is gone, whatever its bar last said: a "gone"
+        // missed, from onPause to onResume or out of order, would otherwise hold off every later
+        // exposure by input, including the one after a two-finger cover whose toolbar never takes
+        // the focus)
+        barsShowing = false
         wire.life(Wire.LIFE_EXPOSED)
         sink(wire)
     }
@@ -167,8 +217,8 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
                     "${e.getY(e.actionIndex).toInt()} (the first at y ${firstY.toInt()}, the band ends at ${band.toInt()})")
                 if (!systems && (firstY < band || e.getY(e.actionIndex) < band)) {
                     systems = true
-                    covered = true
                     touch(e, Wire.TOUCH_CANCEL)
+                    systemCovers("two fingers from the top")
                     onSystemGesture()
                 } else if (!systems) touch(e, Wire.TOUCH_MORE)
             }
@@ -179,7 +229,7 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
                 // The system took the fingers away: its own gesture (the toolbar), or the pen coming near.
                 android.util.Log.i(Core.TAG, "shell: the system cancelled a touch of ${e.pointerCount} finger(s) at y ${e.y.toInt()}")
                 if (!systems && fingerDown) touch(e, Wire.TOUCH_CANCEL)
-                if (e.pointerCount >= 2) { covered = true; onSystemGesture() }
+                if (e.pointerCount >= 2) { systemCovers("the system took two fingers"); onSystemGesture() }
                 systems = false; fingerDown = false
             }
         }
