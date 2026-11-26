@@ -2,7 +2,10 @@
 //! brings it and its lean as the core reckons it, and how long live ink stays before the core's
 //! settle replaces it. The probe's test strokes are no measure of how he writes (they came out at a
 //! quarter to a half of his pencil's pressure on the Kindle), so the log says it of his writing: one
-//! line at a pause, once 20 more strokes have come.
+//! line at a pause, once 20 more strokes have come. The pressure is said raw, as the wire brings it,
+//! and at p10, p50 and p90 as the core is given it (pens.rs, pressure_fit), so the fit can be
+//! checked against the Kindle's (all his tools: p50 about 0.55, p10 0.22, p90 0.75; pens.rs says
+//! where from).
 //!
 //! Every value is kept up to SAMPLES_MAX; past that an even share of all of them (`Kept`), so the
 //! line speaks of the whole run. Percentiles are by nearest rank: each is a value that came.
@@ -203,8 +206,11 @@ impl PenStats {
             1 => "; 1 stroke of the eraser end left out".to_string(),
             n => format!("; {n} strokes of the eraser end left out"),
         };
+        // (the curve rises everywhere, so a raw percentile's image is that percentile of what the
+        // core is given)
+        let fitted = |q: u32| percentile(&p, q).map_or("-".to_string(), |x| format!("{:.3}", crate::pens::pressure_fit(x)));
         format!(
-            "pen: {} strokes, {} samples{share}, pressure p10 {} p25 {} p50 {} p75 {} p90 {} max {top} (raw), tilt p10 {} p50 {} p90 {} deg; settle p50 {} ms after the pen lifted{erased}",
+            "pen: {} strokes, {} samples{share}, pressure p10 {} p25 {} p50 {} p75 {} p90 {} max {top} (raw), p10 {} p50 {} p90 {} (fitted to the Kindle's), tilt p10 {} p50 {} p90 {} deg; settle p50 {} ms after the pen lifted{erased}",
             self.strokes,
             self.pressure.seen,
             at(&p, 10, 3),
@@ -212,6 +218,9 @@ impl PenStats {
             at(&p, 50, 3),
             at(&p, 75, 3),
             at(&p, 90, 3),
+            fitted(10),
+            fitted(50),
+            fitted(90),
             at(&t, 10, 1),
             at(&t, 50, 1),
             at(&t, 90, 1),
@@ -340,7 +349,7 @@ mod tests {
         assert_eq!((s.strokes, s.erased, s.pressure.seen, s.tilt.seen), (1, 1, 2, 2));
         assert_eq!(s.settle.v, vec![190.0]);
         assert!(
-            s.line().ends_with("pressure p10 0.500 p25 0.500 p50 0.500 p75 0.600 p90 0.600 max 0.600 (raw), tilt p10 10.0 p50 10.0 p90 10.0 deg; settle p50 190 ms after the pen lifted; 1 stroke of the eraser end left out"),
+            s.line().ends_with("pressure p10 0.500 p25 0.500 p50 0.500 p75 0.600 p90 0.600 max 0.600 (raw), p10 0.959 p50 0.959 p90 0.983 (fitted to the Kindle's), tilt p10 10.0 p50 10.0 p90 10.0 deg; settle p50 190 ms after the pen lifted; 1 stroke of the eraser end left out"),
             "{}",
             s.line()
         );
@@ -371,12 +380,12 @@ mod tests {
         let line = s.line_due(5050 + STATS_PAUSE_MS).expect("the pause");
         assert_eq!(
             line,
-            "pen: 20 strokes, 20 samples, pressure p10 0.500 p25 0.500 p50 0.500 p75 0.500 p90 0.500 max 0.500 (raw), tilt p10 0.0 p50 0.0 p90 0.0 deg; settle p50 - ms after the pen lifted"
+            "pen: 20 strokes, 20 samples, pressure p10 0.500 p25 0.500 p50 0.500 p75 0.500 p90 0.500 max 0.500 (raw), p10 0.959 p50 0.959 p90 0.959 (fitted to the Kindle's), tilt p10 0.0 p50 0.0 p90 0.0 deg; settle p50 - ms after the pen lifted"
         );
         assert_eq!(s.line_due(5050 + 2 * STATS_PAUSE_MS), None, "once");
         assert_eq!(s.wake_in(5050 + 2 * STATS_PAUSE_MS), None);
         // no samples at all yet: dashes
         let empty = PenStats::default();
-        assert!(empty.line().contains("pressure p10 - p25 - p50 - p75 - p90 - max - (raw)"), "{}", empty.line());
+        assert!(empty.line().contains("pressure p10 - p25 - p50 - p75 - p90 - max - (raw), p10 - p50 - p90 - (fitted to the Kindle's)"), "{}", empty.line());
     }
 }
