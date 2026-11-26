@@ -8,11 +8,13 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import java.io.BufferedWriter
 import java.io.File
 import java.io.FileOutputStream
 import java.io.FileWriter
+import java.io.RandomAccessFile
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -48,7 +50,7 @@ class Core(private val context: Context, private val listener: Listener) {
      * One run of the program and what the shell keeps of it. Each of the run's threads serves this
      * run alone, so one whose program has ended can never touch the next.
      */
-    private class Run(val p: Process, val program: File) {
+    private class Run(val p: Process, val pid: Int, val program: File) {
         /** Records on their way to the program's input, in the order sent: the run's writer takes them. */
         val queue = ArrayBlockingQueue<ByteArray>(QUEUE_SENDS)
         /** It takes input: false once its pipe failed, it ended, or the shell said goodbye. */
@@ -90,30 +92,18 @@ class Core(private val context: Context, private val listener: Listener) {
         val program = File(context.applicationInfo.nativeLibraryDir, "libgrimoire.so")
         // The last run's log is kept once.
         try { if (logFile.exists()) logFile.renameTo(lastLog) } catch (_: Throwable) { }
-        forgetVerdicts()
+        var started: Process? = null
         return try {
             val builder = ProcessBuilder(program.path).directory(context.filesDir)
             val env = builder.environment()
             env["GRIMOIRE_ROOT"] = root.path
-            // Files and its picks browse the whole shared storage (Download, INBOX, MyStyle, Note...), as a
-            // Kindle's browse all of its user storage, not just the folder Grimoire's is in. Named by the
-            // system's own call, never /sdcard (a link the core's storage refuses to walk), and only while
-            // Grimoire's folder is inside it: the core keeps paths there relative to the storage.
-            val storage = Environment.getExternalStorageDirectory()
-            if (root.path.startsWith(storage.path + "/")) env["GRIMOIRE_STORAGE"] = storage.path
-            // The storage's places by this tablet's names (a Kindle's are documents and Downloads): the
-            // tablet's own Document, the folder Grimoire's is in (not Android's stock Documents); the
-            // system's Download; no folder of fonts. Android's own folder is the system's, not the user's
-            // to browse. (A core newer than 2.2.0 reads these; 2.2.0 reads none of them.)
-            env["GRIMOIRE_PLACE_DOCUMENTS"] = "Document"
-            env["GRIMOIRE_PLACE_DOWNLOADS"] = Environment.DIRECTORY_DOWNLOADS
-            env["GRIMOIRE_PLACE_FONTS"] = ""
-            env["GRIMOIRE_STORAGE_SYSTEM"] = "Android"
+            if (WHOLE_STORAGE) storage(root, env)
             // The shared storage has no file locks (flock: "Function not implemented"); the app's own folder has.
             env["GRIMOIRE_LOCKS"] = File(context.filesDir, "locks").path
             // What the font check finds of each font is kept outside the shared storage, which USB can write: the
             // core makes this folder itself (mode 0700) under the app's own one, as it keeps it outside the
-            // storage on a Kindle.
+            // storage on a Kindle. (The program empties it when the glyph limit it was checked under changes:
+            // crates/grimoire-tablet/src/state.rs.)
             env["GRIMOIRE_STATE"] = File(context.filesDir, "state").path
             env["GRIMOIRE_PANEL"] = "$x,$y,$w,$h"
             env["GRIMOIRE_DPI"] = dpi.toString()
@@ -125,20 +115,57 @@ class Core(private val context: Context, private val listener: Listener) {
             env["LANG"] = "${locale.language}_${locale.country.ifEmpty { "US" }}.UTF-8"
             fetcher(env)
             val p = builder.start()
-            val r = Run(p, program)
+            started = p
+            val r = Run(p, pidOf(p), program)
             r.beats = beatsKnown(program)
             run = r
             r.log = Thread({ log(p) }, "grimoire-log").apply { start() }
             Thread({ words(r) }, "grimoire-words").start()
             Thread({ write(r) }, "grimoire-input").start()
+            // (last: once it runs, onExit follows)
             Thread({ end(r) }, "grimoire-end").start()
-            Log.i(TAG, "started ${program.name}: panel $x,$y ${w}x$h, data in $root")
+            Log.i(TAG, "started ${program.name} (pid ${r.pid}): panel $x,$y ${w}x$h, data in $root")
             true
         } catch (t: Throwable) {
             Log.e(TAG, "could not start ${program.path}", t)
+            // A program that started but cannot be served (a thread of its own would not start) is ended,
+            // not left running with nobody reading it; its writer, if it has one, is let go.
+            run?.let { it.open = false; it.queue.clear(); it.queue.offer(CLOSE) }
+            started?.let { try { signal(it, pidOf(it), hard = true) } catch (_: Throwable) { } }
             run = null
             false
         }
+    }
+
+    /**
+     * Files and its picks browse the whole shared storage (Download, INBOX, MyStyle, Note...), as a
+     * Kindle's browse all of its user storage, not just the folder Grimoire's is in. Named by the
+     * system's own call, never /sdcard (a link the core's storage refuses to walk), and only while
+     * Grimoire's folder is inside it: the core keeps paths there relative to the storage.
+     *
+     * With it, the storage's places by this tablet's names (a Kindle's are documents and Downloads):
+     * the tablet's own Document, the folder Grimoire's is in (not Android's stock Documents); the
+     * system's Download; no folder of fonts. Android's own folder is the system's, not the user's to
+     * browse. Only while WHOLE_STORAGE says the core reads them.
+     */
+    private fun storage(root: File, env: MutableMap<String, String>) {
+        val storage = Environment.getExternalStorageDirectory()
+        if (!root.path.startsWith(storage.path + "/")) return
+        env["GRIMOIRE_STORAGE"] = storage.path
+        env["GRIMOIRE_PLACE_DOCUMENTS"] = "Document"
+        env["GRIMOIRE_PLACE_DOWNLOADS"] = Environment.DIRECTORY_DOWNLOADS
+        env["GRIMOIRE_PLACE_FONTS"] = ""
+        env["GRIMOIRE_STORAGE_SYSTEM"] = "Android"
+    }
+
+    /**
+     * The process's id, for its signals; -1 when it cannot be had. Java's pid() is not on Android 11:
+     * it is read from the process's text, which names it ("Process[pid=1234, ..."), or else from its
+     * field, which is the system's own and may be refused.
+     */
+    private fun pidOf(p: Process): Int {
+        Regex("pid=(\\d+)").find(p.toString())?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+        return try { p.javaClass.getDeclaredField("pid").apply { isAccessible = true }.getInt(p) } catch (_: Throwable) { -1 }
     }
 
     /**
@@ -159,22 +186,6 @@ class Core(private val context: Context, private val listener: Listener) {
         } catch (t: Throwable) { note("shell: the widgets' fetcher could not be linked: $t") }
         // (the core runs nothing else by its name alone: its other helpers have whole paths)
         env["PATH"] = bin.path + ":" + (System.getenv("PATH")?.takeIf { it.isNotEmpty() } ?: "/system/bin")
-    }
-
-    /**
-     * Once: the font check's verdicts from before the program had its real limit for drawing one
-     * glyph (it had none of its own, so a glyph could take 5 s, not the Kindle's 20 ms) go, so each
-     * font is checked again under it. The core makes the folder afresh and checks every font in the
-     * background, reading in Terminess until the font in use passes. The marker beside the folder
-     * names the limit it was emptied for, so a change of the limit empties it once more. A failure
-     * is silent and leaves the marker as it was: the next start tries again.
-     */
-    private fun forgetVerdicts() {
-        try {
-            val marker = File(context.filesDir, "state.limit")
-            val was = try { marker.readText().trim() } catch (_: Throwable) { "" }
-            if (was != STATE_LIMIT && File(context.filesDir, "state").deleteRecursively()) marker.writeText("$STATE_LIMIT\n")
-        } catch (_: Throwable) { }
     }
 
     /** The program's words to the shell. Not its end (end decides that): the words just stop with its output. */
@@ -234,14 +245,19 @@ class Core(private val context: Context, private val listener: Listener) {
             if (gone) break
             val now = SystemClock.uptimeMillis()
             if (hardAt != 0L) {
-                // (SIGTERM does not end a stopped program, nor one stuck in the kernel)
-                if (now >= hardAt) { hardAt = Long.MAX_VALUE; signal(p, hard = true) }
+                // (Linux leaves a stopped program stopped with a SIGTERM pending; one that ignores it, or
+                // holds it blocked, goes on: SIGKILL ends both. Nothing ends one stuck in the kernel.)
+                if (now >= hardAt) {
+                    hardAt = Long.MAX_VALUE
+                    note("shell: the program did not end on SIGTERM: SIGKILL" + if (r.pid > 0) "" else " (no pid: Process.destroyForcibly)")
+                    signal(p, r.pid, hard = true)
+                }
                 continue
             }
             val quiet = now - r.lastBeat
             if (judging && (if (r.sawBeat) quiet > STALE_MS else r.beats && quiet > FIRST_MS)) {
                 note("shell: no heartbeat for ${quiet / 1000}s, ending the program")
-                signal(p, hard = false)
+                signal(p, r.pid, hard = false)
                 hardAt = now + HARD_AFTER_MS
             }
         }
@@ -260,11 +276,20 @@ class Core(private val context: Context, private val listener: Listener) {
     }
 
     /**
-     * Ends the process: SIGTERM, or SIGKILL when hard. On a thread of its own: Process's destroy
-     * calls also close its streams, and closing its input waits while the writer is inside a write
-     * to a full pipe, which for a stopped program is for ever.
+     * Ends the process: SIGTERM, or SIGKILL when hard. By its pid when there is one, so that its log
+     * and words read on to their end (Process's destroy calls close its streams), and so that hard is
+     * SIGKILL: Android's destroyForcibly may be destroy's SIGTERM again. Without a pid, Process's own
+     * calls, on a thread of their own: closing its input waits while the writer is inside a write to
+     * a full pipe, which for a stopped program is for ever.
      */
-    private fun signal(p: Process, hard: Boolean) {
+    private fun signal(p: Process, pid: Int, hard: Boolean) {
+        if (pid > 0) {
+            try {
+                // (not once it is gone: its pid may be another's by then)
+                if (p.isAlive) Os.kill(pid, if (hard) OsConstants.SIGKILL else OsConstants.SIGTERM)
+                return
+            } catch (_: Throwable) { }
+        }
         Thread({ try { if (hard) p.destroyForcibly() else p.destroy() } catch (_: Throwable) { } }, "grimoire-kill").start()
     }
 
@@ -291,8 +316,13 @@ class Core(private val context: Context, private val listener: Listener) {
      * reach them: a Kindle keeps grimoire.log in its data folder, and the core's texts say "see
      * grimoire.log". Copies at moments (a pause, the end, a start), never the live log there: a line
      * at a time on the shared storage is a round trip each, and a file that changes all the time is
-     * what makes the cloud's sync keep conflict copies. On a thread of its own, only what changed
-     * since the last copy; a failure is silent and leaves the copy as it was.
+     * what makes the cloud's sync keep conflict copies. On a thread of its own; a failure is silent
+     * and leaves the copy as it was.
+     *
+     * A copy is the file's last PUBLISH_MAX bytes at most, from the start of a line: the live log is
+     * only set aside at a start, so a run that stays up for days has a long one, and each pause would
+     * write all of it through the shared storage (and the cloud's sync). A file not changed since its
+     * last copy (the last run's, at a pause) is not copied again.
      */
     fun publish(root: File) {
         Thread({
@@ -301,17 +331,30 @@ class Core(private val context: Context, private val listener: Listener) {
                     try {
                         if (!from.isFile) continue
                         val stamp = from.length() to from.lastModified()
-                        if (published[from.name] == stamp && to.length() == stamp.first) continue
-                        // (written over in place: the same file for USB and the sync, not a new one each time)
-                        from.inputStream().use { input -> FileOutputStream(to).use { input.copyTo(it) } }
-                        published[from.name] = stamp
+                        val was = published[from.name]
+                        if (was != null && was.first == stamp && to.length() == was.second) continue
+                        published[from.name] = stamp to copyTail(from, stamp.first, to)
                     } catch (_: Throwable) { }
                 }
             }
         }, "grimoire-publish").start()
     }
-    /** What each log file was (length, time) when it was last copied. */
-    private val published = HashMap<String, Pair<Long, Long>>()
+    /** What each log file was (length, time) when it was last copied, and the copy's length. */
+    private val published = HashMap<String, Pair<Pair<Long, Long>, Long>>()
+
+    /**
+     * Writes the last PUBLISH_MAX bytes of `from`'s first `length` (what it was a moment ago: the log
+     * may grow meanwhile), from the start of a line, over `to`, and says how many it wrote. Over it in
+     * place: the same file for USB and the sync, not a new one each time.
+     */
+    private fun copyTail(from: File, length: Long, to: File): Long {
+        val at = maxOf(0L, length - PUBLISH_MAX)
+        val bytes = ByteArray((length - at).toInt())
+        RandomAccessFile(from, "r").use { it.seek(at); it.readFully(bytes) }
+        val line = if (at == 0L) 0 else bytes.indexOf('\n'.code.toByte()).let { if (it < 0) bytes.size else it + 1 }
+        FileOutputStream(to).use { it.write(bytes, line, bytes.size - line) }
+        return (bytes.size - line).toLong()
+    }
 
     /**
      * Sends the records in `wire` (called on the main thread only) and empties it. They are queued for
@@ -323,20 +366,41 @@ class Core(private val context: Context, private val listener: Listener) {
         val r = run
         if (r != null && r.open && !wire.isEmpty) {
             if (r.queue.offer(wire.buffer.array().copyOf(wire.buffer.position()))) {
-                if (r.dropped > 0) { note("shell: the program reads its input again (${r.dropped} sends dropped)"); r.dropped = 0 }
+                // (said once it has caught up by half: one that reads a little slower than the pen comes and
+                // goes at the brim, a note each way at the pen's rate)
+                if (r.dropped > 0 && r.queue.size < QUEUE_SENDS / 2) {
+                    note("shell: the program reads its input again (${r.dropped} sends dropped)")
+                    r.dropped = 0
+                }
             } else if (r.dropped++ == 0) note("shell: the program reads no input: what is sent is dropped until it does")
         }
         wire.clear()
     }
 
-    /** The run's input: what send() queued, written in order, here alone (a write to a full pipe waits). */
+    /**
+     * The run's input: what send() queued, written in order, here alone (a write to a full pipe waits).
+     * What has queued up meanwhile goes in one write, up to BATCH_SENDS: the rest waits in the queue,
+     * whose size is then still what the program has not read (send's notes). The pen's way to the drawing runs through here,
+     * so this thread is as urgent as the main thread it took the writes from, which the system raises
+     * while the app is in front: not left at the default behind the program's own background work.
+     */
     private fun write(r: Run) {
+        try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY) } catch (_: Throwable) {
+            try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) } catch (_: Throwable) { }
+        }
         val out = r.p.outputStream
+        val batch = ArrayList<ByteArray>()
         try {
-            while (true) {
-                val bytes = r.queue.take()
-                if (bytes === CLOSE) break
-                out.write(bytes); out.flush()
+            var more = true
+            while (more) {
+                batch.add(r.queue.take())
+                r.queue.drainTo(batch, BATCH_SENDS - 1)
+                for (bytes in batch) {
+                    if (bytes === CLOSE) { more = false; break }
+                    out.write(bytes)
+                }
+                batch.clear()
+                out.flush()
             }
         } catch (t: Throwable) {
             if (r.open) Log.w(TAG, "the program takes no more input: ${t.message}")
@@ -364,8 +428,8 @@ class Core(private val context: Context, private val listener: Listener) {
         main.postDelayed({
             if (p.isAlive) {
                 Log.w(TAG, "the program did not leave in time; ending it")
-                signal(p, hard = false)
-                main.postDelayed({ if (p.isAlive) signal(p, hard = true) }, HARD_AFTER_MS)
+                signal(p, r.pid, hard = false)
+                main.postDelayed({ if (p.isAlive) signal(p, r.pid, hard = true) }, HARD_AFTER_MS)
             }
         }, 5000)
     }
@@ -378,6 +442,8 @@ class Core(private val context: Context, private val listener: Listener) {
          * its long work too (the platform's pump), so a queue this full is a program that is stuck.
          */
         private const val QUEUE_SENDS = 4096
+        /** The most sends the writer takes from the queue for one write: a burst, never the backlog. */
+        private const val BATCH_SENDS = 64
         /** The end of the input, after the last send. */
         private val CLOSE = ByteArray(0)
         /** The watchdog's round, and the heartbeat's age that means stuck, as the Kindle's launcher (ms). */
@@ -390,7 +456,17 @@ class Core(private val context: Context, private val listener: Listener) {
         /** At the end, how long the log may take to bring in the program's last lines. */
         private const val LOG_DRAIN_MS = 500L
         private const val BEATS = "beats"
-        /** What filesDir/state.limit says once the verdicts made without the real glyph limit are gone. */
-        private const val STATE_LIMIT = "glyph-limit-1"
+        /** The most of a log publish copies: as much as a Kindle keeps (grimoire.sh sets its log aside past 1 MiB). */
+        private const val PUBLISH_MAX = 1L shl 20
+        /**
+         * Whether the program is given the whole shared storage (storage()). Only with a core that also
+         * reads the storage's places (GRIMOIRE_PLACE_*, GRIMOIRE_STORAGE_SYSTEM) and keeps Document in
+         * Go to (audit G06, G07, G28): 2.2.0 reads GRIMOIRE_STORAGE alone, and then Files' "Documents"
+         * is Android's empty stock folder, Document is missing from Go to, and Android/ is listed as
+         * the user's. True in the same commit as the core that brings those, and that build installed
+         * with no import running or waiting: the root that cut-off imports, waiting picks and Covers
+         * previews are kept by moves from Document to the whole storage (audit C03).
+         */
+        private const val WHOLE_STORAGE = false
     }
 }
