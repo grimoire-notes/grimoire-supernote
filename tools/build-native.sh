@@ -8,7 +8,7 @@ export ANDROID_NDK_HOME
 # Homebrew's rustc shadows rustup's on this Mac: put the pinned toolchain first.
 RUST_BIN="$(dirname "$(rustup which --toolchain 1.97.1 rustc)")"
 export PATH="$RUST_BIN:$HOME/.cargo/bin:$PATH"
-cargo ndk -t arm64-v8a --platform 30 build --release --offline -p inkchild -p grimoire-tablet
+cargo ndk -t arm64-v8a --platform 30 build --release --offline -p inkchild -p grimoire-tablet -p grimoire-fetch
 out=probe/src/main/jniLibs/arm64-v8a
 mkdir -p "$out"
 cp target/aarch64-linux-android/release/inkchild "$out/libinkchild.so"
@@ -18,3 +18,7 @@ out=app/src/main/jniLibs/arm64-v8a
 mkdir -p "$out"
 cp target/aarch64-linux-android/release/grimoire-tablet "$out/libgrimoire.so"
 ls -l "$out/libgrimoire.so"
+# The curl stand-in the core's widget fetcher runs (the tablet has no curl). The shell links
+# filesDir/bin/curl to it at every start and puts that folder first on the core's PATH.
+cp target/aarch64-linux-android/release/grimoire-fetch "$out/libgrimoire_fetch.so"
+ls -l "$out/libgrimoire_fetch.so"

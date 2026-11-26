@@ -17,6 +17,7 @@ repo does not mention it, and nothing from here goes there.
 | `crates/platform/` | The tablet's platform: the core's `platform::Platform` implemented with the e-ink presenter (`screen.rs`) and the shell's input stream (`pens.rs`, `wire.rs`). |
 | `crates/fasteink-sys/` | The vendored e-ink core compiled and bound for Rust. |
 | `crates/inkchild/` | The probe's child program (pipe-fed ink, with timings). |
+| `crates/fetch/` | The `curl` stand-in the core's widget fetcher runs (the tablet has no curl): the core's argument list only, https only, curl's exit codes and error line, stdin never read. Packaged as `libgrimoire_fetch.so`; the shell links `filesDir/bin/curl` to it. |
 | `probe/` | The Phase 0 probe app. Every action past reading waits for a tap. See `docs/PROBES.md`. |
 | `third_party/fasteink/` | The vendored MIT e-ink region-update core (plain C), unchanged. See `VENDORED.md` there. |
 | `core` | A submodule: the public Grimoire repo, at the commit this builds against (below). |
@@ -38,6 +39,11 @@ git clone --recurse-submodules <this repo>      # or, in a clone made without: g
 A change the port needs in the core is made in the public repo, by its rules (an issue, a branch, a
 pull request), in words that name no platform. Then the submodule moves to the commit that has it.
 
+Each time the submodule moves, run `cargo test -p grimoire-fetch` as well as the platform's tests.
+One of its tests reads the core's `widgetpkg.rs` and fails if the core no longer runs `curl` with
+the argument list `crates/fetch` takes, which on the tablet would end every widget fetch with
+"curl exited 2".
+
 ## How it runs
 
 Two processes. The shell is the Android app the user starts; it has one full-screen view. The
@@ -58,6 +64,7 @@ tools/build-native.sh                   # the Rust programs, into the apps' jniL
 ./gradlew :app:assembleDebug            # app/build/outputs/apk/debug/app-debug.apk (Grimoire)
 ./gradlew :probe:assembleDebug          # probe/build/outputs/apk/debug/probe-debug.apk
 cargo test -p grimoire-platform         # the platform's host tests (wire format, pen and touch)
+cargo test -p grimoire-fetch            # the curl stand-in's host tests (argument list, exit codes, a local https server)
 third_party/fasteink/scripts/test_core.sh   # the e-ink core's desktop checks, no device
 ```
 
