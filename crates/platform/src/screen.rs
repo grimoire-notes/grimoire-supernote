@@ -733,6 +733,8 @@ impl Screen {
         if !self.driver() {
             return false;
         }
+        // (the pen's owed update is never a large frame's, which is what keeps it out of this)
+        debug_assert!(!(self.owed_pen && self.owed_direct), "the pen's owed update counted as a large frame's");
         let now = now_ms();
         let owed = self.owed_direct && now.wrapping_sub(self.owed_direct_at) < OWED_BUSY_MS;
         let recent = self.large_at != 0 && now.wrapping_sub(self.large_at) < LARGE_FRAME_MS;
@@ -898,6 +900,10 @@ impl Screen {
         // Nothing went out: the panel has what it had.
         if flip {
             self.warm_dots(false);
+            // (the session wrote the flip into the plane before the driver said no, and the pen's
+            // updates by the core's rule write only the pixels whose gray changed: left there, the
+            // next one over the corner would send the flip the record says is not there)
+            self.warm_plane_back();
         } else {
             self.warm_flipped = stood;
         }
@@ -934,6 +940,22 @@ impl Screen {
             return true;
         }
         false
+    }
+    /// Where the pen's updates go by the core's rule: the keep-awake's two pixels into the plane as
+    /// the record has them, both of them, so that the plane stays what the record says.
+    fn warm_plane_back(&mut self) {
+        if !self.ink_by_rule() {
+            return;
+        }
+        let (pw, ph, x0, y0) = (self.w as usize, self.h as usize, self.x as usize, self.y as usize);
+        let p = (ph - 1) * pw + pw - 2;
+        let planes = self.planes.as_mut().unwrap();
+        let (pstride, index) = (planes.stride, planes.binary_plane);
+        let plane = planes.plane(index);
+        let at = (ph - 1 + y0) * pstride + pw - 2 + x0;
+        for i in 0..2 {
+            plane[at + i] = self.shadow.image[p + i] >> 4;
+        }
     }
 
     pub(crate) fn set_pen_mode(&mut self, on: bool) {
@@ -1010,10 +1032,9 @@ impl Screen {
     /// the last update put them, gray ones included, which the fast session would refuse. Left of
     /// `LIVE_SPLIT`'s line the rule is used while the record holds; right of it, or while it does
     /// not, every pixel of the rect is dithered whole and written, as before the rule. The record
-    /// and the shared screen follow either way. `put_back`: the keep-awake's two pixels were put
-    /// back in the record (`warm_covered`), and go into the plane as such. Answers how many
-    /// pixels reached the plane, and how many of the rect's were by the rule.
-    fn ink_rows(&mut self, screen: &Canvas, r: Rect, put_back: bool) -> (u32, u32) {
+    /// and the shared screen follow either way. Answers how many pixels reached the plane, and how
+    /// many of the rect's were by the rule.
+    fn ink_rows(&mut self, screen: &Canvas, r: Rect) -> (u32, u32) {
         let lr = self.to_logical(r);
         let (lw, _) = self.logical();
         let by_rule_until = if LIVE_SPLIT { lw / 2 } else { lw };
@@ -1067,13 +1088,6 @@ impl Screen {
                 if rule {
                     ruled += n as u32;
                 }
-            }
-        }
-        if put_back {
-            let p = ((ph - 1) * pw + pw - 2) as usize;
-            let at = (ph as isize - 1 + y0) * pstride + pw as isize - 2 + x0;
-            for i in 0..2 {
-                plane[at as usize + i] = image[p + i] >> 4;
             }
         }
         (written, ruled)
@@ -1222,8 +1236,10 @@ impl Screen {
                 self.owed_gray = whole;
                 self.gray_stale = RECT_EMPTY;
                 self.gray_covers(whole);
-                // (the record is what goes out then, and the pen's updates meanwhile are written
-                // over it: settle_owed_gray sends the shared screen, which has them too)
+                // (the plane holds the picture already, written before the driver said no, so the
+                // record says what the plane holds; it is what goes out then, and the pen's updates
+                // meanwhile are written over it: settle_owed_gray sends the shared screen, which
+                // has them too)
                 self.shadow.learn();
                 true
             }
@@ -1338,7 +1354,12 @@ impl Screen {
             self.gray_stale = rect_union(self.gray_stale, r);
             let idle = if self.last_update == 0 { 0 } else { self.since_update() };
             let made = std::time::Instant::now();
-            let (written, ruled) = self.ink_rows(screen, r, put_back);
+            let (written, ruled) = self.ink_rows(screen, r);
+            if put_back {
+                // (the keep-awake's two pixels were put back in the record: into the plane as such,
+                // whether or not the core's gray there changed)
+                self.warm_plane_back();
+            }
             let made_us = made.elapsed().as_micros();
             let (x, y) = (self.x, self.y);
             let planes = self.planes.as_mut().unwrap();
@@ -1709,12 +1730,14 @@ mod tests {
     /// the next `refuse` it is asked for find its queue full, and the `fail` after those are
     /// refused outright. Its pixels are its own, or another stand-in's (`pixels_of`): on the
     /// tablet the gray session, the fast session and the planes all draw on plane 0 of one buffer.
+    /// The next update it takes keeps its caller `wait_ms` first, as a dozing driver does.
     struct StandIn {
         buf: Vec<u8>,
         updates: Vec<(i32, i32, i32, i32, u8)>,
         refuse: u32,
         fail: u32,
         pixels_of: *mut StandIn,
+        wait_ms: u64,
     }
     unsafe extern "C" fn si_query(_ctx: *mut std::ffi::c_void, info: *mut i32) -> std::ffi::c_int {
         // SAFETY: the core hands 32 ints.
@@ -1746,6 +1769,9 @@ mod tests {
             s.fail -= 1;
             return -libc::EIO;
         }
+        if s.wait_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(std::mem::take(&mut s.wait_ms)));
+        }
         s.updates.push((u.left, u.top, u.right, u.bottom, u.mode));
         0
     }
@@ -1755,7 +1781,7 @@ mod tests {
     }
     /// A stand-in whose pixels are `pixels_of`'s (null: its own).
     fn stand_in_over(pixels_of: *mut StandIn) -> (fasteink_sys::fe_driver, *mut StandIn) {
-        let ctx = Box::into_raw(Box::new(StandIn { buf: Vec::new(), updates: Vec::new(), refuse: 0, fail: 0, pixels_of }));
+        let ctx = Box::into_raw(Box::new(StandIn { buf: Vec::new(), updates: Vec::new(), refuse: 0, fail: 0, pixels_of, wait_ms: 0 }));
         let driver = fasteink_sys::fe_driver {
             ctx: ctx as *mut std::ffi::c_void,
             query: Some(si_query),
@@ -2319,6 +2345,10 @@ mod tests {
         // SAFETY: as in took.
         unsafe { (*si).fail = 1 };
     }
+    fn wait_next(si: *mut StandIn, ms: u64) {
+        // SAFETY: as in took.
+        unsafe { (*si).wait_ms = ms };
+    }
     /// Where logical (lx, ly) is among the panel's pixels: an index into `plane_of` and the record.
     fn panel_index(s: &Screen, lx: i32, ly: i32) -> usize {
         let (px, py) = to_fb(s.rot, s.w, s.h, lx, ly);
@@ -2665,6 +2695,111 @@ mod tests {
     }
 
     #[test]
+    fn a_pen_update_the_driver_refused_goes_with_the_next_one_by_the_rule_while_the_picture_is_known() {
+        let (w, h) = (160, 120);
+        let (mut s, gray, fast, planes) = through_one_plane(w, h, 8, 4);
+        // white paper with a gray ruling, as the gray update left it
+        let mut paper = plain(w, h, 255);
+        for x in 0..w {
+            for y in [58, 59] {
+                paper.px[(y * paper.stride + x) as usize] = 160;
+            }
+        }
+        s.present(&paper, Rect { x: 0, y: 0, w, h }, RefreshMode::Ui, false);
+        assert!(s.shadow.known);
+        let ruled = plane_of(gray, &s);
+        // the stroke's first update finds the driver's queue full: nothing asked for, owed as the pen's
+        let mut c = paper.clone();
+        let mut pen = Pencil::new(14.0, 60.0, 58.0);
+        let r1 = pen.frame(&mut c);
+        let frames = took(planes).len();
+        refuse_next(planes);
+        s.present(&c, r1, RefreshMode::Fast, false);
+        assert_eq!((took(planes).len(), s.owed_fast, s.owed_pen, s.owed_direct, s.shadow.known), (frames, r1, true, false, true));
+        assert!(!s.fast_busy());
+        // its changed pixels are in the plane already, by the rule, as the record says
+        let owed = plane_of(gray, &s);
+        let mut inked = 0;
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                assert_eq!(owed[i], s.shadow.image[i] >> 4, "the record says what the plane holds at {x},{y}");
+                if gray_at(&c, x, y) == gray_at(&paper, x, y) {
+                    assert_eq!(owed[i], ruled[i], "{x},{y}: unchanged, rewritten by the refused update");
+                } else if owed[i] == 0 {
+                    inked += 1;
+                }
+            }
+        }
+        assert!(inked > 0, "the refused update's ink is in the plane");
+        // the next one asks for the two together, and leaves what the refused one wrote as it is
+        let c1 = c.clone();
+        let r2 = pen.frame(&mut c);
+        s.present(&c, r2, RefreshMode::Fast, false);
+        let u = rect_union(r1, r2);
+        assert_eq!(&took(planes)[frames..], &[(8 + u.x, 4 + u.y, 8 + u.x + u.w, 4 + u.y + u.h, DIRECT_MODE)][..]);
+        assert_eq!((s.owed_fast, s.owed_pen, s.owed_direct, s.shadow.known), (RECT_EMPTY, false, false, true));
+        let plane = plane_of(gray, &s);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                assert_eq!(plane[i], s.shadow.image[i] >> 4, "the record says what the plane holds at {x},{y}");
+                if gray_at(&c, x, y) == gray_at(&c1, x, y) {
+                    assert_eq!(plane[i], owed[i], "{x},{y}: unchanged since the refused update, rewritten");
+                }
+                if gray_at(&c, x, y) == gray_at(&paper, x, y) {
+                    assert_eq!(plane[i], ruled[i], "{x},{y}: not as the gray update left it");
+                }
+            }
+        }
+        assert!(took(fast).is_empty(), "the pen's updates do not go through the fast session");
+        assert_eq!(took(gray).len(), 1, "nor the gray way");
+    }
+
+    #[test]
+    fn a_strokes_note_takes_the_pen_updates_by_the_rule() {
+        let (w, h) = (160, 120);
+        let (mut s, _gray, fast, planes) = through_one_plane(w, h, 8, 4);
+        let paper = plain(w, h, 255);
+        s.present(&paper, Rect { x: 0, y: 0, w, h }, RefreshMode::Ui, false);
+        assert_eq!(s.last_kind, KIND_GRAY);
+        // a stroke whose updates the driver answers at once: its first four are taken down
+        s.stroke_began(40);
+        {
+            let note = s.stroke.as_ref().expect("a note");
+            assert_eq!((note.number, note.near_ms, note.before, note.n), (1, 40, KIND_GRAY, 0));
+            assert!(note.gap_ms.is_some_and(|g| g < DOZE_MS));
+        }
+        let mut c = paper.clone();
+        let mut pen = Pencil::new(14.0, 60.0, 40.0);
+        let frames = took(planes).len();
+        for i in 0..STROKE_FIRST {
+            assert_eq!(s.stroke.as_ref().map(|n| n.n), Some(i));
+            let r = pen.frame(&mut c);
+            s.present(&c, r, RefreshMode::Fast, false);
+            assert_eq!(s.last_kind, KIND_INK, "update {i}");
+        }
+        assert!(s.stroke.is_none(), "closed at the fourth");
+        assert_eq!((took(planes).len(), s.strokes, s.strokes_slow), (frames + STROKE_FIRST, 1, 0));
+        // a stroke whose second update the driver kept waiting: counted, and written down
+        s.stroke_began(900);
+        assert_eq!(s.stroke.as_ref().map(|n| (n.number, n.before)), Some((2, KIND_INK)));
+        let r = pen.frame(&mut c);
+        s.present(&c, r, RefreshMode::Fast, false);
+        wait_next(planes, 30);
+        let r = pen.frame(&mut c);
+        s.present(&c, r, RefreshMode::Fast, false);
+        {
+            let note = s.stroke.as_ref().expect("still open");
+            assert_eq!(note.n, 2);
+            assert!(note.waited[1] >= 30, "waited {} ms", note.waited[1]);
+        }
+        s.strokes_told();
+        assert_eq!((s.strokes, s.strokes_slow, s.strokes_logged, s.strokes_told, s.slow_logged), (2, 1, 1, 2, 1));
+        assert!(took(fast).is_empty(), "the pen's updates do not go through the fast session");
+    }
+
+    #[test]
     fn while_split_the_rule_is_used_on_the_left_half_only() {
         let (pw, ph) = (160, 120);
         let (mut s, gray, _fast, _planes) = through_one_plane(pw, ph, 0, 0);
@@ -2752,7 +2887,7 @@ mod tests {
     #[test]
     fn the_keep_awakes_two_pixels_go_back_into_the_plane_under_a_pen_update_by_the_rule() {
         let (pw, ph) = (160, 120);
-        let (mut s, gray, _fast, _planes) = through_one_plane(pw, ph, 8, 4);
+        let (mut s, gray, fast, _planes) = through_one_plane(pw, ph, 8, 4);
         // Held upside down, the panel's last two pixels are the logical screen's first two: in the
         // left half, where the rule leaves unchanged pixels alone.
         s.set_rotation(2);
@@ -2770,5 +2905,15 @@ mod tests {
         assert_eq!(&plane_of(gray, &s)[corner..corner + 2], &[own[0] >> 4, own[1] >> 4][..]);
         // and the paper around them is as the gray update left it
         assert_eq!(plane_of(gray, &s)[corner - 1], 200 >> 4);
+        // a flip the driver's queue refused: the session had written it into the plane, which is
+        // put back as the record has it, so the next pen update over them does not send it
+        s.last_update = s.last_update.wrapping_sub(1000);
+        refuse_next(fast);
+        s.keep_warm();
+        assert_eq!(s.warm_flipped, None);
+        assert_eq!(&s.shadow.image[corner..corner + 2], &own[..]);
+        assert_eq!(&plane_of(gray, &s)[corner..corner + 2], &[own[0] >> 4, own[1] >> 4][..]);
+        s.present(&paper, Rect { x: 0, y: 0, w: 6, h: 3 }, RefreshMode::Fast, false);
+        assert_eq!(&plane_of(gray, &s)[corner..corner + 2], &[own[0] >> 4, own[1] >> 4][..]);
     }
 }
