@@ -1,0 +1,29 @@
+# The core's widget fetcher runs `curl` with a fixed list of arguments, and the tablet has no curl.
+# This is the stand-in: a small https client that takes exactly that list, answers as curl does
+# (the body on stdout, one "curl: (N) reason" line and curl's exit code on a failure), and never
+# reads its standard input. Packaged as libgrimoire_fetch.so; the shell puts a link named curl to
+# it first on the core's PATH.
+[package]
+name = "grimoire-fetch"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "grimoire-fetch"
+path = "src/main.rs"
+
+[dependencies]
+# HTTP/1.1 over rustls with the ring provider and the webpki roots as the fallback store; no gzip
+# (curl without --compressed asks for none) and no platform verifier (it needs the JVM on Android).
+ureq = { version = "3.5.1", default-features = false, features = ["rustls"] }
+# Its error type, to tell a certificate refusal (60) from another TLS failure (35), and the tests'
+# local https server.
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "ring"] }
+# The PEM blocks of the system's certificate files.
+rustls-pki-types = { version = "1.15.1", features = ["std"] }
+# A redirect's Location, resolved against the address it came from.
+url = "2.5.8"
+libc = "0.2"
