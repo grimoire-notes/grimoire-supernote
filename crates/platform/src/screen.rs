@@ -380,18 +380,20 @@ pub(crate) enum Cleaned {
     Nothing,
     /// the driver took it, over this area
     Sent(Rect),
-    /// the driver's queue stayed full: the area is kept for the next clean
+    /// the driver's queue stayed full: the area is kept for the next clean, and the record of the
+    /// panel is not trusted (the plane holds the staged grays, the panel what it showed before)
     Busy,
     /// the driver refused it, or it cannot be had here
     Refused,
 }
 
-/// A region update of the panel's planes in a mode the display lab may have picked: never one of
-/// the modes that change the driver's state, whoever asks (lab.rs, `mode_allowed`).
+/// A region update of the panel's planes in a mode and flags the display lab may have picked:
+/// never one of the modes that change the driver's state, nor flags the firmware never sends,
+/// whoever asks (lab.rs, `sendable`).
 #[allow(clippy::too_many_arguments)]
 fn lab_update(planes: &mut Planes, left: i32, top: i32, right: i32, bottom: i32, index: i32, mode: u8, flags: u8) -> Result<bool, String> {
-    if !lab::mode_allowed(mode) {
-        return Err(format!("mode {mode} is never sent ({})", lab::refused_why(mode)));
+    if let Err(why) = lab::sendable(mode, flags) {
+        return Err(format!("never sent ({why})"));
     }
     planes.update(left, top, right, bottom, index, mode, flags)
 }
@@ -1186,6 +1188,10 @@ impl Screen {
                 Cleaned::Sent(area)
             }
             Ok(false) => {
+                // (the plane holds the staged grays and the panel what it showed before: the pen's
+                // updates by the core's rule would move pixels toward a picture the panel does not
+                // show, so they are dithered whole until a whole gray picture, as after a refusal)
+                self.shadow.forget("a region clean the driver's queue did not take");
                 told(format!("the driver's queue stayed full for {ms} ms; the area waits for the next clean"));
                 Cleaned::Busy
             }
@@ -3546,12 +3552,20 @@ pub(crate) mod tests {
         assert!(s.owed_pen);
         assert_eq!(s.region_clean(), Cleaned::Sent(a));
         assert_eq!((s.owed_fast, s.owed_pen), (RECT_EMPTY, false));
-        // a queue that stays full: the area waits for the next clean
+        // a queue that stays full: the area waits for the next clean, and the record is not
+        // trusted (the plane has the staged grays, the panel what it had)
+        s.present(&c, Rect { x: 0, y: 0, w, h }, RefreshMode::Ui, false);
+        s.flashed();
+        assert!(s.shadow.known);
         s.present(&c, b, RefreshMode::Ui, false);
         refuse_times(planes, 26);
         assert_eq!(s.region_clean(), Cleaned::Busy);
         assert_eq!(s.clean_area, b);
+        assert!(!s.shadow.known);
+        assert_eq!(s.shadow.lost_to, "a region clean the driver's queue did not take");
         // refused outright: the record is not trusted
+        s.present(&c, Rect { x: 0, y: 0, w, h }, RefreshMode::Ui, false);
+        assert!(s.shadow.known);
         fail_next(planes);
         assert_eq!(s.region_clean(), Cleaned::Refused);
         assert!(!s.shadow.known);
@@ -3591,6 +3605,18 @@ pub(crate) mod tests {
             assert!(lab_update(s.planes.as_mut().unwrap(), 0, 0, 4, 4, 0, mode, 0).is_err());
         }
         assert!(took(planes).iter().all(|u| !(16..=21).contains(&u.4)), "{:?}", took(planes));
+        // flags the firmware never sends do not reach it either, in an allowed mode
+        let before = took(planes).len();
+        for flags in [2u8, 3, 4, 8, 32, 128, 255] {
+            s.lab = Lab { live: Live::FastGray { mode: 8, flags }, clean: lab::Clean::Region { mode: 4, flags }, tone: lab::Tone::Off };
+            let grays = took(gray).len();
+            s.present(&c, Rect { x: 3, y: 3, w: 5, h: 5 }, RefreshMode::Fast, false);
+            assert_eq!(took(gray).len(), grays + 1, "flags {flags}: the pen's update went the gray way instead");
+            assert_eq!(s.region_clean(), Cleaned::Refused, "flags {flags}");
+            assert!(lab_update(s.planes.as_mut().unwrap(), 0, 0, 4, 4, 0, 8, flags).is_err());
+        }
+        assert_eq!(took(planes).len(), before, "no request with those flags");
+        assert!(took_flags(planes).iter().all(|f| lab::flags_allowed(*f)), "{:?}", took_flags(planes));
         drop(s);
         let _ = std::fs::remove_file(&path);
     }

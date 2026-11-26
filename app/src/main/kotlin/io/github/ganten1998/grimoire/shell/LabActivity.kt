@@ -23,21 +23,28 @@ import android.widget.TextView
 
 /**
  * "Grimoire Lab", the app's second launcher entry: the display lab's options (Lab.kt; the platform's
- * crates/platform/src/lab.rs does them) as plain controls, black on white for the panel. Every
- * change is kept at once in the app's own storage; Grimoire takes it when it is back in front (its
- * resume), with no restart. Nothing here touches the panel or the driver itself.
+ * crates/platform/src/lab.rs does them) as plain controls, black on white for the panel. Nothing
+ * picked or typed here is in force until Done (or Back) keeps it, so a number half typed never is;
+ * Restore keeps today's display at once. Grimoire takes what is kept when it is back in front (its
+ * resume), with no restart. The Lab is a task of its own (the manifest), so Home and then
+ * Grimoire's icon goes to the notebook, and Done brings Grimoire's task forward (or starts it).
+ * Nothing here touches the panel or the driver itself.
  */
 class LabActivity : Activity() {
+    /** What Grimoire uses (as kept), and what the controls show (kept by Done). */
+    private lateinit var inForce: IntArray
     private lateinit var n: IntArray
     private lateinit var status: TextView
     private val fields = ArrayList<Field>()
+    private val groups = ArrayList<Pair<Int, RadioGroup>>()
 
     /** A number field: which of the seven numbers it holds, and whether it is a mode (else flags). */
     private class Field(val at: Int, val mode: Boolean, val edit: EditText, val what: String)
 
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
-        n = Lab.load(this)
+        inForce = Lab.load(this)
+        n = inForce.copyOf()
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.WHITE)
@@ -47,9 +54,11 @@ class LabActivity : Activity() {
         box.addView(text(
             "Display tests for this tablet. Live ink is how a stroke shows while the pen draws it. Cleaning is " +
                 "what wipes the pale ghosts that gray updates leave behind. Tone darkens the grays (white and " +
-                "black stay). Your choice is kept, and Grimoire uses it as soon as you go back to it, without a " +
-                "restart. The first option of each is Grimoire as it was: Restore = pick the first option of " +
-                "each. Driver modes 16 to 21 change the driver's state and are refused.", 17f), gap(24))
+                "black stay). Nothing changes until you tap Done (or Back): then Grimoire uses your choice as " +
+                "soon as it is back, without a restart. The first option of each is Grimoire as it was: " +
+                "\"Restore today's display\" puts all three back at once. A reboot does too. Driver modes 16 to " +
+                "21 change the driver's state and are refused, and so are flags other than 0, 1, 5, 9 and 16 " +
+                "(the only ones the firmware sends).", 17f), gap(24))
 
         box.addView(text("Live ink", 22f, bold = true), gap(48))
         box.addView(choices(Lab.LIVE, listOf(
@@ -75,15 +84,26 @@ class LabActivity : Activity() {
 
         status = text("", 17f)
         box.addView(status, gap(32))
-        box.addView(Button(this).apply {
-            text = "Done: back to Grimoire"; isAllCaps = false; textSize = 20f; setTextColor(Color.BLACK)
-            stateListAnimator = null
-            background = GradientDrawable().apply { setColor(Color.WHITE); setStroke(4, Color.BLACK) }
-            setPadding(60, 36, 60, 36)
-            setOnClickListener { done() }
-        }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = 32 })
+        val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        buttons.addView(button("Restore today's display") { restore() })
+        buttons.addView(button("Done: back to Grimoire") { done() },
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = 48 })
+        box.addView(buttons, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = 32 })
         say()
         setContentView(ScrollView(this).apply { setBackgroundColor(Color.WHITE); addView(box) })
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // (kept meanwhile by another way in, or put back to today's by a reboot)
+        inForce = Lab.load(this)
+        say()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        // Back is Done: what the screen shows is kept, unless a number is refused (then it stays).
+        done()
     }
 
     private fun text(s: String, size: Float, bold: Boolean = false) = TextView(this).apply {
@@ -93,21 +113,32 @@ class LabActivity : Activity() {
 
     private fun gap(top: Int) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = top }
 
-    /** One option out of `labels` for number `at`, kept as soon as it is picked. */
+    private fun button(label: String, onTap: () -> Unit) = Button(this).apply {
+        text = label; isAllCaps = false; textSize = 20f; setTextColor(Color.BLACK)
+        stateListAnimator = null
+        background = GradientDrawable().apply { setColor(Color.WHITE); setStroke(4, Color.BLACK) }
+        setPadding(60, 36, 60, 36)
+        setOnClickListener { onTap() }
+    }
+
+    private fun choiceId(at: Int, i: Int) = 1000 * (at + 1) + i
+
+    /** One option out of `labels` for number `at` (kept by Done). */
     private fun choices(at: Int, labels: List<String>) = RadioGroup(this).apply {
         orientation = RadioGroup.VERTICAL
         labels.forEachIndexed { i, label ->
             addView(RadioButton(this@LabActivity).apply {
-                id = 1000 * (at + 1) + i
+                id = choiceId(at, i)
                 text = label; textSize = 19f; setTextColor(Color.BLACK)
                 setPadding(16, 18, 0, 18)
                 isChecked = n[at] == i
             })
         }
         setOnCheckedChangeListener { _, id ->
-            val i = id - 1000 * (at + 1)
-            if (i in labels.indices && n[at] != i) { n[at] = i; Lab.save(this@LabActivity, n); say() }
+            val i = id - choiceId(at, 0)
+            if (i in labels.indices && n[at] != i) { n[at] = i; say() }
         }
+        groups.add(at to this)
     }
 
     /** The driver mode and flags fields of an experimental option. */
@@ -133,46 +164,57 @@ class LabActivity : Activity() {
         edit.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: Editable?) {
-                val v = problem(f) ?: return say()
-                // (a refused or unfinished number is never kept: the last good one stays in force)
-                status.text = v
-            }
+            override fun afterTextChanged(s: Editable?) { say() }
         })
         return edit
     }
 
-    /** What is wrong with a field's number, or null when it is good (and then it is kept). */
+    /**
+     * What is wrong with a field's number, or null when it is good (and then the screen's numbers
+     * have it, for Done to keep). A refused or unfinished number is never kept.
+     */
     private fun problem(f: Field): String? {
-        val v = f.edit.text.toString().toIntOrNull() ?: return "The ${f.what} ${if (f.mode) "mode" else "flags"} needs a number."
-        if (f.mode && !Lab.modeAllowed(v)) return "Mode $v is refused for ${f.what}: ${Lab.refusedWhy(v)}. Mode ${n[f.at]} stays in force."
-        if (!f.mode && !Lab.flagsAllowed(v)) return "Flags go from 0 to 255. Flags ${n[f.at]} stay in force for ${f.what}."
-        if (n[f.at] != v) { n[f.at] = v; Lab.save(this, n) }
+        val kept = inForce[f.at]
+        val v = f.edit.text.toString().toIntOrNull()
+            ?: return "The ${f.what} ${if (f.mode) "mode" else "flags"} needs a number (${if (f.mode) "mode" else "flags"} $kept is kept)."
+        if (f.mode && !Lab.modeAllowed(v)) return "Mode $v is refused for ${f.what}: ${Lab.refusedWhy(v)}. Mode $kept is kept."
+        if (!f.mode && !Lab.flagsAllowed(v)) return "Flags $v are refused for ${f.what}: ${Lab.FLAGS_WHY}. Flags $kept are kept."
+        n[f.at] = v
         return null
     }
 
-    /** The settings in force, under the options. */
-    private fun say() {
-        val live = when (n[Lab.LIVE]) {
-            Lab.LIVE_FAST_GRAY -> "fast gray in mode ${n[Lab.LIVE_MODE]}, flags ${n[Lab.LIVE_FLAGS]}"
-            Lab.LIVE_SPLIT -> "split"
-            else -> "fast binary (today)"
-        }
-        val clean = when (n[Lab.CLEAN]) {
-            Lab.CLEAN_REGION -> "region clean in mode ${n[Lab.CLEAN_MODE]}, flags ${n[Lab.CLEAN_FLAGS]}"
-            Lab.CLEAN_BOTH -> "region clean in mode ${n[Lab.CLEAN_MODE]}, flags ${n[Lab.CLEAN_FLAGS]}, then the flash"
-            else -> "firmware flash (today)"
-        }
-        val tone = when (n[Lab.TONE]) { 1 -> "darker A"; 2 -> "darker B"; 3 -> "darker C"; else -> "off (today)" }
-        status.text = "In force when Grimoire is back: live ink $live; cleaning $clean; tone $tone."
+    /** What is in force, what Done would keep when that differs, and what is wrong, under the options. */
+    private fun say(lead: String? = null) {
+        val lines = ArrayList<String>()
+        if (lead != null) lines.add(lead)
+        lines.add("In force when Grimoire is back: ${Lab.describe(inForce)}.")
+        val wrong = fields.mapNotNull { problem(it) }
+        if (!Lab.sameDisplay(n, inForce)) lines.add("Done puts this in force instead: ${Lab.describe(n)}.")
+        lines.addAll(wrong)
+        status.text = lines.joinToString("\n")
     }
 
-    /** Back to Grimoire, unless a number field holds one that is refused. */
+    /** Today's display at once: the first option of each, kept now (the numbers typed stay). */
+    private fun restore() {
+        for (at in Lab.OPTIONS) n[at] = Lab.TODAY[at]
+        for ((at, group) in groups) group.check(choiceId(at, n[at]))
+        val keep = inForce.copyOf()
+        for (at in Lab.OPTIONS) keep[at] = Lab.TODAY[at]
+        Lab.save(this, keep)
+        inForce = Lab.load(this)
+        say("Restored: today's display. Done goes back to Grimoire.")
+    }
+
+    /** Keeps what the screen shows and goes back to Grimoire, unless a number field holds one that is refused. */
     private fun done() {
-        for (f in fields) problem(f)?.let { status.text = it; return }
-        // (opened from the launcher with Grimoire not running, nothing is under this screen)
-        if (isTaskRoot) try { startActivity(Intent(this, ShellActivity::class.java)) } catch (_: Throwable) { }
-        finish()
+        val wrong = fields.mapNotNull { problem(it) }
+        if (wrong.isNotEmpty()) { say(); return }
+        Lab.save(this, n)
+        inForce = n.copyOf()
+        // Grimoire's own task forward, its resume taking what was kept; or Grimoire started, when it
+        // is not running (its start takes it too).
+        try { startActivity(Intent(this, ShellActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Throwable) { }
+        finishAndRemoveTask()
     }
 
     private companion object {

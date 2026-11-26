@@ -53,12 +53,14 @@ standard output (`@ready`, `@damage`, `@refresh`) and logs on its standard error
 for the screen, so the shell can repaint Grimoire's picture whenever the system redraws. Without
 the driver (an unknown firmware) the program draws into that file only and the shell shows it.
 
-A second launcher entry, "Grimoire Lab" (`LabActivity`), holds the display lab: how live ink goes
-(today's dots, the split, or grays in a driver mode of the owner's), how ghosts are cleaned (the
-firmware's flash, a region update in a driver mode of his, or both) and a tone curve on the grays.
-The shell keeps the choice and tells the program at its start (`GRIMOIRE_LAB`) and at every resume
-(the wire's `LAB` record), so it applies without a restart; the first option of each is the port as
-it was. `crates/platform/src/lab.rs` has what each does; driver modes 16 to 21 are never sent.
+A second launcher entry, "Grimoire Lab" (`LabActivity`, Grimoire's icon in negative, a task of its
+own), holds the display lab: how live ink goes (today's dots, the split, or grays in a driver mode of
+the owner's), how ghosts are cleaned (the firmware's flash, a region update in a driver mode of his,
+or both) and a tone curve on the grays. Its Done (or Back) keeps the choice and tells the program
+at its start (`GRIMOIRE_LAB`) and at every resume (the wire's `LAB` record), so it applies without a
+restart; the first option of each is the port as it was, which its Restore and any reboot put back.
+`crates/platform/src/lab.rs` has what each does; driver modes 16 to 21 are never sent, nor flags
+other than the firmware's own (0, 1, 5, 9, 16).
 
 ## Building
 

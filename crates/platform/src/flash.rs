@@ -38,8 +38,11 @@
 //! beside the shell's line for the call (same clock), so the log shows each of the gate's choices.
 //!
 //! The display lab (lab.rs) can make what goes out when a flash is due a region update of the
-//! driver's instead, or as well (lib.rs, `clean_due`): the same gate, the same burst and the same
-//! repair times it.
+//! driver's instead, or as well (lib.rs, `clean_due`): the same gate and the same burst time it.
+//! A region update alone is no flash (`not_a_flash`): the driver takes it in order with the pen's
+//! updates, with no blind second after the call, so it opens no window and owes no repair, and its
+//! line in the log says "a region clean said, no flash". With both, the flash's window and repair
+//! are as ever.
 
 use std::collections::VecDeque;
 
@@ -177,7 +180,7 @@ impl Pending {
 }
 
 /// The time after a flash was said, and the writing that met it.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 struct Window {
     said_at: u32,
     repair: u8,
@@ -235,10 +238,22 @@ pub(crate) struct Flashes {
     /// the writing of the last FLASH_EARLY_MS: when, and whether a pen-down (else live ink)
     recent: VecDeque<(u32, bool)>,
     said: u32,
+    /// the word `poll` gave last, until the caller says what went out (`not_a_flash`)
+    last_said: Option<LastSaid>,
     holds_noted: u32,
     let_go_noted: u32,
     /// lines for the log: the caller takes them
     pub notes: Vec<String>,
+}
+
+/// The word `poll` just gave: its line in the notes, its place in a row of repairs, the line's
+/// end (the time, the hold, the last touch), and the window it replaced.
+#[derive(Debug)]
+struct LastSaid {
+    line: String,
+    repair: u8,
+    rest: String,
+    before: Option<Window>,
 }
 
 impl Flashes {
@@ -315,7 +330,9 @@ impl Flashes {
         let what = if p.repair > 0 { format!("repair flash said ({} in a row)", p.repair) } else { "a flash said".to_string() };
         let waited = p.held_at.map_or(0, |held| ago(now, held));
         let touched = pen.touch_ms.map_or("never".to_string(), |t| format!("{t} ms ago"));
-        self.notes.push(format!("display: {what} at {now} ms after waiting {waited} ms for the pen; last touch {touched}"));
+        let rest = format!("at {now} ms after waiting {waited} ms for the pen; last touch {touched}");
+        let line = format!("display: {what} {rest}");
+        self.notes.push(line.clone());
         // The window opens with the writing just before the word, and replaces one still open: this
         // flash drives the whole panel again, whatever met the one before.
         let mut w = Window { said_at: now, repair: p.repair, fast: 0, downs: 0, first: 0, last: 0 };
@@ -324,8 +341,28 @@ impl Flashes {
                 w.add(t, down);
             }
         }
-        self.window = Some(w);
+        let before = self.window.replace(w);
+        self.last_said = Some(LastSaid { line, repair: p.repair, rest, before });
         true
+    }
+
+    /// What went out for the word `poll` just gave was no flash: the display lab's region update
+    /// alone, or nothing (a full queue; lib.rs, `clean_due`). The driver takes a region update in
+    /// order with the pen's, from the plane as it is when it gets to it, so there is no blind second
+    /// after it for live ink to meet: the window the word opened is shut with no repair (a window
+    /// it replaced, from a flash before, is back), and the word's line says what it was.
+    pub(crate) fn not_a_flash(&mut self) {
+        let Some(said) = self.last_said.take() else { return };
+        self.window = said.before;
+        let what = if said.repair > 0 {
+            format!("repair region clean said ({} in a row), no flash", said.repair)
+        } else {
+            "a region clean said, no flash".to_string()
+        };
+        // (only while the line is still the caller's to take)
+        if let Some(line) = self.notes.iter_mut().rev().find(|l| **l == said.line) {
+            *line = format!("display: {what} {}", said.rest);
+        }
     }
 
     /// How soon `poll` should be asked again, also when no input comes (ms, at least 1): None while
@@ -770,5 +807,51 @@ mod tests {
         }
         let let_go = f.notes.iter().filter(|l| l.contains("let go")).count();
         assert_eq!(let_go, LET_GO_NOTED as usize);
+    }
+
+    #[test]
+    fn a_region_clean_alone_opens_no_window_and_owes_no_repair() {
+        let mut f = Flashes::default();
+        let t = 50_000u32;
+        // a region clean said: writing at once after it owes nothing
+        f.want(t);
+        assert!(f.poll(t + FLASH_AFTER_MS, &away(), false));
+        f.not_a_flash();
+        assert_eq!(f.window, None);
+        assert!(f.notes.last().unwrap().starts_with("display: a region clean said, no flash at "), "{:?}", f.notes);
+        assert!(!f.notes.iter().any(|l| l.contains("a flash said")), "{:?}", f.notes);
+        f.writing(t + FLASH_AFTER_MS + 100, true);
+        f.writing(t + FLASH_AFTER_MS + 120, false);
+        assert!(!f.poll(t + FLASH_AFTER_MS + FLASH_SURE_MS + 10, &away(), false), "no repair");
+        assert!(!f.notes.iter().any(|l| l.contains("met writing")), "{:?}", f.notes);
+        // a flash's window still open when a region clean is said stays, and its repair is owed
+        let t = t + 20_000;
+        f.notes.clear();
+        f.want(t);
+        assert!(f.poll(t + FLASH_AFTER_MS, &away(), false));
+        let flash_window = f.window.clone();
+        f.writing(t + FLASH_AFTER_MS + 200, true);
+        f.want(t + FLASH_AFTER_MS + 1500);
+        assert!(f.poll(t + FLASH_AFTER_MS + 1500 + FLASH_AFTER_MS, &away(), false));
+        f.not_a_flash();
+        assert_eq!(f.window.as_ref().map(|w| (w.said_at, w.downs)), flash_window.map(|w| (w.said_at, 1)));
+        assert!(f.notes[0].starts_with("display: a flash said at "), "{:?}", f.notes);
+        assert!(f.notes[1].starts_with("display: a region clean said, no flash at "), "{:?}", f.notes);
+        assert!(f.poll(t + FLASH_AFTER_MS + FLASH_SURE_MS + 10, &away(), false), "the flash's repair");
+        f.not_a_flash();
+        assert!(f.notes.last().unwrap().starts_with("display: repair region clean said (1 in a row), no flash at "), "{:?}", f.notes);
+        // the line taken by the log already: the window still shuts, and no other line is touched;
+        // a second call changes nothing
+        f.notes.clear();
+        f.want(t + 30_000);
+        assert!(f.poll(t + 30_000 + FLASH_AFTER_MS, &away(), false));
+        assert!(f.notes.last().unwrap().starts_with("display: a flash said at "));
+        f.notes.clear();
+        f.notes.push("display: something else".to_string());
+        f.not_a_flash();
+        assert!(f.window.is_none());
+        assert_eq!(f.notes, ["display: something else"]);
+        f.not_a_flash();
+        assert!(f.window.is_none());
     }
 }

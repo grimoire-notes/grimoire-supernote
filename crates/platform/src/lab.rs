@@ -17,7 +17,9 @@
 //! sent mode 2 and saw no difference), so the modes are his to pick, within the ones that are only a
 //! picture: 16 to 21 change the driver's state (A2 enter, reset, suspend, resume, power off, force
 //! full) and are refused here, in the Lab and before every request (screen.rs). Modes above 23 are
-//! in no list of the firmware's, and refused too.
+//! in no list of the firmware's, and refused too. The flags are kept to the values the firmware's
+//! own library sends (FLAGS_SEEN: 0, 1, 5, 9 and 16): no other bit has been seen, and what one
+//! would do is unknown, so those are refused in the same three places.
 //!
 //! The tone: the panel's 16 levels are the gray's upper four bits (fasteink, src >> 4), a straight
 //! line. The firmware's own redraw of the same picture came out darker (a mid gray dark, a ramp's
@@ -68,6 +70,27 @@ pub fn refused_why(mode: u8) -> &'static str {
     }
 }
 
+/// The flags the firmware's own display library sends with a region update: 0 (its GL, its
+/// highlighter), 1 (its pen, its highlighter), 5 (its pen, bit 2), 9 (its highlighter, bit 3) and
+/// 16 (a rotated bitmap). The lab sends no others: their bits have never been seen.
+pub const FLAGS_SEEN: [u8; 5] = [0, 1, 5, 9, 16];
+
+/// Whether flags may be sent from the lab (FLAGS_SEEN).
+pub fn flags_allowed(flags: u8) -> bool {
+    FLAGS_SEEN.contains(&flags)
+}
+
+/// Whether a mode and flags may go out from the lab, and if not, why (for the log).
+pub fn sendable(mode: u8, flags: u8) -> Result<(), String> {
+    if !mode_allowed(mode) {
+        Err(format!("mode {mode}: {}", refused_why(mode)))
+    } else if !flags_allowed(flags) {
+        Err(format!("flags {flags}: the firmware only ever sends flags 0, 1, 5, 9 and 16"))
+    } else {
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Live {
     /// Today: dots in mode 9 flags 1, the pen's whole rect dithered.
@@ -111,14 +134,14 @@ impl Default for Lab {
 }
 
 impl Lab {
-    /// The shell's numbers as options. One it does not know, or a mode refused (`mode_allowed`),
-    /// is that option's first instead, and said in the notes (the Lab refuses those too: these are
-    /// from a shell of another build, or a hand-made GRIMOIRE_LAB).
+    /// The shell's numbers as options. One it does not know, or a mode or flags refused
+    /// (`sendable`), is that option's first instead, and said in the notes (the Lab refuses those
+    /// too: these are from a shell of another build, or a hand-made GRIMOIRE_LAB).
     pub fn from_numbers(n: [u8; NUMBERS]) -> (Lab, Vec<String>) {
         let mut notes = Vec::new();
         let live = match n[0] {
             LIVE_FAST_BINARY => Live::FastBinary,
-            LIVE_FAST_GRAY if mode_ok(&mut notes, "live ink", n[1]) => Live::FastGray { mode: n[1], flags: n[2] },
+            LIVE_FAST_GRAY if ok(&mut notes, "live ink", n[1], n[2]) => Live::FastGray { mode: n[1], flags: n[2] },
             LIVE_FAST_GRAY => Live::FastBinary,
             LIVE_SPLIT => Live::Split,
             other => {
@@ -128,8 +151,8 @@ impl Lab {
         };
         let clean = match n[3] {
             CLEAN_FLASH => Clean::Flash,
-            CLEAN_REGION if mode_ok(&mut notes, "cleaning", n[4]) => Clean::Region { mode: n[4], flags: n[5] },
-            CLEAN_BOTH if mode_ok(&mut notes, "cleaning", n[4]) => Clean::Both { mode: n[4], flags: n[5] },
+            CLEAN_REGION if ok(&mut notes, "cleaning", n[4], n[5]) => Clean::Region { mode: n[4], flags: n[5] },
+            CLEAN_BOTH if ok(&mut notes, "cleaning", n[4], n[5]) => Clean::Both { mode: n[4], flags: n[5] },
             CLEAN_REGION | CLEAN_BOTH => Clean::Flash,
             other => {
                 notes.push(format!("display lab: cleaning option {other} unknown: today's instead"));
@@ -200,13 +223,15 @@ impl Lab {
     }
 }
 
-/// Whether an option's mode may be sent (`mode_allowed`); a refusal goes into the notes.
-fn mode_ok(notes: &mut Vec<String>, what: &str, mode: u8) -> bool {
-    let ok = mode_allowed(mode);
-    if !ok {
-        notes.push(format!("display lab: {what} mode {mode} refused ({}): today's {what} instead", refused_why(mode)));
+/// Whether an option's mode and flags may be sent (`sendable`); a refusal goes into the notes.
+fn ok(notes: &mut Vec<String>, what: &str, mode: u8, flags: u8) -> bool {
+    match sendable(mode, flags) {
+        Ok(()) => true,
+        Err(why) => {
+            notes.push(format!("display lab: {what} refused ({why}): today's {what} instead"));
+            false
+        }
     }
-    ok
 }
 
 /// GRIMOIRE_LAB: the seven numbers, split by commas ("0,8,1,0,4,0,0"). None for anything else.
@@ -287,7 +312,7 @@ mod tests {
         assert_eq!(Lab { live: Live::Split, clean: Clean::Both { mode: 4, flags: 0 }, tone: Tone::Darker(2) }.line(),
             "display lab: live ink split (Kindle rule left, dithered right); cleaning region clean in mode 4 flags 0 and the firmware flash; tone darker C (gamma 1.8 on darkness)");
         assert!(!Lab { clean: Clean::Region { mode: 4, flags: 0 }, ..Lab::default() }.says_flash());
-        assert_eq!(Lab { clean: Clean::Region { mode: 4, flags: 2 }, ..Lab::default() }.clean_mode(), Some((4, 2)));
+        assert_eq!(Lab { clean: Clean::Region { mode: 4, flags: 5 }, ..Lab::default() }.clean_mode(), Some((4, 5)));
     }
 
     #[test]
@@ -300,7 +325,7 @@ mod tests {
             let (lab, notes) = Lab::from_numbers([LIVE_FAST_GRAY, mode, 1, CLEAN_REGION, mode, 0, 0]);
             assert_eq!(lab, Lab::default(), "mode {mode}: today's instead");
             assert_eq!(notes.len(), 2, "{notes:?}");
-            assert!(notes[0].contains(&format!("live ink mode {mode} refused (modes 16 to 21 change the driver's state)")), "{notes:?}");
+            assert!(notes[0].contains(&format!("live ink refused (mode {mode}: modes 16 to 21 change the driver's state)")), "{notes:?}");
             let (lab, _) = Lab::from_numbers([LIVE_SPLIT, 8, 1, CLEAN_BOTH, mode, 0, 2]);
             assert_eq!(lab, Lab { live: Live::Split, clean: Clean::Flash, tone: Tone::Darker(1) });
         }
@@ -311,6 +336,29 @@ mod tests {
         // options a shell of another build may send
         let (lab, notes) = Lab::from_numbers([7, 8, 1, 9, 4, 0, 4]);
         assert_eq!((lab, notes.len()), (Lab::default(), 3));
+    }
+
+    #[test]
+    fn only_the_flags_the_firmware_sends_are_taken() {
+        for flags in 0..=255u8 {
+            assert_eq!(flags_allowed(flags), matches!(flags, 0 | 1 | 5 | 9 | 16), "flags {flags}");
+            assert_eq!(sendable(8, flags).is_ok(), flags_allowed(flags));
+        }
+        for flags in [2u8, 3, 4, 8, 17, 32, 64, 128, 255] {
+            let (lab, notes) = Lab::from_numbers([LIVE_FAST_GRAY, 8, flags, CLEAN_BOTH, 4, flags, 1]);
+            assert_eq!(lab, Lab { tone: Tone::Darker(0), ..Lab::default() }, "flags {flags}: today's instead");
+            assert_eq!(notes.len(), 2, "{notes:?}");
+            assert!(notes[0].contains(&format!("live ink refused (flags {flags}: the firmware only ever sends flags 0, 1, 5, 9 and 16)")), "{notes:?}");
+            assert!(notes[1].starts_with("display lab: cleaning refused"), "{notes:?}");
+        }
+        // a refused mode is said before the flags
+        assert_eq!(sendable(17, 2), Err("mode 17: modes 16 to 21 change the driver's state".to_string()));
+        for flags in FLAGS_SEEN {
+            let (lab, notes) = Lab::from_numbers([LIVE_FAST_GRAY, 9, flags, CLEAN_REGION, 4, flags, 0]);
+            assert!(notes.is_empty(), "{notes:?}");
+            assert_eq!(lab.live, Live::FastGray { mode: 9, flags });
+            assert_eq!(lab.clean, Clean::Region { mode: 4, flags });
+        }
     }
 
     #[test]

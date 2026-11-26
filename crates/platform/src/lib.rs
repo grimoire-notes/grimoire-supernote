@@ -152,14 +152,17 @@ fn flash_round(s: &mut State) {
 /// The display lab's cleaning (lab.rs) says how: the firmware's flash is the word to the shell; a
 /// region clean is one region update of the area the gray updates refreshed (screen.rs,
 /// `region_clean`), sent here and now, under the same gate; both is the region update and then
-/// the word. A region clean the driver refuses is the flash instead, so the ghosts still go. One
-/// its queue would not take is due again at the gate's next opening (CLEAN_BUSY_AGAIN in a row at
-/// most), unless the flash went out anyway.
+/// the word. A region clean the driver refuses, or one that cannot be made here, is the flash
+/// instead, so the ghosts still go. One its queue would not take is due again at the gate's next
+/// opening (CLEAN_BUSY_AGAIN in a row at most), unless the flash went out anyway. When no flash
+/// went out, the gate is told (flash.rs, `not_a_flash`): no window, no repair, and the log says
+/// "a region clean said" where it would say "a flash said".
 fn clean_due(s: &mut State, now: u32) {
     let lab = s.screen.lab();
     let mut flash = lab.says_flash();
     match s.screen.region_clean() {
-        screen::Cleaned::Nothing => {}
+        // (none asked for, or none can be made: the flash, as ever)
+        screen::Cleaned::Nothing => flash = true,
         screen::Cleaned::Sent(_) => s.clean_busy = 0,
         screen::Cleaned::Busy => {
             if !flash && s.clean_busy < CLEAN_BUSY_AGAIN {
@@ -179,6 +182,8 @@ fn clean_due(s: &mut State, now: u32) {
     if flash {
         say(s.output_fd, "flash");
         s.screen.flashed();
+    } else {
+        s.flashes.not_a_flash();
     }
 }
 
@@ -991,10 +996,35 @@ mod tests {
         clean_due(&mut s, now);
         assert_eq!((drain(r), took(planes).len()), (String::new(), frames + 1));
         assert_eq!((took(planes).last().unwrap().4, *took_flags(planes).last().unwrap()), (4, 0));
+        // the gate heard it was no flash: said through it, the log has a region clean, and the
+        // writing that follows owes no repair (no window)
+        s.flashes = flash::Flashes::default();
+        s.flashes.want(now);
+        let away = flash::PenNow { quiet_ms: Some(60_000), touch_ms: Some(60_000), ..flash::PenNow::default() };
+        let at = now.wrapping_add(flash::FLASH_AFTER_MS);
+        assert!(s.flashes.poll(at, &away, false));
+        clean_due(&mut s, at);
+        assert_eq!(drain(r), "");
+        assert!(s.flashes.notes.iter().any(|l| l.starts_with("display: a region clean said, no flash at ")), "{:?}", s.flashes.notes);
+        s.flashes.writing(at.wrapping_add(50), true);
+        assert!(!s.flashes.poll(at.wrapping_add(flash::FLASH_SURE_MS + 10), &away, false));
+        assert!(s.flashes.wake_in(at.wrapping_add(flash::FLASH_SURE_MS + 10), &away, false).is_none(), "nothing owed");
+        // with both, the flash's window stays: the same writing owes a repair
+        s.screen.set_lab(lab::Lab { clean: lab::Clean::Both { mode: 4, flags: 0 }, ..lab::Lab::default() });
+        s.flashes = flash::Flashes::default();
+        s.flashes.want(now);
+        assert!(s.flashes.poll(at, &away, false));
+        clean_due(&mut s, at);
+        assert_eq!(drain(r), "@flash\n");
+        assert!(s.flashes.notes.iter().any(|l| l.starts_with("display: a flash said at ")), "{:?}", s.flashes.notes);
+        s.flashes.writing(at.wrapping_add(50), true);
+        assert!(s.flashes.poll(at.wrapping_add(flash::FLASH_SURE_MS + 10), &away, false), "the repair");
+        s.flashes = flash::Flashes::default();
         // both: the region update, then the word
+        let frames = took(planes).len();
         s.screen.set_lab(lab::Lab { clean: lab::Clean::Both { mode: 3, flags: 1 }, ..lab::Lab::default() });
         clean_due(&mut s, now);
-        assert_eq!((drain(r), took(planes).len()), ("@flash\n".to_string(), frames + 2));
+        assert_eq!((drain(r), took(planes).len()), ("@flash\n".to_string(), frames + 1));
         assert_eq!((took(planes).last().unwrap().4, *took_flags(planes).last().unwrap()), (3, 1));
         // a region clean the driver refuses: the flash instead
         s.screen.set_lab(lab::Lab { clean: lab::Clean::Region { mode: 4, flags: 0 }, ..lab::Lab::default() });
