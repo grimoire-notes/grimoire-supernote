@@ -6,6 +6,10 @@
 //!
 //! Every value is kept up to SAMPLES_MAX; past that an even share of all of them (`Kept`), so the
 //! line speaks of the whole run. Percentiles are by nearest rank: each is a value that came.
+//!
+//! The pen's eraser end is left out, and only counted: the curve is for the writing tip (the plan's
+//! critique, 4: the eraser end is not to be remapped), and erasing has pressure habits of its own
+//! that would pull the medians off his writing.
 
 use crate::wire;
 use grimoire::prelude::*;
@@ -90,12 +94,14 @@ impl Kept {
 }
 
 pub(crate) struct PenStats {
-    /// the wire's pressure and the lean in degrees, of every pen-down and pen-move record
+    /// the wire's pressure and the lean in degrees, of every pen-down and pen-move record of the tip
     pressure: Kept,
     tilt: Kept,
     /// from a lift to the core's settle of that stroke (ms)
     settle: Kept,
+    /// the tip's strokes, and the eraser end's (left out)
     strokes: u32,
+    erased: u32,
     /// strokes when the last line went out
     told: u32,
     /// when the pen's last record came (now_ms), None for never
@@ -113,6 +119,7 @@ impl Default for PenStats {
             tilt: Kept::new(SAMPLES_MAX),
             settle: Kept::new(SETTLES_MAX),
             strokes: 0,
+            erased: 0,
             told: 0,
             last_at: None,
             lifted_at: None,
@@ -122,21 +129,27 @@ impl Default for PenStats {
 }
 
 impl PenStats {
-    /// A pen record: its action, the wire's pressure and the leans the core is given.
-    pub(crate) fn pen(&mut self, action: u8, pressure: f32, tilt_x: f32, tilt_y: f32, now: u32) {
+    /// A pen record: its action, whether from the eraser end, the wire's pressure and the leans the
+    /// core is given.
+    pub(crate) fn pen(&mut self, action: u8, eraser: bool, pressure: f32, tilt_x: f32, tilt_y: f32, now: u32) {
         self.last_at = Some(now);
         match action {
             wire::PEN_DOWN => {
-                self.strokes += 1;
+                if eraser {
+                    self.erased += 1;
+                } else {
+                    self.strokes += 1;
+                }
                 // (a stroke before whose settle the pen came back has no settle of its own: the
                 // core never settles under a stroke)
                 self.lifted_at = None;
                 self.ink = RECT_EMPTY;
             }
-            wire::PEN_UP => self.lifted_at = Some(now),
+            // (an erasing has no settle here: the line is the tip's)
+            wire::PEN_UP if !eraser => self.lifted_at = Some(now),
             _ => {}
         }
-        if matches!(action, wire::PEN_DOWN | wire::PEN_MOVE) {
+        if !eraser && matches!(action, wire::PEN_DOWN | wire::PEN_MOVE) {
             self.pressure.push(pressure);
             self.tilt.push(tilt_deg(tilt_x, tilt_y));
         }
@@ -185,8 +198,13 @@ impl PenStats {
         let at = |v: &[f32], q: u32, places: usize| percentile(v, q).map_or("-".to_string(), |x| format!("{x:.places$}"));
         let share = if self.pressure.every > 1 { format!(" (1 in {} kept)", self.pressure.every) } else { String::new() };
         let top = if self.pressure.seen > 0 { format!("{:.3}", self.pressure.top) } else { "-".to_string() };
+        let erased = match self.erased {
+            0 => String::new(),
+            1 => "; 1 stroke of the eraser end left out".to_string(),
+            n => format!("; {n} strokes of the eraser end left out"),
+        };
         format!(
-            "pen: {} strokes, {} samples{share}, pressure p10 {} p25 {} p50 {} p75 {} p90 {} max {top} (raw), tilt p10 {} p50 {} p90 {} deg; settle p50 {} ms after the pen lifted",
+            "pen: {} strokes, {} samples{share}, pressure p10 {} p25 {} p50 {} p75 {} p90 {} max {top} (raw), tilt p10 {} p50 {} p90 {} deg; settle p50 {} ms after the pen lifted{erased}",
             self.strokes,
             self.pressure.seen,
             at(&p, 10, 3),
@@ -272,9 +290,9 @@ mod tests {
     fn a_settle_is_the_first_refresh_over_the_strokes_ink_after_its_lift() {
         let mut s = PenStats::default();
         let ink = Rect { x: 100, y: 100, w: 40, h: 20 };
-        s.pen(wire::PEN_DOWN, 0.3, 0.0, 0.0, 1000);
+        s.pen(wire::PEN_DOWN, false, 0.3, 0.0, 0.0, 1000);
         s.inked(ink);
-        s.pen(wire::PEN_UP, 0.0, 0.0, 0.0, 1200);
+        s.pen(wire::PEN_UP, false, 0.0, 0.0, 0.0, 1200);
         // elsewhere (the toolbar's undo, a clock): not the settle
         s.presented(Rect { x: 0, y: 0, w: 50, h: 50 }, false, 1210);
         // over the ink: the settle, once
@@ -282,20 +300,20 @@ mod tests {
         s.presented(ink, false, 1500);
         assert_eq!(s.settle.v, vec![163.0]);
         // the pen back before the settle: none for that stroke
-        s.pen(wire::PEN_DOWN, 0.3, 0.0, 0.0, 2000);
+        s.pen(wire::PEN_DOWN, false, 0.3, 0.0, 0.0, 2000);
         s.inked(ink);
-        s.pen(wire::PEN_UP, 0.0, 0.0, 0.0, 2100);
-        s.pen(wire::PEN_DOWN, 0.3, 0.0, 0.0, 2300);
+        s.pen(wire::PEN_UP, false, 0.0, 0.0, 0.0, 2100);
+        s.pen(wire::PEN_DOWN, false, 0.3, 0.0, 0.0, 2300);
         s.inked(Rect { x: 500, y: 500, w: 10, h: 10 });
         s.presented(ink, false, 2350);
         assert_eq!(s.settle.v, vec![163.0]);
         // a whole-screen refresh is over any ink; one far too late is no settle
-        s.pen(wire::PEN_UP, 0.0, 0.0, 0.0, 2400);
+        s.pen(wire::PEN_UP, false, 0.0, 0.0, 0.0, 2400);
         s.presented(Rect { x: 0, y: 0, w: 1, h: 1 }, true, 2590);
         assert_eq!(s.settle.v, vec![163.0, 190.0]);
-        s.pen(wire::PEN_DOWN, 0.3, 0.0, 0.0, 3000);
+        s.pen(wire::PEN_DOWN, false, 0.3, 0.0, 0.0, 3000);
         s.inked(ink);
-        s.pen(wire::PEN_UP, 0.0, 0.0, 0.0, 3100);
+        s.pen(wire::PEN_UP, false, 0.0, 0.0, 0.0, 3100);
         s.presented(ink, false, 3100 + SETTLE_WITHIN_MS + 1);
         assert_eq!(s.settle.v, vec![163.0, 190.0]);
         assert_eq!(s.lifted_at, None);
@@ -304,17 +322,49 @@ mod tests {
     }
 
     #[test]
+    fn the_eraser_end_is_only_counted() {
+        let mut s = PenStats::default();
+        let ink = Rect { x: 100, y: 100, w: 40, h: 20 };
+        s.pen(wire::PEN_DOWN, false, 0.5, 10.0, 0.0, 1000);
+        s.pen(wire::PEN_MOVE, false, 0.6, 10.0, 0.0, 1010);
+        s.inked(ink);
+        s.pen(wire::PEN_UP, false, 0.0, 0.0, 0.0, 1100);
+        s.presented(ink, false, 1290);
+        // the eraser end: harder, upright, with a refresh over where it went after its lift
+        s.pen(wire::PEN_DOWN, true, 0.9, 0.0, 0.0, 2000);
+        s.pen(wire::PEN_MOVE, true, 0.95, 0.0, 0.0, 2010);
+        s.inked(ink);
+        s.pen(wire::PEN_UP, true, 0.0, 0.0, 0.0, 2100);
+        assert_eq!(s.lifted_at, None, "no settle is looked for");
+        s.presented(ink, false, 2400);
+        assert_eq!((s.strokes, s.erased, s.pressure.seen, s.tilt.seen), (1, 1, 2, 2));
+        assert_eq!(s.settle.v, vec![190.0]);
+        assert!(
+            s.line().ends_with("pressure p10 0.500 p25 0.500 p50 0.500 p75 0.600 p90 0.600 max 0.600 (raw), tilt p10 10.0 p50 10.0 p90 10.0 deg; settle p50 190 ms after the pen lifted; 1 stroke of the eraser end left out"),
+            "{}",
+            s.line()
+        );
+        // the eraser end's strokes do not make a line due
+        for i in 0..STATS_STROKES {
+            s.pen(wire::PEN_DOWN, true, 0.9, 0.0, 0.0, 3000 + i * 10);
+            s.pen(wire::PEN_UP, true, 0.0, 0.0, 0.0, 3005 + i * 10);
+        }
+        assert_eq!(s.wake_in(60_000), None);
+        assert_eq!(s.line_due(60_000), None);
+    }
+
+    #[test]
     fn the_line_comes_at_a_pause_once_twenty_strokes_came() {
         let mut s = PenStats::default();
         assert_eq!(s.line_due(100_000), None);
         for i in 0..19 {
-            s.pen(wire::PEN_DOWN, 0.5, 0.0, 0.0, 1000 + i * 100);
-            s.pen(wire::PEN_UP, 0.0, 0.0, 0.0, 1050 + i * 100);
+            s.pen(wire::PEN_DOWN, false, 0.5, 0.0, 0.0, 1000 + i * 100);
+            s.pen(wire::PEN_UP, false, 0.0, 0.0, 0.0, 1050 + i * 100);
         }
         assert_eq!(s.line_due(60_000), None, "19 strokes");
         assert_eq!(s.wake_in(60_000), None);
-        s.pen(wire::PEN_DOWN, 0.5, 0.0, 0.0, 5000);
-        s.pen(wire::PEN_UP, 0.0, 0.0, 0.0, 5050);
+        s.pen(wire::PEN_DOWN, false, 0.5, 0.0, 0.0, 5000);
+        s.pen(wire::PEN_UP, false, 0.0, 0.0, 0.0, 5050);
         assert_eq!(s.wake_in(6050), Some(STATS_PAUSE_MS - 1000));
         assert_eq!(s.line_due(5050 + STATS_PAUSE_MS - 1), None, "no pause yet");
         assert_eq!(s.line_due(5049), None, "a record a moment ahead of the clock is no pause");

@@ -274,7 +274,8 @@ class ShellActivity : Activity(), Core.Listener {
      *
      * Every call is written down with its time, so the log can set each one beside the platform's
      * lines of the same flash (when it was said, what writing met it): uptime is the clock those
-     * use, CLOCK_MONOTONIC.
+     * use, CLOCK_MONOTONIC, which the platform keeps in 32 bits of milliseconds. The time is cut to
+     * those bits too, or the two stop meeting after about 49.7 days of uptime.
      */
     private fun flash() {
         if (flashRefused || !core.running) return
@@ -291,7 +292,7 @@ class ShellActivity : Activity(), Core.Listener {
                 .invoke(eink, false, 1)
             flashes++
             val took = SystemClock.uptimeMillis() - at
-            core.note("shell: asked the firmware for a flash (#$flashes) at $at ms" + if (took >= 20) " (the call took $took ms)" else "")
+            core.note("shell: asked the firmware for a flash (#$flashes) at ${at and 0xFFFFFFFFL} ms" + if (took >= 20) " (the call took $took ms)" else "")
         } catch (t: Throwable) {
             flashRefused = true
             core.note("shell: the firmware's screen refresh is not there: $t cause=${t.cause}")

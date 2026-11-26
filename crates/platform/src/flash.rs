@@ -25,10 +25,15 @@
 //!    is not ink, and goes on: screen.rs, note 7) mean one more flash is owed, at the next pause, under
 //!    the same rule. The flash drives the panel again from the driver's picture, which the ink is in;
 //!    a gray update does not (it moves only pixels it takes to have changed, and the pen-up settle,
-//!    one of those, already failed to). A repair that meets the pen too earns one more, and no more
-//!    than REPAIRS_IN_A_ROW come in a row. A sleep, a wake and the system's drawing forget a repair
-//!    owed (the wake flashes after its own pictures; the system may have flashed), and none goes out
-//!    while the wake's pictures are still coming (screen.rs, note 8).
+//!    one of those, already failed to). His words: "at most one extra flash at the next pause
+//!    repairs it", so a repair the pen met too is not repaired (REPAIRS_IN_A_ROW). A sleep, a wake
+//!    and the system's drawing forget a repair owed (the wake flashes after its own pictures; the
+//!    system may have flashed), and none goes out while the wake's pictures are still coming
+//!    (screen.rs, note 8). What is let go so is written down: the side strip says the system may
+//!    have drawn for a resting hand too, and a test build has to show why no repair came.
+//!
+//! Every flash said is written down with how long the pen held it and when the tip last touched,
+//! beside the shell's line for the call (same clock), so the log shows each of the gate's choices.
 
 use std::collections::VecDeque;
 
@@ -45,13 +50,15 @@ pub(crate) const FLASH_EARLY_MS: u32 = 200;
 /// The flash is taken to be over this long after the word was said (ms): up to a second until the
 /// firmware begins (the owner's tablet), the flash itself, and a margin.
 pub(crate) const FLASH_SURE_MS: u32 = 2500;
-/// Repairs in a row at most.
-const REPAIRS_IN_A_ROW: u8 = 2;
+/// Repairs in a row at most: one, the owner's "at most one extra flash".
+const REPAIRS_IN_A_ROW: u8 = 1;
 /// A repair waiting for the wake's pictures is looked at again this often (ms).
 const WAKING_LOOK_MS: u32 = 100;
 /// Hold lines for one flash, and for the whole run.
 const HOLDS_NOTED_EACH: u8 = 3;
 const HOLDS_NOTED: u32 = 400;
+/// Lines for what a sleep, a wake or the system's drawing let go, for the whole run.
+const LET_GO_NOTED: u32 = 200;
 /// The writing of the last FLASH_EARLY_MS is kept as at most this many times.
 const RECENT_MAX: usize = 256;
 
@@ -136,7 +143,7 @@ struct Pending {
     /// the burst's first word and its last (now_ms)
     first_at: u32,
     last_at: u32,
-    /// 0 for the core's own; for a repair, its place in the row (1, 2)
+    /// 0 for the core's own; for a repair, its place in the row (from 1)
     repair: u8,
     /// when the gate first held it (now_ms), what held it last, and how many holds went into the log
     held_at: Option<u32>,
@@ -192,6 +199,18 @@ impl Window {
     }
 }
 
+/// The writing a window met, as the log has it.
+fn met(w: &Window) -> String {
+    format!(
+        "display: a flash met writing: {} fast, {} pen-down{} (first {}, last {} ms)",
+        w.fast,
+        w.downs,
+        if w.downs == 1 { "" } else { "s" },
+        signed(w.first),
+        signed(w.last)
+    )
+}
+
 /// An offset from the word as the log has it: "+120", "-40".
 fn signed(ms: i32) -> String {
     if ms >= 0 {
@@ -211,6 +230,7 @@ pub(crate) struct Flashes {
     recent: VecDeque<(u32, bool)>,
     said: u32,
     holds_noted: u32,
+    let_go_noted: u32,
     /// lines for the log: the caller takes them
     pub notes: Vec<String>,
 }
@@ -250,14 +270,7 @@ impl Flashes {
         if w.fast + w.downs == 0 {
             return;
         }
-        let met = format!(
-            "display: a flash met writing: {} fast, {} pen-down{} (first {}, last {} ms)",
-            w.fast,
-            w.downs,
-            if w.downs == 1 { "" } else { "s" },
-            signed(w.first),
-            signed(w.last)
-        );
+        let met = met(&w);
         if self.pending.is_some() {
             // (a word came meanwhile: the flash it waits for wipes the same)
             self.notes.push(format!("{met}; the flash waiting repairs it"));
@@ -293,11 +306,10 @@ impl Flashes {
         let p = self.pending.take().unwrap();
         self.said += 1;
         // (the shell writes down every call with the same clock's time: the two lines meet there)
-        if p.repair > 0 {
-            self.notes.push(format!("display: repair flash said ({} in a row) at {now} ms", p.repair));
-        } else if let Some(held) = p.held_at {
-            self.notes.push(format!("display: a flash said at {now} ms after waiting {} ms for the pen", ago(now, held)));
-        }
+        let what = if p.repair > 0 { format!("repair flash said ({} in a row)", p.repair) } else { "a flash said".to_string() };
+        let waited = p.held_at.map_or(0, |held| ago(now, held));
+        let touched = pen.touch_ms.map_or("never".to_string(), |t| format!("{t} ms ago"));
+        self.notes.push(format!("display: {what} at {now} ms after waiting {waited} ms for the pen; last touch {touched}"));
         // The window opens with the writing just before the word, and replaces one still open: this
         // flash drives the whole panel again, whatever met the one before.
         let mut w = Window { said_at: now, repair: p.repair, fast: 0, downs: 0, first: 0, last: 0 };
@@ -341,20 +353,50 @@ impl Flashes {
     /// The panel is not the app's any more, or is again: nothing waits (the wake's own pictures
     /// bring their flash), and nothing is owed.
     pub(crate) fn slept(&mut self) {
+        self.forget("the panel went away");
+    }
+    pub(crate) fn woke(&mut self) {
+        self.forget("the panel came back");
+    }
+    fn forget(&mut self, why: &str) {
+        self.let_go(why, false);
         self.pending = None;
         self.window = None;
         self.recent.clear();
     }
-    pub(crate) fn woke(&mut self) {
-        self.slept();
-    }
     /// The system may have drawn anywhere, its own full refresh too: a repair owed is let go. A
     /// flash the core asked for still goes out.
     pub(crate) fn stale_all(&mut self) {
+        self.let_go("the system may have drawn", true);
         if self.pending.as_ref().is_some_and(|p| p.repair > 0) {
             self.pending = None;
         }
         self.window = None;
+    }
+    /// What a sleep, a wake or the system's drawing is about to let go, into the log (the module's
+    /// notes, 3): a flash waiting, and writing that met a flash whose time is not up. `keeps_core`:
+    /// a flash the core asked for stays, and wipes what that writing left.
+    fn let_go(&mut self, why: &str, keeps_core: bool) {
+        let mut lines = Vec::new();
+        let core_stays = keeps_core && self.pending.as_ref().is_some_and(|p| p.repair == 0);
+        match self.pending.as_ref() {
+            Some(p) if p.repair > 0 => lines.push(format!("display: the repair owed was let go: {why}")),
+            Some(_) if !core_stays => lines.push(format!("display: the flash waiting was let go: {why}")),
+            _ => {}
+        }
+        if let Some(w) = self.window.as_ref().filter(|w| w.fast + w.downs > 0) {
+            if core_stays {
+                lines.push(format!("{}; the flash waiting repairs it", met(w)));
+            } else {
+                lines.push(format!("{}; no repair: {why}", met(w)));
+            }
+        }
+        for line in lines {
+            if self.let_go_noted < LET_GO_NOTED {
+                self.let_go_noted += 1;
+                self.notes.push(line);
+            }
+        }
     }
 }
 
@@ -423,8 +465,13 @@ mod tests {
         assert!(f.poll(t + 250 + FLASH_AFTER_MS, &away(), false));
         assert!(!f.poll(t + 1000, &away(), false), "said once");
         assert_eq!(f.said, 1);
-        // a flash said without a hold writes nothing down (the shell writes the call down)
-        assert!(f.notes.is_empty(), "{:?}", f.notes);
+        // every flash said is written down, one the pen never held too
+        assert_eq!(f.notes, vec![format!("display: a flash said at {} ms after waiting 0 ms for the pen; last touch 60000 ms ago", t + 250 + FLASH_AFTER_MS)]);
+        // and a tablet whose pen never touched
+        f.notes.clear();
+        f.want(t + 5000);
+        assert!(f.poll(t + 5000 + FLASH_AFTER_MS, &PenNow::default(), false));
+        assert_eq!(f.notes, vec![format!("display: a flash said at {} ms after waiting 0 ms for the pen; last touch never", t + 5000 + FLASH_AFTER_MS)]);
     }
 
     #[test]
@@ -448,7 +495,7 @@ mod tests {
                 "display: a flash waits for the pen (touching)".to_string(),
                 "display: a flash waits for the pen (near)".to_string(),
                 "display: a flash waits for the pen (touching)".to_string(),
-                format!("display: a flash said at {} ms after waiting 21200 ms for the pen", t + 21_600),
+                format!("display: a flash said at {} ms after waiting 21200 ms for the pen; last touch 1100 ms ago", t + 21_600),
             ],
             "three hold lines for one flash at most"
         );
@@ -535,7 +582,10 @@ mod tests {
         assert!(!f.poll(now, &touching(), false));
         assert!(!f.poll(now + 500, &lifted(400), false));
         assert!(f.poll(now + 1100, &lifted(1000), false), "a repair waits for no burst");
-        assert_eq!(f.notes.last().unwrap(), &format!("display: repair flash said (1 in a row) at {} ms", now + 1100));
+        assert_eq!(
+            f.notes.last().unwrap(),
+            &format!("display: repair flash said (1 in a row) at {} ms after waiting 1100 ms for the pen; last touch 1100 ms ago", now + 1100)
+        );
         // the repair met nothing: nothing more
         let notes = f.notes.len();
         assert!(!f.poll(now + 1100 + FLASH_SURE_MS + 1, &away(), false));
@@ -549,11 +599,12 @@ mod tests {
         let said = say_one(&mut f, t + 500);
         assert!(!f.poll(said + FLASH_SURE_MS + 1, &away(), false));
         assert!(!f.poll(said + 30_000, &away(), false));
-        assert!(f.notes.is_empty(), "{:?}", f.notes);
+        assert_eq!(f.said, 1);
+        assert!(f.notes.iter().all(|l| !l.contains("met writing") && !l.contains("repair")), "{:?}", f.notes);
     }
 
     #[test]
-    fn repairs_come_two_in_a_row_at_most() {
+    fn no_more_repairs_come_in_a_row_than_the_owner_allows() {
         let mut f = Flashes::default();
         let mut t = 2_000_000;
         // the core's flash, met; each repair met too
@@ -571,8 +622,10 @@ mod tests {
         assert!(!f.poll(t + FLASH_SURE_MS + 1, &away(), false));
         assert_eq!(
             f.notes.last().unwrap(),
-            "display: a flash met writing: 1 fast, 0 pen-downs (first +50, last +50 ms); no repair: 2 in a row already"
+            &format!("display: a flash met writing: 1 fast, 0 pen-downs (first +50, last +50 ms); no repair: {REPAIRS_IN_A_ROW} in a row already")
         );
+        // his words: one extra flash at most
+        assert_eq!(REPAIRS_IN_A_ROW, 1);
         assert!(!f.poll(t + 60_000, &away(), false));
         assert_eq!(f.said, 1 + REPAIRS_IN_A_ROW as u32);
 
@@ -610,7 +663,8 @@ mod tests {
             assert!(f.pending.as_ref().is_some_and(|p| p.repair == 1));
             (f, said + FLASH_SURE_MS + 1)
         };
-        for how in 0..3 {
+        let whys = ["the panel went away", "the panel came back", "the system may have drawn"];
+        for (how, why) in whys.iter().enumerate() {
             let (mut f, at) = owing(3_000_000);
             match how {
                 0 => f.slept(),
@@ -619,9 +673,11 @@ mod tests {
             }
             assert!(!f.poll(at + 60_000, &away(), false), "case {how}");
             assert!(f.pending.is_none() && f.window.is_none());
+            // written down, so a run where no repair came says why
+            assert_eq!(f.notes.last().unwrap(), &format!("display: the repair owed was let go: {why}"));
         }
         // a window still open is forgotten too: nothing is owed at its end
-        for how in 0..3 {
+        for (how, why) in whys.iter().enumerate() {
             let mut f = Flashes::default();
             let said = say_one(&mut f, 4_000_000);
             f.writing(said + 10, true);
@@ -630,15 +686,40 @@ mod tests {
                 1 => f.woke(),
                 _ => f.stale_all(),
             }
+            assert_eq!(
+                f.notes.last().unwrap(),
+                &format!("display: a flash met writing: 0 fast, 1 pen-down (first +10, last +10 ms); no repair: {why}")
+            );
+            let notes = f.notes.len();
             assert!(!f.poll(said + FLASH_SURE_MS + 1, &away(), false));
             assert!(f.pending.is_none(), "case {how}");
+            assert_eq!(f.notes.len(), notes, "nothing more at the window's end");
+            // a window nothing met is let go without a word
+            let said = say_one(&mut f, 4_100_000);
+            let notes = f.notes.len();
+            match how {
+                0 => f.slept(),
+                1 => f.woke(),
+                _ => f.stale_all(),
+            }
+            assert!(f.window.is_none());
+            assert_eq!(f.notes.len(), notes, "case {how}, said at {said}");
         }
-        // the system's drawing keeps a flash the core asked for; a sleep and a wake do not
+        // the system's drawing keeps a flash the core asked for, which wipes what met an open
+        // window; a sleep and a wake do not keep it
+        let mut f = Flashes::default();
+        let said = say_one(&mut f, 4_500_000);
+        f.writing(said + 30, false);
+        f.want(said + 40);
+        f.stale_all();
+        assert_eq!(f.notes.last().unwrap(), "display: a flash met writing: 1 fast, 0 pen-downs (first +30, last +30 ms); the flash waiting repairs it");
+        assert!(f.poll(said + 40 + FLASH_AFTER_MS, &away(), false));
         let mut f = Flashes::default();
         f.want(5_000_000);
         f.stale_all();
+        assert!(f.notes.is_empty(), "{:?}", f.notes);
         assert!(f.poll(5_000_000 + FLASH_AFTER_MS, &away(), false));
-        for how in 0..2 {
+        for (how, why) in whys[..2].iter().enumerate() {
             let mut f = Flashes::default();
             f.want(5_000_000);
             if how == 0 {
@@ -646,6 +727,7 @@ mod tests {
             } else {
                 f.woke()
             }
+            assert_eq!(f.notes, vec![format!("display: the flash waiting was let go: {why}")]);
             assert!(!f.poll(5_000_000 + 60_000, &away(), false));
         }
         // while the wake's pictures are coming no repair goes out, and it is looked at again soon;
@@ -674,5 +756,12 @@ mod tests {
         }
         let holds = f.notes.iter().filter(|l| l.contains("waits for the pen")).count();
         assert_eq!(holds, HOLDS_NOTED as usize, "three for each flash, and no more than HOLDS_NOTED in all");
+        // what the sleeps let go: LET_GO_NOTED lines in all
+        for i in 0..2 * LET_GO_NOTED {
+            f.want(t + i);
+            f.slept();
+        }
+        let let_go = f.notes.iter().filter(|l| l.contains("let go")).count();
+        assert_eq!(let_go, LET_GO_NOTED as usize);
     }
 }

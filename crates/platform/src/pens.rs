@@ -30,6 +30,9 @@ pub(crate) struct Pens {
     pub fd: i32,
     /// the core's extra descriptor: a poll returns early when it is readable
     pub watch_fd: i32,
+    /// the last poll came back because that descriptor was readable (input.rs: the core's poll
+    /// returns 0 early then, which a wait cut into pieces must not swallow)
+    pub watched: bool,
     pub w: f32,
     pub h: f32,
     /// the core's logical screen is the panel turned this many quarters clockwise
@@ -88,6 +91,7 @@ impl Default for Pens {
         Pens {
             fd: -1,
             watch_fd: -1,
+            watched: false,
             w: 1.0,
             h: 1.0,
             rot: 0,
@@ -417,7 +421,7 @@ impl Pens {
         e.side_button2 = self.side2;
         e.key_mods |= self.pointer_mods(type_);
         // (the wire's pressure, before any clamp; the lean as the core gets it)
-        self.stats.pen(p.action, p.pressure, e.tilt_x, e.tilt_y, self.pen_at);
+        self.stats.pen(p.action, e.eraser, p.pressure, e.tilt_x, e.tilt_y, self.pen_at);
         if let Some(hook) = self.sample_hook {
             hook(&mut e);
         }
@@ -572,6 +576,7 @@ impl Pens {
     }
 
     pub(crate) fn poll(&mut self, ev: &mut InEvent, timeout_ms: i32) -> i32 {
+        self.watched = false;
         if self.queue.is_empty() && !self.ended {
             let mut fds = [
                 libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 },
@@ -580,6 +585,7 @@ impl Pens {
             let n = if self.watch_fd >= 0 { 2 } else { 1 };
             // SAFETY: poll reads and writes the n entries of the array we own.
             let ready = unsafe { libc::poll(fds.as_mut_ptr(), n as libc::nfds_t, timeout_ms) };
+            self.watched = ready > 0 && n == 2 && fds[1].revents != 0;
             if (ready > 0 && fds[0].revents != 0) || touchgest_busy(&self.tg) {
                 // (with a finger down and nothing new, the read is only the recognizer's tick)
                 self.read();
@@ -918,15 +924,58 @@ mod tests {
             p.stats.inked(ink);
             let lifted = p.stats.lifted_at.expect("lifted");
             p.stats.presented(ink, false, lifted.wrapping_add(100 + 10 * i));
+            // every fifth stroke is followed by one of the eraser end, harder and leaning far:
+            // counted, and in nothing else
+            if i % 5 == 4 {
+                let eraser = |action, pressure| Record::Pen(Pen { action, tool: wire::TOOL_ERASER, buttons: 0, flags: 0, x: 60.0, y: 60.0, pressure, tilt_x: 80.0, tilt_y: 0.0, t_ns: 1 });
+                send(w, &[eraser(wire::PEN_DOWN, 0.99), eraser(wire::PEN_MOVE, 0.99), eraser(wire::PEN_UP, 0.0), eraser(wire::PEN_LEAVE, 0.0)]);
+                drain(&mut p);
+                p.stats.inked(ink);
+                assert_eq!(p.stats.lifted_at, None);
+            }
         }
         let quiet = now_ms();
         assert_eq!(p.stats.line_due(quiet), None, "not a pause yet");
         assert_eq!(
             p.stats.line_due(quiet.wrapping_add(crate::penstats::STATS_PAUSE_MS)).as_deref(),
-            Some("pen: 20 strokes, 100 samples, pressure p10 0.100 p25 0.250 p50 0.500 p75 0.750 p90 0.900 max 1.000 (raw), tilt p10 4.5 p50 24.5 p90 44.5 deg; settle p50 190 ms after the pen lifted")
+            Some("pen: 20 strokes, 100 samples, pressure p10 0.100 p25 0.250 p50 0.500 p75 0.750 p90 0.900 max 1.000 (raw), tilt p10 4.5 p50 24.5 p90 44.5 deg; settle p50 190 ms after the pen lifted; 4 strokes of the eraser end left out")
         );
         // SAFETY: closing the two descriptors this test made.
         unsafe { libc::close(r); libc::close(w); }
+    }
+
+    #[test]
+    fn a_poll_says_when_the_cores_descriptor_woke_it_and_records_that_are_no_event_do_not() {
+        let (r, w) = pipe();
+        let (wr, ww) = pipe();
+        let mut p = Pens { fd: r, watch_fd: wr, w: 100.0, h: 100.0, ..Pens::default() };
+        assert_eq!(p.open(), 0);
+        let mut e = InEvent::default();
+        // a battery record: read, no event, and not the core's descriptor
+        send(w, &[Record::Battery { percent: 50, charging: false }]);
+        assert_eq!(p.poll(&mut e, 1000), 0);
+        assert!(!p.watched && p.battery.percent == 50);
+        // the core's descriptor readable: back at once, and said
+        // SAFETY: write reads the byte we own.
+        assert_eq!(unsafe { libc::write(ww, b"x".as_ptr() as *const libc::c_void, 1) }, 1);
+        let asked = std::time::Instant::now();
+        assert_eq!(p.poll(&mut e, 5000), 0);
+        assert!(p.watched && asked.elapsed().as_millis() < 1000);
+        // (the core reads what woke it)
+        let mut byte = [0u8; 1];
+        // SAFETY: a read into a buffer we own; the byte is there, so it does not wait.
+        assert_eq!(unsafe { libc::read(wr, byte.as_mut_ptr() as *mut libc::c_void, 1) }, 1);
+        // events queued come first: no poll, nothing said of the descriptor
+        let hover = Record::Pen(Pen { action: wire::PEN_HOVER, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 10.0, y: 10.0, pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, t_ns: 1 });
+        send(w, &[hover.clone(), hover]);
+        assert_eq!(p.poll(&mut e, 0), 1);
+        assert!(!p.watched);
+        // SAFETY: write reads the byte we own.
+        assert_eq!(unsafe { libc::write(ww, b"x".as_ptr() as *const libc::c_void, 1) }, 1);
+        assert_eq!(p.poll(&mut e, 0), 1);
+        assert!(!p.watched);
+        // SAFETY: closing the four descriptors this test made.
+        unsafe { libc::close(r); libc::close(w); libc::close(wr); libc::close(ww); }
     }
 
     #[test]
