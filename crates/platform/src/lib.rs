@@ -15,7 +15,7 @@ use grimoire::platform::Platform;
 use grimoire::prelude::*;
 use std::cell::RefCell;
 use std::io::Write;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
 
 /// What the shell tells the program at its start.
 #[derive(Clone, Debug, Default)]
@@ -89,18 +89,46 @@ pub fn configure(c: Config) {
     });
     OUT_FD.store(c.output_fd, Relaxed);
     // SAFETY: getpid has no preconditions.
-    BEAT_PID.store(unsafe { libc::getpid() }, Relaxed);
+    MAIN_PID.store(unsafe { libc::getpid() }, Relaxed);
 }
+
+/// The process that called `configure`: the only one that says words to the shell.
+static MAIN_PID: AtomicI32 = AtomicI32::new(0);
 
 /// A word to the shell: one line on the output descriptor, "@" first so nothing else that might
 /// reach that stream is taken for one.
+///
+/// Only from the process that configured: the shell's pipe is a number above 2 (grimoire-tablet,
+/// move_pipes), which the background children close (bgjob.rs, child_setup), so in a child that
+/// number may be a file of its own. And only while the shell still reads (`reader_gone`): the core
+/// dies of SIGPIPE on a write to a pipe nobody reads (mainloop.rs puts it back to the default), and
+/// a shell that is gone has closed the input pipe too, so the core is about to read that end, save
+/// and leave.
 fn say(fd: i32, line: &str) {
-    if fd < 0 {
-        return;
+    // (a lost word only loses a hint to the shell)
+    let _ = write_word(fd, line);
+}
+
+/// `say`'s write, and whether the word went out whole.
+fn write_word(fd: i32, line: &str) -> bool {
+    // SAFETY: getpid has no preconditions.
+    if fd < 0 || unsafe { libc::getpid() } != MAIN_PID.load(Relaxed) || reader_gone(fd) {
+        return false;
     }
     let text = format!("@{line}\n");
-    // SAFETY: write reads the bytes we own; a failed or short write only loses a hint to the shell.
-    unsafe { libc::write(fd, text.as_ptr() as *const libc::c_void, text.len()) };
+    // SAFETY: write reads the bytes we own.
+    let n = unsafe { libc::write(fd, text.as_ptr() as *const libc::c_void, text.len()) };
+    n == text.len() as isize
+}
+
+/// Whether the read end of the pipe `fd` writes to is closed, asked without waiting: Linux reports
+/// POLLERR on such a write end, macOS POLLHUP. A full pipe reports neither, and a word to it waits
+/// for the shell as before.
+fn reader_gone(fd: i32) -> bool {
+    let mut p = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+    // SAFETY: poll reads and fills the one pollfd we own, with no wait.
+    let n = unsafe { libc::poll(&mut p, 1, 0) };
+    n == 1 && p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
 }
 
 /// The heartbeat: the word "beat" to the shell at most this often (ms), from the main loop's every
@@ -113,37 +141,37 @@ const BEAT_EVERY_MS: u32 = 2000;
 /// that never comes back to the poll still is.
 const BEAT_PUMP_MS: u32 = 120_000;
 
-// When the main loop last polled and when the last beat went out (now_ms, 0 for never; both kept
-// odd so a time is never 0), where the words go, and the one process that beats. Statics, not the
-// State: the pump beats while a platform call holds the State's borrow.
-static LOOP_MS: AtomicU32 = AtomicU32::new(0);
-static BEAT_MS: AtomicU32 = AtomicU32::new(0);
+// When the main loop last polled and when the last beat went out (a time of now_ms, or NEVER), and
+// where the words go. Statics, not the State: the pump beats while a platform call holds the
+// State's borrow.
+static LOOP_MS: AtomicU64 = AtomicU64::new(NEVER);
+static BEAT_MS: AtomicU64 = AtomicU64::new(NEVER);
 static OUT_FD: AtomicI32 = AtomicI32::new(-1);
-static BEAT_PID: AtomicI32 = AtomicI32::new(0);
+
+/// No time of now_ms (a u32), so every time of the clock, 0 too, is one.
+const NEVER: u64 = u64::MAX;
+
+/// Milliseconds from `then` (a time of now_ms, or NEVER) to `now`, over the clock's wrap; None for
+/// never.
+fn since(then: u64, now: u32) -> Option<u32> {
+    (then != NEVER).then(|| now.wrapping_sub(then as u32))
+}
 
 /// A beat, if one is due: from the pump only while the main loop went round lately. Never from a
-/// forked child (a child's descriptor of that number is a file of its own, if any): the core's pump
-/// runs only in the process that set it (util.rs, work_pump), and the pid is checked here as well.
+/// forked child: the core's pump runs only in the process that set it (util.rs, work_pump), and
+/// `say` speaks only for the process that configured.
 fn beat(from_pump: bool) {
     beat_at(now_ms(), from_pump);
 }
 
 fn beat_at(now: u32, from_pump: bool) {
-    let last = BEAT_MS.load(Relaxed);
-    if last != 0 && now.wrapping_sub(last) <= BEAT_EVERY_MS {
+    if since(BEAT_MS.load(Relaxed), now).is_some_and(|ms| ms <= BEAT_EVERY_MS) {
         return;
     }
-    if from_pump {
-        let looped = LOOP_MS.load(Relaxed);
-        if looped == 0 || now.wrapping_sub(looped) >= BEAT_PUMP_MS {
-            return;
-        }
-    }
-    // SAFETY: getpid has no preconditions.
-    if unsafe { libc::getpid() } != BEAT_PID.load(Relaxed) {
+    if from_pump && !since(LOOP_MS.load(Relaxed), now).is_some_and(|ms| ms < BEAT_PUMP_MS) {
         return;
     }
-    BEAT_MS.store(now | 1, Relaxed);
+    BEAT_MS.store(now as u64, Relaxed);
     say(OUT_FD.load(Relaxed), "beat");
 }
 
@@ -259,8 +287,9 @@ impl Platform for Tablet {
     }
     fn input_poll(&self, ev: &mut InEvent, timeout_ms: i32) -> i32 {
         // Only the main loop polls (mainloop.rs): this is its round, for the heartbeat.
-        LOOP_MS.store(now_ms() | 1, Relaxed);
-        beat(false);
+        let now = now_ms();
+        LOOP_MS.store(now as u64, Relaxed);
+        beat_at(now, false);
         let (got, flash, fd) = with(|s| {
             if !s.pens.away {
                 s.screen.settle_owed();
@@ -422,6 +451,20 @@ pub fn flush_log() {
 mod tests {
     use super::*;
 
+    /// The tests that set the statics (where words go, the configured process, the times) take turns.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A pipe whose read end does not wait: (read end, write end).
+    fn pipe() -> (i32, i32) {
+        let mut fds = [0; 2];
+        // SAFETY: pipe fills the two descriptors; fcntl sets the read end non-blocking.
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            libc::fcntl(fds[0], libc::F_SETFL, libc::fcntl(fds[0], libc::F_GETFL) | libc::O_NONBLOCK);
+        }
+        (fds[0], fds[1])
+    }
+
     /// What came out of the pipe's read end since the last look.
     fn drain(fd: i32) -> String {
         let mut buf = [0u8; 256];
@@ -430,58 +473,89 @@ mod tests {
         String::from_utf8_lossy(&buf[..n.max(0) as usize]).into_owned()
     }
 
+    fn close(fd: i32) {
+        // SAFETY: closing a descriptor this test opened.
+        unsafe { libc::close(fd) };
+    }
+
     #[test]
     fn the_beat_goes_out_every_two_seconds_and_from_the_pump_only_after_a_recent_round() {
-        let mut fds = [0; 2];
-        // SAFETY: pipe fills the two descriptors; fcntl sets the read end non-blocking.
-        unsafe {
-            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
-            libc::fcntl(fds[0], libc::F_SETFL, libc::fcntl(fds[0], libc::F_GETFL) | libc::O_NONBLOCK);
-        }
-        OUT_FD.store(fds[1], Relaxed);
+        let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (r, w) = pipe();
+        OUT_FD.store(w, Relaxed);
         // SAFETY: getpid has no preconditions.
-        let pid = unsafe { libc::getpid() };
-        BEAT_PID.store(pid, Relaxed);
-        LOOP_MS.store(0, Relaxed);
-        BEAT_MS.store(0, Relaxed);
-        let t = 1_000_001u32;
-        // Before the main loop has gone round, the pump does not beat; the loop's first round does.
+        MAIN_PID.store(unsafe { libc::getpid() }, Relaxed);
+        LOOP_MS.store(NEVER, Relaxed);
+        BEAT_MS.store(NEVER, Relaxed);
+        // An even time: a time is kept as it is, so the same millisecond is no gap.
+        let t = 1_000_000u32;
+        // Before the main loop has gone round, the pump does not beat; the loop's first round does,
+        // once, however often the loop and the pump come by in that millisecond.
         beat_at(t, true);
-        assert_eq!(drain(fds[0]), "");
-        LOOP_MS.store(t, Relaxed);
+        assert_eq!(drain(r), "");
+        LOOP_MS.store(t as u64, Relaxed);
         beat_at(t, false);
-        assert_eq!(drain(fds[0]), "@beat\n");
+        beat_at(t, false);
+        beat_at(t, true);
+        assert_eq!(drain(r), "@beat\n");
         // At most one every 2 s, from either side.
         beat_at(t + 500, false);
         beat_at(t + 2000, true);
-        assert_eq!(drain(fds[0]), "");
+        assert_eq!(drain(r), "");
         beat_at(t + 2001, true);
-        assert_eq!(drain(fds[0]), "@beat\n");
+        assert_eq!(drain(r), "@beat\n");
+        // The pump in the same millisecond as the loop's round beats when one is due.
+        let round = t + 4002;
+        LOOP_MS.store(round as u64, Relaxed);
+        beat_at(round, true);
+        assert_eq!(drain(r), "@beat\n");
         // Long work keeps beating for up to 120 s after the loop's last round, then stops; the loop's
         // own round still beats.
-        beat_at(t + 119_999, true);
-        assert_eq!(drain(fds[0]), "@beat\n");
-        beat_at(t + 125_000, true);
-        assert_eq!(drain(fds[0]), "");
-        beat_at(t + 125_000, false);
-        assert_eq!(drain(fds[0]), "@beat\n");
-        // Another process (a forked child) never beats, whatever is due.
-        BEAT_PID.store(pid.wrapping_add(1), Relaxed);
-        beat_at(t + 200_000, false);
-        assert_eq!(drain(fds[0]), "");
+        beat_at(round + 119_999, true);
+        assert_eq!(drain(r), "@beat\n");
+        beat_at(round + 125_000, true);
+        assert_eq!(drain(r), "");
+        beat_at(round + 125_000, false);
+        assert_eq!(drain(r), "@beat\n");
+        // 0 is a time like any other, not "never".
+        BEAT_MS.store(0, Relaxed);
+        beat_at(0, false);
+        beat_at(2000, false);
+        assert_eq!(drain(r), "");
+        beat_at(2001, false);
+        assert_eq!(drain(r), "@beat\n");
         // The clock's wrap is no gap.
-        BEAT_PID.store(pid, Relaxed);
-        BEAT_MS.store(u32::MAX - 999, Relaxed);
+        BEAT_MS.store((u32::MAX - 999) as u64, Relaxed);
         beat_at(500, false);
-        assert_eq!(drain(fds[0]), "");
+        assert_eq!(drain(r), "");
         beat_at(1100, false);
-        assert_eq!(drain(fds[0]), "@beat\n");
+        assert_eq!(drain(r), "@beat\n");
         OUT_FD.store(-1, Relaxed);
-        // SAFETY: closing the two descriptors this test opened.
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-        }
+        close(r);
+        close(w);
+    }
+
+    #[test]
+    fn words_go_out_only_from_the_configured_process_and_only_while_the_shell_reads() {
+        let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (r, w) = pipe();
+        // SAFETY: getpid has no preconditions.
+        let pid = unsafe { libc::getpid() };
+        MAIN_PID.store(pid, Relaxed);
+        assert!(write_word(w, "ready 1404 1872"));
+        assert_eq!(drain(r), "@ready 1404 1872\n");
+        // Another process (a forked child, where that number is a file of its own) says nothing.
+        MAIN_PID.store(pid.wrapping_add(1), Relaxed);
+        assert!(!write_word(w, "damage 0 0 8 8"));
+        assert_eq!(drain(r), "");
+        MAIN_PID.store(pid, Relaxed);
+        // Once the shell has closed its end, no word is written at all: no SIGPIPE in the middle of
+        // a save, before the core reads the end of its input.
+        assert!(!reader_gone(w));
+        close(r);
+        assert!(reader_gone(w));
+        assert!(!write_word(w, "beat"));
+        close(w);
     }
 
     #[test]
