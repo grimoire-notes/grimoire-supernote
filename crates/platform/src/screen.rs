@@ -32,8 +32,11 @@
 //! 5. **The gray update never flashes.** It moves the pixels that changed and no others, so what
 //!    was there before stays as a pale ghost (the owner's photos of build 0.10: the toolbar's
 //!    outline along a drag and in the Library, a lighter box beside it on every page). The core's
-//!    Full and Clean are the refreshes that are meant to wipe that, so after their gray update
-//!    the shell is asked for a flash (`Word::Flash`); how it gets one is the shell's business.
+//!    Full and Clean are the refreshes that are meant to wipe that, so after their gray update a
+//!    flash is wanted (`Word::Flash`): the firmware's, which the shell asks for at once on the
+//!    platform's word. flash.rs times that word: a moment after the last of a burst, never while
+//!    the pen writes, is near or has just gone (live ink sent during the flash comes out half
+//!    drawn), and once more at the next pause when live ink met it all the same.
 //! 6. **Not the same gray update twice in a row.** The first turn to landscape sends the whole
 //!    screen as a Full and again as a Ui 20 ms later (the core's simulator shows both; a later turn
 //!    sends the Full alone). Forced through, the second met the first still on its way, and small
@@ -344,7 +347,8 @@ pub(crate) enum Word {
     /// The whole panel should be refreshed.
     Refresh,
     /// Through the driver: a gray update went out that should also wipe what earlier pictures
-    /// left on the panel (the module's notes, 5).
+    /// left on the panel (the module's notes, 5). Wanted, not said: flash.rs says it when the pen
+    /// lets it.
     Flash,
 }
 
