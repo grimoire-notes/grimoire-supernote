@@ -53,6 +53,10 @@ class Core(private val context: Context, private val listener: Listener) {
             env["GRIMOIRE_ROOT"] = root.path
             // The shared storage has no file locks (flock: "Function not implemented"); the app's own folder has.
             env["GRIMOIRE_LOCKS"] = File(context.filesDir, "locks").path
+            // What the font check finds of each font is kept outside the shared storage, which USB can write: the
+            // core makes this folder itself (mode 0700) under the app's own one, as it keeps it outside the
+            // storage on a Kindle.
+            env["GRIMOIRE_STATE"] = File(context.filesDir, "state").path
             env["GRIMOIRE_PANEL"] = "$x,$y,$w,$h"
             env["GRIMOIRE_DPI"] = dpi.toString()
             env["GRIMOIRE_FIRMWARE"] = Build.DISPLAY
