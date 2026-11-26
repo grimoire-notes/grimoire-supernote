@@ -39,6 +39,11 @@ git clone --recurse-submodules <this repo>      # or, in a clone made without: g
 A change the port needs in the core is made in the public repo, by its rules (an issue, a branch, a
 pull request), in words that name no platform. Then the submodule moves to the commit that has it.
 
+Each time the submodule moves, run `cargo test -p grimoire-fetch` as well as the platform's tests.
+One of its tests reads the core's `widgetpkg.rs` and fails if the core no longer runs `curl` with
+the argument list `crates/fetch` takes, which on the tablet would end every widget fetch with
+"curl exited 2".
+
 ## How it runs
 
 Two processes. The shell is the Android app the user starts; it has one full-screen view. The

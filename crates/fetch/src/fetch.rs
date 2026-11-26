@@ -115,6 +115,13 @@ fn agent(roots: RootCerts) -> Agent {
 
 /// Copies the body to `out` as it comes. A read that fails is the fetch's failure (`failed`, with
 /// the bytes already written); a write that fails is 23.
+///
+/// A body with a Content-Length or chunked encoding that ends early is caught (18). A body
+/// with neither, which runs until the connection closes, is not: ureq takes an end of the stream
+/// without TLS's close_notify, and a reset connection, as the body's end, so such a body cut short
+/// arrives here as a whole one and the fetch exits 0 (curl would say 56 or 18). Telling them apart
+/// would need a transport of our own. The core's answers come from GitHub, which always sends a
+/// length or chunks, and a package's artifact is checked against its SHA-256 by the core.
 fn copy_body(mut body: impl Read, out: &mut dyn Write, failed: impl Fn(u64, io::Error) -> Fail) -> Result<(), Fail> {
     let mut buf = vec![0u8; 64 * 1024];
     let mut written: u64 = 0;
@@ -311,10 +318,17 @@ mod tests {
 
     #[test]
     fn a_short_body_is_18_after_what_came() {
-        let server = serve(|_| answer("200 OK", &["Content-Length: 100"], b"0123456789"));
+        let server = serve(|path| match path {
+            "/chunked" => answer("200 OK", &["Transfer-Encoding: chunked"], b"5\r\nhello\r\n6\r\n wo"),
+            _ => answer("200 OK", &["Content-Length: 100"], b"0123456789"),
+        });
         let (out, result) = fetch(&format!("https://localhost:{}/short", server.port), 5);
         assert_eq!(result, Err(Fail::new(18, "transfer closed with 90 bytes remaining to read")));
         assert_eq!(out, b"0123456789");
+        // (chunks that stop before the last one, the zero-length chunk)
+        let (out, result) = fetch(&format!("https://localhost:{}/chunked", server.port), 5);
+        assert_eq!(result, Err(Fail::new(18, "transfer closed with outstanding read data remaining")));
+        assert!(b"hello wo".starts_with(&out), "{out:?}");
     }
 
     #[test]
@@ -367,6 +381,19 @@ mod tests {
         let server = serve(|_| sized("200 OK", b"body"));
         let result = run(&args(&format!("https://localhost:{}/", server.port), 5), test_roots(), &mut Closed);
         assert_eq!(result, Err(Fail::new(23, "Failure writing output to destination")));
+    }
+
+    #[test]
+    fn the_address_is_sent_as_the_url_parser_writes_it() {
+        // Not byte for byte what `curl -g` sends: the address goes through Url::parse, which
+        // percent-encodes braces in the path, turns a backslash into a slash and folds dot
+        // segments. Brackets and the query stay as they were. (The core's own addresses, on
+        // raw.githubusercontent.com and api.github.com, have none of these.)
+        let server = serve(|_| sized("200 OK", b"ok"));
+        let (out, result) = fetch(&format!("https://localhost:{}/a/./{{b}}/[c]\\d/../e?q={{1}}", server.port), 5);
+        assert_eq!((out, result), (b"ok".to_vec(), Ok(())));
+        let head = &server.requests()[0];
+        assert_eq!(head.lines().next(), Some("GET /a/%7Bb%7D/[c]/e?q={1} HTTP/1.1"), "{head}");
     }
 
     #[test]

@@ -11,7 +11,9 @@ pub struct Args {
 
 /// The list before the redirect count and the address, as the core writes it: `-q` (no
 /// configuration file), `-fsSL` (fail on an HTTP error, silent but for the error, follow
-/// redirects), `-g` (the address as written), https for the address and for every redirect.
+/// redirects), `-g` (no globbing: braces and brackets are part of the one address), https for the
+/// address and for every redirect. A test below holds this to the core's own source, so a core
+/// that changes its list fails `cargo test -p grimoire-fetch` instead of every fetch on the tablet.
 const FIXED: [&str; 8] = ["-q", "-fsSL", "-g", "--proto", "=https", "--proto-redir", "=https", "--max-redirs"];
 
 fn refuse(why: String) -> Fail {
@@ -59,10 +61,33 @@ mod tests {
         assert_eq!(parse(&other).map(|a| a.max_redirs), Ok(0));
     }
 
+    /// The core that is built with this port (the `core` submodule) must still run curl with the
+    /// list `FIXED` takes, else every fetch on the tablet ends with "curl exited 2" and no host
+    /// test would say so. This reads the core's source: if it fails after the submodule moved,
+    /// change `FIXED` (and `parse`) to the core's new list, or the core back.
     #[test]
-    fn the_address_is_taken_as_written() {
-        // (-g: braces and brackets are part of the one address; nothing is checked here but that
-        // there is one, the fetch checks the rest)
+    fn the_core_still_runs_curl_with_this_list() {
+        let core = include_str!("../../../core/rust/src/widgetpkg.rs");
+        let quoted: Vec<String> = FIXED.iter().map(|a| format!("{a:?}")).collect();
+        let list = format!("[{}, &redirects, url]", quoted.join(", "));
+        let wanted = [
+            // the program, found on PATH (the shell's link named curl)
+            "std::ffi::CString::new(\"curl\")".to_string(),
+            "fn fetch_args(url: &str) -> Vec<String> {".to_string(),
+            "let redirects = FETCH_REDIRECTS_MAX.to_string();".to_string(),
+            // (a count, which parse takes whatever its value)
+            "const FETCH_REDIRECTS_MAX: u32 = ".to_string(),
+            list,
+        ];
+        for text in wanted {
+            assert!(core.contains(&text), "core/rust/src/widgetpkg.rs no longer has `{text}`: the core's fetch arguments changed");
+        }
+    }
+
+    #[test]
+    fn the_whole_address_is_one_argument() {
+        // (-g: braces and brackets are part of the one address. parse keeps the argument as it
+        // came; the fetch parses it as a URL, which may percent-encode some of it, see fetch.rs)
         let url = "https://example.org/{a}/[b]?q=1#frag";
         assert_eq!(parse(&list(url)).map(|a| a.url), Ok(url.to_string()));
     }
