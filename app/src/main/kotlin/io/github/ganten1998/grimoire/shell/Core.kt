@@ -467,6 +467,6 @@ class Core(private val context: Context, private val listener: Listener) {
          * with no import running or waiting: the root that cut-off imports, waiting picks and Covers
          * previews are kept by moves from Document to the whole storage (audit C03).
          */
-        private const val WHOLE_STORAGE = false
+        private const val WHOLE_STORAGE = true
     }
 }

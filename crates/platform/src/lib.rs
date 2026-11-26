@@ -257,6 +257,11 @@ impl Platform for Tablet {
     // A large fast frame may still be on its way to the panel (screen.rs, fast_busy): the core's
     // whole-screen previews wait for it. (display_last_fast_waiting stays the trait's false: its
     // one use, the fast stroke trail's pace, is as it was checked on the tablet.)
+    // A refresh nobody asked for (a part of the screen filling in by itself): the half-panel flash
+    // is left out for it (screen.rs, present).
+    fn display_unasked(&self, on: bool) {
+        with(|s| s.screen.unasked = on)
+    }
     fn display_fast_busy(&self) -> bool {
         with(|s| !s.pens.away && s.screen.fast_busy())
     }
@@ -443,7 +448,10 @@ impl Platform for Tablet {
     // not this app's host, and the pen and the fingers arrive as screen pixels: Settings has no
     // row or button for any of the five.
     fn sys_services(&self) -> Services {
-        Services { wifi: false, pairing: false, updates: false, koreader: false, calibration: false }
+        // The system owns sleep: it turns the screen off on its own clock and shows its own picture
+        // while away, and Grimoire cannot ask it to sleep, so Grimoire's sleep screen and its timer
+        // have nothing to act on (the core then offers only keeping the screen on).
+        Services { wifi: false, pairing: false, updates: false, koreader: false, calibration: false, sleep: false }
     }
     // What the core's texts say in place of "Kindle".
     fn sys_device_name(&self) -> &'static str {
