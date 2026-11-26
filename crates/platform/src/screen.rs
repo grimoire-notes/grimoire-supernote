@@ -178,7 +178,9 @@ impl Shadow {
     }
     /// A whole gray picture went out: the record holds for the whole panel. Written down when pen
     /// updates were dithered whole for want of it (the first few times), since a judgment of the
-    /// rule by eye needs to know when it was not used: a touch of the side strip is enough.
+    /// rule by eye needs to know when it was not used: the system's side menu is enough. (Through
+    /// ink1 any touch of the side strip was, a resting hand's too: "lost to the system's drawing",
+    /// with thousands of pen updates dithered whole, dozens of times a run.)
     fn learn(&mut self) {
         if !self.known && self.whole_since > 0 && self.told < SHADOW_TOLD {
             self.told += 1;
@@ -639,14 +641,15 @@ impl Screen {
         }
         self.invert = on;
     }
-    /// The system may have drawn anywhere (the app was away, its side strip was used): the next
-    /// gray updates are forced, whatever the gray session remembers sending.
+    /// The system may have drawn anywhere (the app was away, something of the system's is over
+    /// it: lib.rs, panel_news): the next gray updates are forced, whatever the gray session
+    /// remembers sending. Not for the side strip's keys, which a resting hand sends too.
     pub(crate) fn stale_all(&mut self) {
         self.gray_stale = Rect { x: 0, y: 0, w: self.w, h: self.h };
         // Nor is what the panel shows known any more: the pen's updates are dithered whole until
         // the next whole gray picture. (A pen update still owed stays owed: it goes with the next
         // one, dithered whole then, from the core's screen.)
-        self.shadow.forget("the system's drawing");
+        self.shadow.forget("something of the system's over the app");
         // The system writes the driver's planes too: a large fast frame still owed is no longer
         // what its plane holds.
         self.owed_direct_to_gray();
@@ -658,6 +661,17 @@ impl Screen {
         if std::mem::take(&mut self.owed_direct) {
             self.owed_gray = rect_union(self.owed_gray, std::mem::replace(&mut self.owed_fast, RECT_EMPTY));
         }
+    }
+
+    /// Whether the record of the panel holds for the whole of it (the platform's tests).
+    #[cfg(test)]
+    pub(crate) fn picture_known(&self) -> bool {
+        self.shadow.known
+    }
+    /// The record as a whole gray picture leaves it (the platform's tests).
+    #[cfg(test)]
+    pub(crate) fn picture_learned(&mut self) {
+        self.shadow.learn();
     }
 
     /// The panel is the app's again after a sleep (or another app in front): the module's notes, 8.
@@ -2570,7 +2584,7 @@ mod tests {
         // what happens, and what the log says took the record away
         type Happening = (&'static str, &'static str, fn(&mut Screen, &Canvas));
         let happenings: [Happening; 8] = [
-            ("the system drew", "the system's drawing", |s, _| s.stale_all()),
+            ("the system drew", "something of the system's over the app", |s, _| s.stale_all()),
             ("a turn", "a turn", |s, _| {
                 s.set_rotation(1);
             }),
@@ -2656,7 +2670,7 @@ mod tests {
                 assert_eq!(plane[i], s.shadow.image[i] >> 4);
             }
         }
-        // the system drew (a touch of the side strip): still the pen's, not the gray way
+        // the system drew (its side menu came over the app): still the pen's, not the gray way
         s.stale_all();
         assert_eq!((s.owed_fast, s.owed_pen, s.owed_direct, s.owed_gray), (r1, true, false, RECT_EMPTY));
         // a gray update that meets it partly (the clock's corner): the same

@@ -27,10 +27,12 @@
 //!    a gray update does not (it moves only pixels it takes to have changed, and the pen-up settle,
 //!    one of those, already failed to). His words: "at most one extra flash at the next pause
 //!    repairs it", so a repair the pen met too is not repaired (REPAIRS_IN_A_ROW). A sleep, a wake
-//!    and the system's drawing forget a repair owed (the wake flashes after its own pictures; the
-//!    system may have flashed), and none goes out while the wake's pictures are still coming
-//!    (screen.rs, note 8). What is let go so is written down: the side strip says the system may
-//!    have drawn for a resting hand too, and a test build has to show why no repair came.
+//!    and something of the system's over the app (its side menu, its toolbar) forget a repair owed
+//!    (the wake flashes after its own pictures; the exposure's repaint brings its own flash), and
+//!    none goes out while the wake's pictures are still coming (screen.rs, note 8), nor while the
+//!    system's window is there (lib.rs, panel_ours). What is let go so is written down, since a
+//!    test build has to show why no repair came. (Through ink1 any touch of the side strip let a
+//!    repair go, a resting hand's too: its keys say nothing of the system's drawing, pens.rs.)
 //!
 //! Every flash said is written down with how long the pen held it and when the tip last touched,
 //! beside the shell's line for the call (same clock), so the log shows each of the gate's choices.
@@ -364,10 +366,11 @@ impl Flashes {
         self.window = None;
         self.recent.clear();
     }
-    /// The system may have drawn anywhere, its own full refresh too: a repair owed is let go. A
-    /// flash the core asked for still goes out.
+    /// Something of the system's is over the app (lib.rs, panel_news: at every look while it is
+    /// there): a repair owed is let go, and the window's writing with it. A flash the core asked for
+    /// still goes out once the panel is the app's again.
     pub(crate) fn stale_all(&mut self) {
-        self.let_go("the system may have drawn", true);
+        self.let_go("the system's window is over the app", true);
         if self.pending.as_ref().is_some_and(|p| p.repair > 0) {
             self.pending = None;
         }
@@ -663,7 +666,7 @@ mod tests {
             assert!(f.pending.as_ref().is_some_and(|p| p.repair == 1));
             (f, said + FLASH_SURE_MS + 1)
         };
-        let whys = ["the panel went away", "the panel came back", "the system may have drawn"];
+        let whys = ["the panel went away", "the panel came back", "the system's window is over the app"];
         for (how, why) in whys.iter().enumerate() {
             let (mut f, at) = owing(3_000_000);
             match how {

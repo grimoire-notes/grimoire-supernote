@@ -102,6 +102,18 @@ Display
   pad, the sessions closed, and every update was refused.
 - The side strip sends keys for any touch of it (310 with repeats while held, 301, 300). Its
   two slides are the system's: up is its full refresh, down its side menu.
+- The system decides those slides from the strip's own reports (the kernel's
+  `ratta_report_slide_updown` codes 183 to 198, each "no_function": none reaches an app). The four
+  keys an app gets (300, 301, 309, 310) stream for any contact, 309 down and up about ten times a
+  second for as long as a hand rests on the strip, with no slide; a refresh followed a plain 310
+  tap. So no key, and no sequence of them, marks a slide (the system's log, 2026-11-25).
+- The side menu and the status bar are announced by the launcher's broadcast
+  `com.ratta.supernote.launcher.slidebarstatusbarstate` (a boolean extra `show`: true as the
+  window is added, false as it is removed), which the system's notes app and keyboard receive.
+  The side menu's window (type 2002) takes the app's focus and gives it back when it closes, as
+  the toolbar does (Grimoire's "window focus false/true" lines against the system's show and
+  hide, 2026-11-26). The full refresh (the launcher's `refreshScreen`) adds no window, so it
+  takes no focus and nothing an app is told marks it (the system's log, 2026-11-25).
 - The framework's two lists of mode names (`EPD_*` and `EINK_SHOW_MODE_*`) both call 2 the full
   gray update and 7 a partial or automatic one. A region update in mode 2 is accepted and does
   not flash (build 0.7): the picture stays as a mode 7 update leaves it. Those names do not

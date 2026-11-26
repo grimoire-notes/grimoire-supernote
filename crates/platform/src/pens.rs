@@ -44,8 +44,8 @@ pub(crate) struct Pens {
     /// core says: only while its Shortcuts setting is on, as on its other devices)
     hids: Vec<Hid>,
     keys_on: bool,
-    /// the system may have drawn on the panel since the display half last looked (the app was
-    /// away, the side strip was touched)
+    /// the system may have drawn on the panel since the display half last looked: the app was
+    /// away (a resume), or the shell said something of the system's came over it (`covered`)
     pub system_drew: bool,
     /// when the pen's last record came (now_ms)
     pen_at: u32,
@@ -78,10 +78,17 @@ pub(crate) struct Pens {
     pub away: bool,
     /// the shell said the system drew over the app and is gone: the panel is owed a clean repaint
     pub exposed: bool,
+    /// the shell said something of the system's is over the app (its side menu, its toolbar, a
+    /// dialog), and has not said since that it is gone: the system may draw on the panel at any
+    /// moment, so nothing the display half or the flashes knew of it holds (lib.rs, panel_news).
+    /// Until the exposure, a pause or a resume; never while away, where the wake draws it all.
+    pub covered: bool,
     /// the shell said the screen went away, or came back, since the display half last looked
     pub paused: bool,
     pub resumed: bool,
     pub battery: Battery,
+    /// the side strip's keys so far (none of them is anything here: `take`)
+    pub strip_keys: u32,
     pub sample_hook: Option<fn(&mut InEvent)>,
     pub batch_hook: Option<fn()>,
 }
@@ -118,9 +125,11 @@ impl Default for Pens {
             touched: false,
             away: false,
             exposed: false,
+            covered: false,
             paused: false,
             resumed: false,
             battery: Battery { percent: -1, charging: false },
+            strip_keys: 0,
             sample_hook: None,
             batch_hook: None,
         }
@@ -491,17 +500,28 @@ impl Pens {
             Record::Touch(t) => self.touch(t),
             Record::Life(wire::LIFE_PAUSE) => {
                 self.away = true;
+                self.covered = false;
                 (self.paused, self.resumed) = (true, false);
                 self.queue.push_back(self.event(InType::Sleep, 0.0, 0.0, 0));
             }
             Record::Life(wire::LIFE_RESUME) => {
                 self.away = false;
+                self.covered = false;
                 self.system_drew = true;
                 (self.paused, self.resumed) = (false, true);
                 self.queue.push_back(self.event(InType::Wake, 0.0, 0.0, 0));
             }
             Record::Life(wire::LIFE_QUIT) => self.queue.push_back(self.event(InType::Quit, 0.0, 0.0, 0)),
-            Record::Life(wire::LIFE_EXPOSED) => self.exposed = true,
+            Record::Life(wire::LIFE_EXPOSED) => {
+                self.exposed = true;
+                self.covered = false;
+            }
+            Record::Life(wire::LIFE_COVERED) => {
+                if !self.away {
+                    self.covered = true;
+                    self.system_drew = true;
+                }
+            }
             Record::Battery { percent, charging } => self.battery = Battery { percent, charging },
             Record::Turn(quarters) => {
                 // The core turns its screen when its settings say to follow the device.
@@ -511,12 +531,17 @@ impl Pens {
                 self.queue.push_back(e);
             }
             Record::Key { down, from, repeat, scan, device, .. } => {
-                // The side strip's two slides are the system's on the owner's tablet (up: its full
-                // refresh, down: its side menu), and the strip sends keys for any touch of it, a
-                // resting hand included. None is the core's. A touch of it only says that the
-                // system may be about to draw.
+                // The side strip's keys are the system's and none is the core's. They say nothing
+                // of the system's drawing either: the strip sends them for any touch of it, a hand
+                // resting on it while writing included (keys 300, 301, 309 and 310, whole streams
+                // of them with no slide), and the system decides its two slides from the strip's
+                // own reports, which never reach the app (the system's log, 2026-11-25). Through
+                // ink1 each key forgot the panel's picture and let a repair go, so a resting hand
+                // kept live ink dithered whole. The slide down (the side menu) is told by
+                // LIFE_COVERED and LIFE_EXPOSED. The slide up (the system's full refresh) takes no
+                // focus and shows no window, and nothing the app is sent marks it.
                 if from == wire::FROM_STRIP {
-                    self.system_drew = true;
+                    self.strip_key();
                 } else if repeat == 0 && scan > 0 {
                     self.key(device, 1, scan, down as i32);
                 }
@@ -524,6 +549,16 @@ impl Pens {
             Record::Hid { device, came, controller, vendor, product, name } => self.hid(device, came, controller, vendor, product, &name),
             Record::Hat { device, axis, value } => self.key(device, 3, 16 + (axis & 1) as i32, value as i32),
             Record::Life(_) | Record::Other(_) => {}
+        }
+    }
+
+    /// A key of the side strip (`take`): counted, and the count written down at 1, 10, 100 and so
+    /// on, so a run's log shows a hand on the strip without a line for each key.
+    fn strip_key(&mut self) {
+        self.strip_keys = self.strip_keys.wrapping_add(1);
+        let n = self.strip_keys;
+        if n > 0 && 10u32.pow(n.ilog10()) == n {
+            grimoire::util::qlog_str(&format!("input: {n} side-strip key{} so far; the strip's keys are the system's and change nothing here", if n == 1 { "" } else { "s" }));
         }
     }
 
