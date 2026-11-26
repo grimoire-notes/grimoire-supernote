@@ -14,6 +14,10 @@ use grimoire::hidkeys::{hidkeys_event, hidkeys_mods, hidkeys_name, hidkeys_point
 use grimoire::prelude::*;
 use std::collections::VecDeque;
 
+/// How many turns have the side strip's state written down at them (`Pens::at_turn`), as many as
+/// screen.rs writes the whole pictures of.
+const TURNS_TOLD: u32 = 8;
+
 /// A keyboard or controller the shell announced: what the core's own devices keep of one
 /// (input_evdev.rs), with the system's id for it in place of a device node.
 struct Hid {
@@ -87,8 +91,11 @@ pub(crate) struct Pens {
     pub paused: bool,
     pub resumed: bool,
     pub battery: Battery,
-    /// the side strip's keys so far (none of them is anything here: `take`)
+    /// the side strip's keys so far (none of them is anything here: `take`), when the last came
+    /// (now_ms, 0 for never), and how many turns had the strip's state written down (`at_turn`)
     pub strip_keys: u32,
+    strip_at: u32,
+    turns_told: u32,
     pub sample_hook: Option<fn(&mut InEvent)>,
     pub batch_hook: Option<fn()>,
 }
@@ -130,6 +137,8 @@ impl Default for Pens {
             resumed: false,
             battery: Battery { percent: -1, charging: false },
             strip_keys: 0,
+            strip_at: 0,
+            turns_told: 0,
             sample_hook: None,
             batch_hook: None,
         }
@@ -538,8 +547,12 @@ impl Pens {
                 // own reports, which never reach the app (the system's log, 2026-11-25). Through
                 // ink1 each key forgot the panel's picture and let a repair go, so a resting hand
                 // kept live ink dithered whole. The slide down (the side menu) is told by
-                // LIFE_COVERED and LIFE_EXPOSED. The slide up (the system's full refresh) takes no
-                // focus and shows no window, and nothing the app is sent marks it.
+                // LIFE_COVERED and LIFE_EXPOSED. The slide up (the system's full refresh, the
+                // launcher's refreshScreen) takes no focus and shows no window, but it does send a
+                // broadcast, whose action is not known yet (no copy of the launcher has been read),
+                // and the system's notes app reloads its page within a few milliseconds of each one
+                // (docs/PROBES.md). Until that action is heard (as the side bar's word is, in the
+                // shell), nothing here marks the slide up, and the record is kept through it.
                 if from == wire::FROM_STRIP {
                     self.strip_key();
                 } else if repeat == 0 && scan > 0 {
@@ -556,10 +569,31 @@ impl Pens {
     /// on, so a run's log shows a hand on the strip without a line for each key.
     fn strip_key(&mut self) {
         self.strip_keys = self.strip_keys.wrapping_add(1);
+        self.strip_at = now_ms().max(1);
         let n = self.strip_keys;
         if n > 0 && 10u32.pow(n.ilog10()) == n {
             grimoire::util::qlog_str(&format!("input: {n} side-strip key{} so far; the strip's keys are the system's and change nothing here", if n == 1 { "" } else { "s" }));
         }
+    }
+
+    /// At one of the first TURNS_TOLD turns of the core's screen (lib.rs): the side strip's keys
+    /// and the system's cover as they stand, into the log. Through ink1 a key of the strip forgot
+    /// the panel's picture and forced the next gray updates, so a hand on the strip between the
+    /// first landscape turn's Full and Ui would have forced the repeat note 6 of screen.rs stops
+    /// (plausible for ink1's first turn, not shown by its log). screen.rs writes down whether the
+    /// turn's whole pictures went out forced, and this says what the strip and the system's window
+    /// were doing then.
+    pub(crate) fn at_turn(&mut self, quarters: i32) {
+        if self.turns_told >= TURNS_TOLD {
+            return;
+        }
+        self.turns_told += 1;
+        let last = if self.strip_at == 0 { "never".to_string() } else { format!("{} ms ago", now_ms().wrapping_sub(self.strip_at)) };
+        grimoire::util::qlog_str(&format!(
+            "input: at the turn to {quarters} quarters, {} side-strip keys so far (the last {last}), and the system's window {} over the app",
+            self.strip_keys,
+            if self.covered { "is" } else { "is not" }
+        ));
     }
 
     /// Reads what the shell has sent, without waiting, into the queue. The core's work pump calls

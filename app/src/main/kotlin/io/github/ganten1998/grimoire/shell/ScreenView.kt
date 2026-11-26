@@ -50,7 +50,8 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
 
     /**
      * The system's side bar or status bar shows, by its own word (ShellActivity, systemBars), and
-     * has not said it is gone. Cleared at a pause, when its word is not heard.
+     * has not said it is gone. Cleared at a pause, when its word is not heard, and when the focus
+     * comes back (`systemGaveBack`).
      */
     private var barsShowing = false
 
@@ -103,6 +104,11 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
     fun systemGaveBack() {
         android.util.Log.i(Core.TAG, "shell: the focus is back; asking the core for a clean picture")
         covered = false
+        // (the system's window that had the focus is gone, whatever its bar last said: a "gone"
+        // missed, from onPause to onResume or out of order, would otherwise hold off every later
+        // exposure by input, including the one after a two-finger cover whose toolbar never takes
+        // the focus)
+        barsShowing = false
         wire.life(Wire.LIFE_EXPOSED)
         sink(wire)
     }

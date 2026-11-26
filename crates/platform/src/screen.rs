@@ -198,6 +198,13 @@ impl Shadow {
 /// How many times `Shadow::learn` writes down what was dithered whole before it.
 const SHADOW_TOLD: u32 = 20;
 
+/// How many turns have their first whole gray pictures written down, and how many of those
+/// pictures each (`present`): the first turn to landscape sends the whole screen as a Full and
+/// again as a Ui (note 6), and whether the second went out forced is what one turn in the log
+/// should tell.
+const TURNS_TOLD: u32 = 8;
+const TURN_WHOLES: u8 = 3;
+
 /// What `ink_rows` leaves in its output for a pixel it did not move: a fast frame's pixels are only
 /// ever 0 and 255.
 const KEPT: u8 = 1;
@@ -338,6 +345,11 @@ pub(crate) struct Screen {
     strokes_slow: u32,
     strokes_logged: u32,
     strokes_told: u32,
+    /// after one of the first TURNS_TOLD turns: how many of its whole gray pictures are still to
+    /// be written down, when the turn was (now_ms), and how many turns were
+    turn_wholes: u8,
+    turned_at: u32,
+    turns_told: u32,
     /// after a wake: the core's whole pictures still to be forced, and when the wake was (now_ms)
     waking: Waking,
     woke_at: u32,
@@ -618,8 +630,34 @@ impl Screen {
             self.rot = rot;
             let (w, h) = self.logical();
             qlog_str(&format!("display: turned {rot} quarters, the logical screen is {w}x{h}"));
+            if self.turns_told < TURNS_TOLD {
+                self.turns_told += 1;
+                self.turn_wholes = TURN_WHOLES;
+                self.turned_at = now_ms();
+            }
         }
         self.logical()
+    }
+
+    /// The quarters the core's logical screen is turned by (lib.rs, to tell a turn from a call
+    /// that changes nothing).
+    pub(crate) fn rotation(&self) -> i32 {
+        self.rot
+    }
+
+    /// One of a turn's first whole gray pictures (`present`), into the log: which kind, how long
+    /// after the turn, forced or left to the gray session's own skip, and what became of it. In
+    /// 0.12 the first turn to landscape's Ui went out forced 20 ms after its Full, and small strokes
+    /// came out wrong until a second turn (note 6); the owner saw the like on ink1's first turn,
+    /// and its log could not tell whether the Ui went out forced.
+    fn turn_told(&mut self, kind: &str, forced: bool, outcome: &str) {
+        self.turn_wholes = self.turn_wholes.saturating_sub(1);
+        let n = TURN_WHOLES - self.turn_wholes;
+        qlog_str(&format!(
+            "display: the turn's whole picture #{n} ({kind}, {} ms after the turn), {}: {outcome}",
+            now_ms().wrapping_sub(self.turned_at),
+            if forced { "forced (something drew there since the gray session last sent)" } else { "not forced (the gray session's own skip may work)" }
+        ));
     }
 
     /// A rect of the logical screen as the panel's (the core's own mapping of a pixel, to_fb: 1 is
@@ -1325,6 +1363,10 @@ impl Screen {
         }
         let began = std::time::Instant::now();
         let present_at = now_ms();
+        // (one of the first turns' whole gray pictures, written down below: forced or not is
+        // decided by the same test the gray session's update uses)
+        let turn_whole = !fast && r.w == self.w && r.h == self.h && self.turn_wholes > 0;
+        let forced_whole = turn_whole && !rect_is_empty(rect_intersect(r, self.gray_stale));
         let result = if direct {
             // A large fast frame, written here in one pass (the module's notes). The gray session
             // no longer knows what is there, as after any fast update; nor does the record, until
@@ -1429,6 +1471,24 @@ impl Screen {
             }
             result
         };
+        if turn_whole {
+            let kind = if mode == RefreshMode::Full {
+                "Full"
+            } else if mode == RefreshMode::Clean {
+                "Clean"
+            } else if mode == RefreshMode::Fast {
+                "Fast"
+            } else {
+                "Ui"
+            };
+            let outcome = match &result {
+                Ok(Presented::Sent) => "sent",
+                Ok(Presented::Unchanged) => "the panel had it already, so nothing went out",
+                Ok(Presented::Busy) => "the driver's queue was full, so it is owed",
+                Err(_) => "refused",
+            };
+            self.turn_told(kind, forced_whole, outcome);
+        }
         // A whole gray picture that went out (or that the panel has already) is what the record
         // says, as staged: the pen's updates may go by the core's rule from here on.
         if !fast && r.w == self.w && r.h == self.h && matches!(result, Ok(Presented::Sent | Presented::Unchanged)) {
@@ -2933,5 +2993,43 @@ mod tests {
         assert_eq!(&plane_of(gray, &s)[corner..corner + 2], &[own[0] >> 4, own[1] >> 4][..]);
         s.present(&paper, Rect { x: 0, y: 0, w: 6, h: 3 }, RefreshMode::Fast, false);
         assert_eq!(&plane_of(gray, &s)[corner..corner + 2], &[own[0] >> 4, own[1] >> 4][..]);
+    }
+
+    #[test]
+    fn a_turns_first_whole_pictures_are_written_down_and_the_repeat_is_forced_only_where_something_drew() {
+        let (pw, ph) = (64, 48);
+        let (mut s, gray, _fast, _planes) = through_stand_ins(pw, ph, 0, 0);
+        let page = plain(pw, ph, 200);
+        s.present(&page, Rect { x: 0, y: 0, w: pw, h: ph }, RefreshMode::Ui, false);
+        assert_eq!((s.turn_wholes, s.turns_told), (0, 0), "no turn yet");
+        // the first turn to landscape: the whole screen as a Full and again as a Ui (note 6)
+        s.set_rotation(1);
+        assert_eq!((s.rotation(), s.turn_wholes, s.turns_told), (1, TURN_WHOLES, 1));
+        // (another gray, so that the session's skip has something to send: the turned page)
+        let turned = plain(ph, pw, 180);
+        let whole = Rect { x: 0, y: 0, w: ph, h: pw };
+        let before = took(gray).len();
+        s.present(&turned, whole, RefreshMode::Full, false);
+        assert_eq!(took(gray).len(), before + 1, "the Full goes out");
+        assert_eq!(s.turn_wholes, TURN_WHOLES - 1);
+        // the Ui of the same picture is left to the gray session's skip: nothing goes out
+        s.present(&turned, whole, RefreshMode::Ui, false);
+        assert_eq!(took(gray).len(), before + 1, "the repeat is not forced");
+        assert_eq!(s.turn_wholes, TURN_WHOLES - 2);
+        // where the system may have drawn, the same picture is forced through, and counted
+        s.stale_all();
+        s.present(&turned, whole, RefreshMode::Ui, false);
+        assert_eq!(took(gray).len(), before + 2, "forced after something drew");
+        assert_eq!(s.turn_wholes, 0);
+        // past the turn's first few, and on a call that turns nothing, nothing is counted
+        s.present(&turned, whole, RefreshMode::Ui, false);
+        assert_eq!(s.turn_wholes, 0);
+        s.set_rotation(1);
+        assert_eq!((s.turn_wholes, s.turns_told), (0, 1));
+        // and only the first TURNS_TOLD turns are written down
+        for k in 0..2 * TURNS_TOLD as i32 {
+            s.set_rotation(k & 1);
+        }
+        assert_eq!(s.turns_told, TURNS_TOLD);
     }
 }

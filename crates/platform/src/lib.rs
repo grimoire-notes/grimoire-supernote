@@ -358,7 +358,16 @@ impl Platform for Tablet {
     }
     fn display_set_orientation(&self, quarter_turns: i32, w: &mut i32, h: &mut i32) {
         // The panel and the shell's window stay upright; the core's screen is turned onto them.
-        (*w, *h) = with(|s| s.screen.set_rotation(quarter_turns));
+        // (at a real turn, what the side strip and the system's window were doing goes into the
+        // log beside it: pens.rs, at_turn)
+        (*w, *h) = with(|s| {
+            let was = s.screen.rotation();
+            let size = s.screen.set_rotation(quarter_turns);
+            if s.screen.rotation() != was {
+                s.pens.at_turn(s.screen.rotation());
+            }
+            size
+        });
     }
     fn display_set_invert(&self, on: bool) {
         with(|s| s.screen.set_invert(on));

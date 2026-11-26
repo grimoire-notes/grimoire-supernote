@@ -164,7 +164,15 @@ class ShellActivity : Activity(), Core.Listener {
     private val systemBars = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (!core.running) return
-            val show = intent.getBooleanExtra("show", true)
+            // Only a boolean "show" that says true is "shows". A word without it is not heard, and
+            // one under another type reads as "gone" (which does nothing while nothing covers):
+            // read as "shows", a "gone" sent that way would cover the app until the next pause.
+            // (Today's firmware puts a boolean: services.jar's sender does.)
+            if (!intent.hasExtra("show")) {
+                lifeNote("shell: the system's side bar or status bar said something without its \"show\"; not heard")
+                return
+            }
+            val show = intent.getBooleanExtra("show", false)
             val from = intent.getStringExtra("from")?.let { ", from $it" } ?: ""
             lifeNote("shell: the system's side bar or status bar ${if (show) "shows" else "is gone"} (its own word$from)")
             if (show) {

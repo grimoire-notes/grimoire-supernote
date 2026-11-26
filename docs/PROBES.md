@@ -112,8 +112,16 @@ Display
   window is added, false as it is removed), which the system's notes app and keyboard receive.
   The side menu's window (type 2002) takes the app's focus and gives it back when it closes, as
   the toolbar does (Grimoire's "window focus false/true" lines against the system's show and
-  hide, 2026-11-26). The full refresh (the launcher's `refreshScreen`) adds no window, so it
-  takes no focus and nothing an app is told marks it (the system's log, 2026-11-25).
+  hide, 2026-11-26). The full refresh (the launcher's `refreshScreen`) adds no window and takes
+  no focus. It does send a broadcast: the system's log shows `GestureService.refreshScreen`
+  calling `sendBroadcast` at each of the six refreshes it holds (2026-11-13 to 25). Its action is
+  not known: it is in neither the framework's nor `services.jar`'s strings, the system's keyboard
+  (which logs every broadcast it gets) logs none at those moments, and no copy of the launcher
+  has been read. The system's notes app was in front for the three of 2026-11-25, and its page
+  loader ran within 5 to 7 ms of each; the last is logged in full (it loads its main layer,
+  redraws its page view and syncs its pen service's background buffer). Whether it answers the
+  broadcast or the refresh itself, the log does not say. Until the action is known and heard,
+  Grimoire learns nothing of the full refresh and keeps its record of the panel through it.
 - The framework's two lists of mode names (`EPD_*` and `EINK_SHOW_MODE_*`) both call 2 the full
   gray update and 7 a partial or automatic one. A region update in mode 2 is accepted and does
   not flash (build 0.7): the picture stays as a mode 7 update leaves it. Those names do not
