@@ -216,6 +216,9 @@ impl Platform for Tablet {
     }
     fn input_poll(&self, ev: &mut InEvent, timeout_ms: i32) -> i32 {
         let (got, flash, fd) = with(|s| {
+            // What the work pump read during long work goes to the display half first: a large
+            // fast frame still owed is not asked for again from planes the system has drawn on.
+            panel_news(s);
             if !s.pens.away {
                 s.screen.settle_owed();
             }

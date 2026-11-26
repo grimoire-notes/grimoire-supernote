@@ -223,6 +223,7 @@ pub struct Planes {
 
 impl Planes {
     pub fn open(firmware: &str) -> Result<Planes, String> {
+        // (checked before the node is opened, so a bad name opens nothing; open_on makes it again)
         CString::new(firmware).map_err(|_| "firmware name holds a NUL".to_string())?;
         let mut driver = fe_driver { ctx: std::ptr::null_mut(), query: None, map: None, unmap: None, update: None, close: None };
         // SAFETY: fe_driver_open_ebc fills the struct we own, or returns a negative errno and leaves it.
