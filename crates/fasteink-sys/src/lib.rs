@@ -223,17 +223,30 @@ pub struct Planes {
 
 impl Planes {
     pub fn open(firmware: &str) -> Result<Planes, String> {
-        let build = CString::new(firmware).map_err(|_| "firmware name holds a NUL".to_string())?;
+        CString::new(firmware).map_err(|_| "firmware name holds a NUL".to_string())?;
         let mut driver = fe_driver { ctx: std::ptr::null_mut(), query: None, map: None, unmap: None, update: None, close: None };
         // SAFETY: fe_driver_open_ebc fills the struct we own, or returns a negative errno and leaves it.
         let opened = unsafe { fe_driver_open_ebc(&mut driver) };
         if opened != 0 {
             return Err(format!("open the display node: {}", std::io::Error::from_raw_os_error(-opened)));
         }
+        Planes::open_on(driver, firmware)
+    }
+
+    /// `open` on a driver of the caller's: the display node's own (`open`), or a stand-in that a
+    /// test keeps in memory. The planes take the driver over and close it, also when they fail.
+    pub fn open_on(driver: fe_driver, firmware: &str) -> Result<Planes, String> {
         let close = |driver: &fe_driver| {
             if let Some(close) = driver.close {
-                // SAFETY: the driver was opened above and is closed once, on this failure.
+                // SAFETY: the driver is ours, and is closed once, on this failure.
                 unsafe { close(driver.ctx) };
+            }
+        };
+        let build = match CString::new(firmware) {
+            Ok(build) => build,
+            Err(_) => {
+                close(&driver);
+                return Err("firmware name holds a NUL".into());
             }
         };
         let mut caps = fe_caps { width: 0, height: 0, binary_plane: -1 };

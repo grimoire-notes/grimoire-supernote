@@ -177,6 +177,12 @@ impl Platform for Tablet {
         with(|s| s.screen.broken())
     }
     fn display_wait(&self) {}
+    // A large fast frame may still be on its way to the panel (screen.rs, fast_busy): the core's
+    // whole-screen previews wait for it. (display_last_fast_waiting stays the trait's false: its
+    // one use, the fast stroke trail's pace, is as it was checked on the tablet.)
+    fn display_fast_busy(&self) -> bool {
+        with(|s| !s.pens.away && s.screen.fast_busy())
+    }
     fn display_close(&self) {
         with(|s| s.screen.close());
     }
