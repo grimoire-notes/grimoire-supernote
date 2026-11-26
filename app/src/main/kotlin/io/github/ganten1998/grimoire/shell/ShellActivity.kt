@@ -127,6 +127,8 @@ class ShellActivity : Activity(), Core.Listener {
 
     override fun onResume() {
         super.onResume()
+        // The core is judged by its heartbeat while the app is in front, from a fresh wait.
+        core.judging = true
         if (!Environment.isExternalStorageManager()) { askForFiles(); return }
         if (!started && !notes.getBoolean(NOTE_ERASER, false)) { eraserNote(); return }
         clearNotice()
@@ -175,6 +177,8 @@ class ShellActivity : Activity(), Core.Listener {
     }
 
     override fun onPause() {
+        // (away, the core may not be let run, and nobody waits on it)
+        core.judging = false
         watchTurn(false)
         screen.removeCallbacks(flash)
         // What the system shows first at the wake is this layer as it is now: the core's picture
@@ -183,6 +187,9 @@ class ShellActivity : Activity(), Core.Listener {
         syncLayer()
         lifeNote("shell: pause")
         if (core.running) { wire.life(Wire.LIFE_PAUSE); core.send(wire) }
+        // A sleep, Home or another app: the moment USB or the tablet's own file manager may look at
+        // the notebooks' folder, so its copy of the log is brought up to date.
+        core.publish(root)
         super.onPause()
     }
 
@@ -211,6 +218,8 @@ class ShellActivity : Activity(), Core.Listener {
         Log.i(Core.TAG, "view ${w}x$h at (${at[0]},${at[1]}) of a ${real.x}x${real.y} screen, ${metrics.densityDpi} dpi")
         started = core.start(at[0], at[1], w, h, metrics.densityDpi, root, screenFile)
         if (!started) { say("Grimoire's program could not be started.", "Try again") ; return }
+        // (the run before this one, as its log was when it ended or the app was killed under it)
+        core.publish(root)
         try { registerReceiver(battery, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) } catch (_: Throwable) { }
     }
 
@@ -288,6 +297,8 @@ class ShellActivity : Activity(), Core.Listener {
     override fun onExit(status: Int) {
         started = false
         screen.removeCallbacks(flash)
+        // (a crash's last lines too, where the notice's "see grimoire.log" can be followed)
+        core.publish(root)
         if (status == 0) { finish(); return }
         val tail = try { core.logFile.readLines().takeLast(12).joinToString("\n") } catch (_: Throwable) { "" }
         say("Grimoire stopped (status $status).\n\n$tail", "Start again")
@@ -409,6 +420,15 @@ class ShellActivity : Activity(), Core.Listener {
         }
         for (id in InputDevice.getDeviceIds()) announce(InputDevice.getDevice(id))
     }
+
+    /**
+     * The system's back, if the tablet ever sends one (its side strip's menu, a gesture): nothing.
+     * The core has no system back (a Kindle has none), so left to the system it would close Grimoire
+     * outright, out of any sheet and past its own "Exit Grimoire?". Home still leaves, as a pause,
+     * and Grimoire's own Exit quits.
+     */
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun onBackPressed() { }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (core.running && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
