@@ -15,6 +15,7 @@ use grimoire::platform::Platform;
 use grimoire::prelude::*;
 use std::cell::RefCell;
 use std::io::Write;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::Relaxed};
 
 /// What the shell tells the program at its start.
 #[derive(Clone, Debug, Default)]
@@ -86,6 +87,9 @@ pub fn configure(c: Config) {
         s.pens.h = c.h.max(1) as f32;
         s.output_fd = c.output_fd;
     });
+    OUT_FD.store(c.output_fd, Relaxed);
+    // SAFETY: getpid has no preconditions.
+    BEAT_PID.store(unsafe { libc::getpid() }, Relaxed);
 }
 
 /// A word to the shell: one line on the output descriptor, "@" first so nothing else that might
@@ -99,15 +103,60 @@ fn say(fd: i32, line: &str) {
     unsafe { libc::write(fd, text.as_ptr() as *const libc::c_void, text.len()) };
 }
 
+/// The heartbeat: the word "beat" to the shell at most this often (ms), from the main loop's every
+/// round (input_poll), so the shell's watchdog can tell a hung core from a busy one. The Kindle's
+/// launcher does the same with the file the core's main loop writes every 2 s (mainloop.rs,
+/// heartbeat), which the core builds for the Kindle only.
+const BEAT_EVERY_MS: u32 = 2000;
+/// Long work beats from the work pump too, for up to this long after the main loop last went round
+/// (the Kindle's pump_beat, mainloop.rs): a page that takes long to draw is not a hang, while a loop
+/// that never comes back to the poll still is.
+const BEAT_PUMP_MS: u32 = 120_000;
+
+// When the main loop last polled and when the last beat went out (now_ms, 0 for never; both kept
+// odd so a time is never 0), where the words go, and the one process that beats. Statics, not the
+// State: the pump beats while a platform call holds the State's borrow.
+static LOOP_MS: AtomicU32 = AtomicU32::new(0);
+static BEAT_MS: AtomicU32 = AtomicU32::new(0);
+static OUT_FD: AtomicI32 = AtomicI32::new(-1);
+static BEAT_PID: AtomicI32 = AtomicI32::new(0);
+
+/// A beat, if one is due: from the pump only while the main loop went round lately. Never from a
+/// forked child (a child's descriptor of that number is a file of its own, if any): the core's pump
+/// runs only in the process that set it (util.rs, work_pump), and the pid is checked here as well.
+fn beat(from_pump: bool) {
+    beat_at(now_ms(), from_pump);
+}
+
+fn beat_at(now: u32, from_pump: bool) {
+    let last = BEAT_MS.load(Relaxed);
+    if last != 0 && now.wrapping_sub(last) <= BEAT_EVERY_MS {
+        return;
+    }
+    if from_pump {
+        let looped = LOOP_MS.load(Relaxed);
+        if looped == 0 || now.wrapping_sub(looped) >= BEAT_PUMP_MS {
+            return;
+        }
+    }
+    // SAFETY: getpid has no preconditions.
+    if unsafe { libc::getpid() } != BEAT_PID.load(Relaxed) {
+        return;
+    }
+    BEAT_MS.store(now | 1, Relaxed);
+    say(OUT_FD.load(Relaxed), "beat");
+}
+
 /// The work pump (util.rs): the core calls it in the middle of long work, so the shell's pipe is
 /// read even while a page is drawn. A borrow already held (the pump reached from inside a platform
-/// call) means that call is reading anyway.
+/// call) means that call is reading anyway. The heartbeat goes on either way: that work is moving.
 fn pump() {
     STATE.with(|s| {
         if let Ok(mut s) = s.try_borrow_mut() {
             s.pens.read();
         }
     });
+    beat(true);
 }
 
 /// The tablet. A unit type: its state is the main thread's (`configure`).
@@ -209,6 +258,9 @@ impl Platform for Tablet {
         }
     }
     fn input_poll(&self, ev: &mut InEvent, timeout_ms: i32) -> i32 {
+        // Only the main loop polls (mainloop.rs): this is its round, for the heartbeat.
+        LOOP_MS.store(now_ms() | 1, Relaxed);
+        beat(false);
         let (got, flash, fd) = with(|s| {
             if !s.pens.away {
                 s.screen.settle_owed();
@@ -329,8 +381,12 @@ impl Platform for Tablet {
     fn sys_powerd_state(&self, _out: &mut String, _cap: usize) -> i32 {
         -1
     }
+    // The system owns the panel and input while the app is paused (its own sleep picture, another
+    // app) and gives them back at the resume: there is nothing to hand over or take back, so both
+    // ways succeed. (Sleep screen "the Supernote's own screensaver" then draws nothing at the sleep
+    // and goes on at the wake, where a refusal made the core leave at every pause.)
     fn sys_kindle_ui(&self, _run: bool) -> bool {
-        false
+        true
     }
     // "Sleep after: never": the system sleeps by its own clock, and the shell can ask it not to
     // while the app is in front. (Sending the tablet to sleep is not an app's to do: sys_request_sleep.)
@@ -360,4 +416,78 @@ impl Platform for Tablet {
 /// Flushes what the process wrote to its standard error (the core's log lines), before it leaves.
 pub fn flush_log() {
     let _ = std::io::stderr().flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What came out of the pipe's read end since the last look.
+    fn drain(fd: i32) -> String {
+        let mut buf = [0u8; 256];
+        // SAFETY: a read into a buffer we own, on a non-blocking pipe this test made.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        String::from_utf8_lossy(&buf[..n.max(0) as usize]).into_owned()
+    }
+
+    #[test]
+    fn the_beat_goes_out_every_two_seconds_and_from_the_pump_only_after_a_recent_round() {
+        let mut fds = [0; 2];
+        // SAFETY: pipe fills the two descriptors; fcntl sets the read end non-blocking.
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            libc::fcntl(fds[0], libc::F_SETFL, libc::fcntl(fds[0], libc::F_GETFL) | libc::O_NONBLOCK);
+        }
+        OUT_FD.store(fds[1], Relaxed);
+        // SAFETY: getpid has no preconditions.
+        let pid = unsafe { libc::getpid() };
+        BEAT_PID.store(pid, Relaxed);
+        LOOP_MS.store(0, Relaxed);
+        BEAT_MS.store(0, Relaxed);
+        let t = 1_000_001u32;
+        // Before the main loop has gone round, the pump does not beat; the loop's first round does.
+        beat_at(t, true);
+        assert_eq!(drain(fds[0]), "");
+        LOOP_MS.store(t, Relaxed);
+        beat_at(t, false);
+        assert_eq!(drain(fds[0]), "@beat\n");
+        // At most one every 2 s, from either side.
+        beat_at(t + 500, false);
+        beat_at(t + 2000, true);
+        assert_eq!(drain(fds[0]), "");
+        beat_at(t + 2001, true);
+        assert_eq!(drain(fds[0]), "@beat\n");
+        // Long work keeps beating for up to 120 s after the loop's last round, then stops; the loop's
+        // own round still beats.
+        beat_at(t + 119_999, true);
+        assert_eq!(drain(fds[0]), "@beat\n");
+        beat_at(t + 125_000, true);
+        assert_eq!(drain(fds[0]), "");
+        beat_at(t + 125_000, false);
+        assert_eq!(drain(fds[0]), "@beat\n");
+        // Another process (a forked child) never beats, whatever is due.
+        BEAT_PID.store(pid.wrapping_add(1), Relaxed);
+        beat_at(t + 200_000, false);
+        assert_eq!(drain(fds[0]), "");
+        // The clock's wrap is no gap.
+        BEAT_PID.store(pid, Relaxed);
+        BEAT_MS.store(u32::MAX - 999, Relaxed);
+        beat_at(500, false);
+        assert_eq!(drain(fds[0]), "");
+        beat_at(1100, false);
+        assert_eq!(drain(fds[0]), "@beat\n");
+        OUT_FD.store(-1, Relaxed);
+        // SAFETY: closing the two descriptors this test opened.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
+    #[test]
+    fn handing_the_panel_to_the_system_and_back_always_succeeds() {
+        // Sleep screen mode 2 (the system's own sleep picture) must not make the core leave (G04).
+        assert!(TABLET.sys_kindle_ui(true));
+        assert!(TABLET.sys_kindle_ui(false));
+    }
 }
