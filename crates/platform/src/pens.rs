@@ -2,7 +2,8 @@
 //!
 //! The shell forwards what the system gives it, every pen sample with its own time. Here each
 //! becomes an InEvent in screen pixels, as the core's other platforms make them from their own
-//! devices. The pen is complete (contact, hover, pressure, tilt, eraser end, two buttons). Touch
+//! devices. The pen is complete (contact, hover, pressure, tilt, eraser end, two buttons). The
+//! tip's pressure is given as the Kindle's pen reads the same hand (pressure_fit). Touch
 //! goes through the core's own recognizer (touchgest.rs), as on its other devices: each touch
 //! record is a frame of the contacts down, and the recognizer answers with the one-finger stream,
 //! the two-finger sessions (pinch, pan) and the gestures (two fingers down opens the Graph).
@@ -125,6 +126,57 @@ impl Default for Pens {
             batch_hook: None,
         }
     }
+}
+
+/// The owner's median raw pressure on this tablet: ink1's pen log over 219 strokes of his own
+/// writing (2026-11-26 08:14, every tool but the eraser end, which the log leaves out):
+/// p10 0.127, p25 0.163, p50 0.211, p75 0.249, p90 0.284, max 0.538.
+const FIT_FROM_P50: f64 = 0.211;
+/// His median raw pressure on the Kindle Scribe, from his backup of 2026-11-11 (his own notebooks,
+/// 144 pages; no guests' pages). Each page's own percentiles are taken, as one sitting is what
+/// the tablet's log measures, and their median over the pages: pencil (21 pages) p10 0.247, p25
+/// 0.441, p50 0.602, p75 0.692, p90 0.748; ballpoint (59 pages) 0.198, 0.376, 0.523, 0.646, 0.732.
+/// The target is the mean of his two most used tools: 0.223, 0.409, 0.5625, 0.669, 0.740.
+const FIT_TO_P50: f64 = 0.5625;
+/// How much the curve spreads his range, as a slope in log-odds about the median: the value that
+/// best fits p10, p25, p75 and p90 onto the target (least squares on the pressures; 2.2 to 2.3
+/// all fit within 0.001 of the best).
+const FIT_SPREAD: f64 = 2.25;
+
+/// The tip's raw pressure (0..1, from the wire) as the Kindle's pen would read the same hand:
+/// what the core's tools were tuned on, and how the Kindle gives them its own raw pressure
+/// (input_evdev.rs, ABS_PRESSURE / 4095; brush.rs takes it as it comes). He writes at about 0.37
+/// times the Kindle's pressure here, so with no fit his pencil drew 61% of the Kindle's ink for the
+/// same writing (his 1945 Kindle pencil strokes drawn again by the core's brush at this tablet's
+/// pressure and lean, today's pencil defaults); with it, 99%.
+///
+/// A straight line in log-odds, with logit x = ln(x / (1 - x)):
+///   logit f(q) = logit(FIT_TO_P50) + FIT_SPREAD * (logit q - logit(FIT_FROM_P50))
+/// So 0 stays 0 and 1 stays 1, it is smooth, and it rises everywhere between. His median here
+/// becomes the Kindle's, and his p10 to p90 come out 0.246, 0.386, 0.562, 0.676, 0.757 (the
+/// target above within 0.03; his Kindle pencil pooled over all pages, 0.211 to 0.800, within 0.05).
+/// His hardest press, 0.538, comes out 0.972: below 1, and a harder press still adds (slope 0.25
+/// there; the Kindle's own per-page p99: pencil 0.84, ballpoint 0.86). The lightest touches stay
+/// light: 0.05 gives 0.03. (A one-parameter 1 - (1 - q)^n through the median squeezes his range:
+/// p10 0.38, p90 0.69. Pen feel's "Pressure full at 0.40" is near this curve at his median, 0.53
+/// against 0.56, but for one tool, and it cuts off at 0.40.)
+///
+/// The lean needs no fit: both devices give degrees (the Kindle's digitizer -9000..9000 in
+/// hundredths, input_evdev.rs tilt_deg; this one's in Android's tilt axes, ScreenView.kt), and
+/// both p10s agree (29.9 here; 28.4 to 30.6 there). His p50 and p90 are lower here (35.5 and 40.4
+/// against about 40 and 44 to 47), which makes the pencil narrower and darker (brush.rs,
+/// tilt_size and tilt_opacity), not lighter.
+pub(crate) fn pressure_fit(q: f32) -> f32 {
+    // (NaN, and anything at or below 0, is no pressure; 1 and above is full)
+    if q.is_nan() || q <= 0.0 {
+        return 0.0;
+    }
+    if q >= 1.0 {
+        return 1.0;
+    }
+    let logit = |x: f64| (x / (1.0 - x)).ln();
+    let l = logit(FIT_TO_P50) + FIT_SPREAD * (logit(q as f64) - logit(FIT_FROM_P50));
+    (1.0 / (1.0 + (-l).exp())) as f32
 }
 
 /// The system's nanoseconds as the core's two clocks for a sample: milliseconds and microseconds
@@ -408,7 +460,14 @@ impl Pens {
             _ => InType::PenLeave,
         };
         let mut e = self.event(type_, p.x, p.y, p.t_ns);
-        e.pressure = if matches!(type_, InType::PenDown | InType::PenMove) { p.pressure.clamp(0.0, 1.0) } else { 0.0 };
+        // Pressure only while touching: the tip's as the Kindle's pen reads the same hand
+        // (pressure_fit); the eraser end's as it comes (the fit is of his writing: the log leaves
+        // the eraser end out).
+        e.pressure = match type_ {
+            InType::PenDown | InType::PenMove if p.tool == wire::TOOL_ERASER => p.pressure.clamp(0.0, 1.0),
+            InType::PenDown | InType::PenMove => pressure_fit(p.pressure),
+            _ => 0.0,
+        };
         // A lean turns like a step on the screen does (the core's calib_tilt).
         (e.tilt_x, e.tilt_y) = match self.rot & 3 {
             1 => (-p.tilt_y, p.tilt_x),
@@ -649,6 +708,40 @@ mod tests {
     }
 
     #[test]
+    fn the_pressure_fit_keeps_its_ends_rises_everywhere_and_meets_the_kindles_percentiles() {
+        // the ends, and what is no pressure or more than full
+        assert_eq!((pressure_fit(0.0), pressure_fit(1.0)), (0.0, 1.0));
+        assert_eq!((pressure_fit(-0.1), pressure_fit(f32::NAN), pressure_fit(1.5)), (0.0, 0.0, 1.0));
+        // never down over a fine grid of the whole range, and up at every thousandth of the range
+        // he writes in, without a step (its steepest is about 3.9, near 0.15)
+        let mut last = 0.0f32;
+        for i in 0..=100_000 {
+            let f = pressure_fit(i as f32 / 100_000.0);
+            assert!(f >= last && (0.0..=1.0).contains(&f), "{i}: {f} after {last}");
+            last = f;
+        }
+        for i in 10..=900 {
+            let (a, b) = (pressure_fit((i - 1) as f32 / 1000.0), pressure_fit(i as f32 / 1000.0));
+            assert!(b > a && b - a < 0.005, "{i}: {a} then {b}");
+        }
+        // his p10, p25, p50, p75 and p90 here onto the Kindle's: per sitting, the mean of his pencil
+        // and his ballpoint; and his pencil pooled over all its pages
+        let manta = [0.127, 0.163, 0.211, 0.249, 0.284];
+        let kindle = [0.2225, 0.4085, 0.5625, 0.669, 0.740];
+        let pencil_pooled = [0.211, 0.397, 0.571, 0.701, 0.800];
+        for i in 0..5 {
+            let f = pressure_fit(manta[i]);
+            assert!((f - kindle[i]).abs() < 0.03, "{}: {f}, the Kindle's {}", manta[i], kindle[i]);
+            assert!((f - pencil_pooled[i]).abs() < 0.05, "{}: {f}, his Kindle pencil's {}", manta[i], pencil_pooled[i]);
+        }
+        assert!((pressure_fit(0.211) - 0.5625).abs() < 0.001, "the median onto the median");
+        // his hardest press is not full, and a harder one still adds; the lightest touches stay light
+        let top = pressure_fit(0.538);
+        assert!(top < 0.98 && top - pressure_fit(0.45) > 0.02, "{top}");
+        assert!(pressure_fit(0.05) < 0.05);
+    }
+
+    #[test]
     fn a_tip_coming_down_is_told_once_with_how_long_the_pen_was_near() {
         let (r, w) = pipe();
         let mut p = Pens { fd: r, w: 1920.0, h: 2560.0, ..Pens::default() };
@@ -702,8 +795,11 @@ mod tests {
             InType::PenHover, InType::PenDown, InType::PenButton, InType::PenMove, InType::PenUp,
             InType::PenButton, InType::PenDown, InType::PenLeave,
         ]);
-        // pressure only while the tip is down; positions and the normalized ones
-        assert_eq!((ev[0].pressure, ev[1].pressure, ev[4].pressure), (0.0, 0.25, 0.0));
+        // pressure only while touching, the tip's fitted to the Kindle's and the eraser end's as it
+        // came; positions and the normalized ones
+        assert_eq!((ev[0].pressure, ev[1].pressure, ev[3].pressure, ev[4].pressure), (0.0, pressure_fit(0.25), pressure_fit(0.25), 0.0));
+        assert!((ev[1].pressure - 0.679).abs() < 0.001, "{}", ev[1].pressure);
+        assert_eq!((ev[6].pressure, ev[7].pressure), (0.25, 0.0));
         assert_eq!((ev[3].x, ev[3].nx, ev[3].ny), (960.0, 0.5, 0.5));
         assert_eq!((ev[3].tilt_x, ev[3].tilt_y), (10.0, -5.0));
         // the button's event comes first, with the new state, and the samples after it carry it
@@ -938,7 +1034,7 @@ mod tests {
         assert_eq!(p.stats.line_due(quiet), None, "not a pause yet");
         assert_eq!(
             p.stats.line_due(quiet.wrapping_add(crate::penstats::STATS_PAUSE_MS)).as_deref(),
-            Some("pen: 20 strokes, 100 samples, pressure p10 0.100 p25 0.250 p50 0.500 p75 0.750 p90 0.900 max 1.000 (raw), tilt p10 4.5 p50 24.5 p90 44.5 deg; settle p50 190 ms after the pen lifted; 4 strokes of the eraser end left out")
+            Some("pen: 20 strokes, 100 samples, pressure p10 0.100 p25 0.250 p50 0.500 p75 0.750 p90 0.900 max 1.000 (raw), p10 0.151 p50 0.962 p90 1.000 (fitted to the Kindle's), tilt p10 4.5 p50 24.5 p90 44.5 deg; settle p50 190 ms after the pen lifted; 4 strokes of the eraser end left out")
         );
         // SAFETY: closing the two descriptors this test made.
         unsafe { libc::close(r); libc::close(w); }
