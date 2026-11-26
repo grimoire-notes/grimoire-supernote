@@ -254,6 +254,12 @@ impl Platform for Tablet {
         with(|s| s.screen.broken())
     }
     fn display_wait(&self) {}
+    // A large fast frame may still be on its way to the panel (screen.rs, fast_busy): the core's
+    // whole-screen previews wait for it. (display_last_fast_waiting stays the trait's false: its
+    // one use, the fast stroke trail's pace, is as it was checked on the tablet.)
+    fn display_fast_busy(&self) -> bool {
+        with(|s| !s.pens.away && s.screen.fast_busy())
+    }
     fn display_close(&self) {
         with(|s| s.screen.close());
     }
@@ -291,6 +297,9 @@ impl Platform for Tablet {
         LOOP_MS.store(now as u64, Relaxed);
         beat_at(now, false);
         let (got, flash, fd) = with(|s| {
+            // What the work pump read during long work goes to the display half first: a large
+            // fast frame still owed is not asked for again from planes the system has drawn on.
+            panel_news(s);
             if !s.pens.away {
                 s.screen.settle_owed();
             }

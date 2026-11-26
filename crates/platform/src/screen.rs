@@ -6,7 +6,7 @@
 //! | the core asks | the panel gets |
 //! |---|---|
 //! | Fast (live ink) | a fast binary update: the rect in black and white dots (an ordered dither) |
-//! | Ui | a gray update of the rect; a flash after it when it is half the panel or more (note 5) |
+//! | Ui | a gray update of the rect; a flash after it when it is half the panel or more, unless nobody asked for it (note 5) |
 //! | Clean | a gray update of the rect, then a flash (note 5) |
 //! | Full | a gray update of the whole screen, then a flash (note 5) |
 //!
@@ -78,7 +78,18 @@
 //! the pen's and does not go through the vendored core's session: its three passes over the pixels
 //! (a check, a copy, a copy for its own record) took 80 to 110 ms a frame on the owner's tablet.
 //! `fast_row` makes the plane's bytes in the one pass the frame needs anyway, and the request goes
-//! out through the same driver call, in the fast kind's mode and flags.
+//! out through the same driver call, in the fast kind's mode and flags. Such a frame keeps the panel
+//! busy for a while, and the driver says nothing when it is done: for LARGE_FRAME_MS from when the
+//! core began making one the driver took (frame start to frame start, as the core paces its own
+//! previews), and while one it refused is still owed (OWED_BUSY_MS at most), `fast_busy` says so
+//! to the core, whose next whole-screen preview (a pinch's, a pen-button zoom's) then waits instead
+//! of queueing behind it. One the driver's queue refused is asked for again at the next round of
+//! the loop (`settle_owed`): its bytes are still in the plane. A gray update over fast damage still
+//! owed replaces it (note 1), so that damage is not owed any more: before, it stayed owed, and the
+//! next stroke's first update grew to the whole screen in dots. A gray update that only meets a
+//! large frame still owed would be painted over by the frame's older bytes if the plane were asked
+//! for again: that frame goes out the gray way instead, from the shared screen, as it does once
+//! the system may have drawn, or the driver refused it for OWED_BUSY_MS.
 //!
 //! Without the driver (an unknown layout, a firmware that refuses): the shell draws. Either way
 //! each present copies its rect into the screen both processes share (except while the panel is
@@ -181,8 +192,27 @@ pub(crate) struct Screen {
     pen_mode: bool,
     /// fast binary damage the driver's queue did not take yet
     owed_fast: Rect,
+    /// that damage is a large fast frame, already in the plane: `settle_owed` asks for it again
+    owed_direct: bool,
+    /// when the driver's queue first refused that frame (now_ms): `fast_busy` counts it for
+    /// OWED_BUSY_MS at most, and then it goes the gray way
+    owed_direct_at: u32,
     /// gray damage the driver's queue did not take, however long this side waited
     owed_gray: Rect,
+    /// when the large fast frame the driver last took began (now_ms, `large_began`), 0 for never:
+    /// `fast_busy`
+    large_at: u32,
+    /// when `fast_busy` last told the core that the panel was free (now_ms), 0 for not since the
+    /// last large frame: the core asks just before it makes a paced frame
+    free_told_at: u32,
+    /// how many times a large fast frame found the driver's queue full, and how many of those went
+    /// the gray way after OWED_BUSY_MS of it
+    direct_busy: u32,
+    direct_gray: u32,
+    /// the next present is a refresh nobody asked for (the core's display_unasked: a part of the
+    /// screen that fills in by itself), so no flash of this side's own follows it for its size.
+    /// Every present takes it.
+    pub unasked: bool,
     presents: u32,
     failed: u32,
     /// where the gray session's record of what it sent cannot be trusted: the fast session or the
@@ -349,6 +379,33 @@ fn fast_row(px: &[u8], mut from: isize, step: isize, invert: bool, x: i32, y: i3
 
 /// From this share of the panel on, a fast update is written by `fast_row` (the module's notes).
 const DIRECT_FROM: i64 = 8;
+/// The fast kind's driver mode and flags, which a large fast frame is asked for in.
+const DIRECT_MODE: u8 = 9;
+const DIRECT_FLAGS: u8 = 1;
+/// How long a large fast frame the driver took keeps the panel busy (ms; `fast_busy`), counted
+/// from when the core began making it: frame start to frame start, as the core paces its previews
+/// itself (its PINCH_STEP_MS). The driver says nothing when an update is done, so this is a guess:
+/// the 180 ms the previews were paced at in the build checked on the tablet (core 6001f239, where
+/// one came every 180 ms, or every time it took to make and write one when that was longer), to
+/// be set from a measurement of the fast mode's whole-panel time.
+const LARGE_FRAME_MS: u32 = 180;
+/// The core's last "free" from `fast_busy` is taken for the start of the large frame that follows
+/// it when it is no older than this (ms); else the frame's present is its start. (No preview takes
+/// that long to make: an older answer was to some other question.)
+const FRAME_MADE_WITHIN_MS: u32 = 1000;
+/// A large fast frame the driver's queue keeps refusing is counted busy for this long at most
+/// (ms); then it goes the gray way, and the core's paced gestures go on. (The core's own devices
+/// bound their wait too: the fast waveform's end, or a 300 ms guess when no word of it comes.)
+const OWED_BUSY_MS: u32 = 2 * LARGE_FRAME_MS;
+
+/// Whether a flash follows a gray update that went out (the module's notes, 5): after a Full and
+/// a Clean always; after any other that changed half the panel or more (`half`), unless nobody
+/// asked for it (`unasked`: previews filling in, a widget's timed redraw), which the core's own
+/// devices show without a flash, and whose traces its next cleaning Full takes, as there. Never
+/// after a fast update (`fast`). The wake's flash is decided apart (`settled`).
+fn flash_follows(fast: bool, half: bool, mode: RefreshMode, unasked: bool) -> bool {
+    !fast && (matches!(mode, RefreshMode::Full | RefreshMode::Clean) || (half && !unasked))
+}
 
 impl Screen {
     pub(crate) fn open(&mut self, w: &mut i32, h: &mut i32, dpi: &mut f32) -> i32 {
@@ -409,7 +466,10 @@ impl Screen {
         self.open = true;
         self.rot = 0;
         self.owed_fast = RECT_EMPTY;
+        self.owed_direct = false;
         self.owed_gray = RECT_EMPTY;
+        self.large_at = 0;
+        self.free_told_at = 0;
         // (the sessions were seeded with white; the panel shows whatever was there)
         self.gray_stale = Rect { x: 0, y: 0, w: self.w, h: self.h };
         *w = self.w;
@@ -465,10 +525,26 @@ impl Screen {
     /// gray updates are forced, whatever the gray session remembers sending.
     pub(crate) fn stale_all(&mut self) {
         self.gray_stale = Rect { x: 0, y: 0, w: self.w, h: self.h };
+        // The system writes the driver's planes too: a large fast frame still owed is no longer
+        // what its plane holds.
+        self.owed_direct_to_gray();
+    }
+    /// The large fast frame still owed is not asked for again from the plane: it goes out the gray
+    /// way, from the shared screen, which holds the newest picture (fast frames' included). (Without
+    /// that screen an owed gray is let go, as any is.)
+    fn owed_direct_to_gray(&mut self) {
+        if std::mem::take(&mut self.owed_direct) {
+            self.owed_gray = rect_union(self.owed_gray, std::mem::replace(&mut self.owed_fast, RECT_EMPTY));
+        }
     }
 
     /// The panel is the app's again after a sleep (or another app in front): the module's notes, 8.
     pub(crate) fn woke(&mut self) {
+        // The core draws its whole picture again now: fast damage owed from before goes neither
+        // from the plane (the system's meanwhile) nor the gray way, to meet that picture on its way
+        // (notes 6 and 8). (A pause and the resume read in one go never call `slept`.)
+        self.owed_fast = RECT_EMPTY;
+        self.owed_direct = false;
         if self.open && self.gray.is_some() {
             self.waking.begin();
             self.woke_at = now_ms();
@@ -478,8 +554,11 @@ impl Screen {
     pub(crate) fn slept(&mut self) {
         self.waking.end();
         self.strokes_told();
-        // (the whole picture is drawn again at the wake, the keep-awake's two pixels with it)
+        // (the whole picture is drawn again at the wake, the keep-awake's two pixels with it, and
+        // whatever fast damage is owed: the planes are the system's meanwhile)
         self.warm_flipped = None;
+        self.owed_fast = RECT_EMPTY;
+        self.owed_direct = false;
     }
     /// True from a wake until the core's two whole pictures are out (or the wake is long past).
     pub(crate) fn waking(&mut self) -> bool {
@@ -500,6 +579,76 @@ impl Screen {
         }
         self.last_update = now;
         self.last_kind = kind;
+    }
+    /// The driver took a large fast frame just now, which began at `began` (now_ms, never ahead of
+    /// the clock: `fast_busy` subtracts). A "free" told before it is used up.
+    fn took_large(&mut self, began: u32) {
+        self.took_update(KIND_LARGE);
+        self.large_at = began.max(1);
+        self.free_told_at = 0;
+    }
+    /// When the large fast frame whose present began at `present_at` (now_ms) began: the core's
+    /// last "free" from `fast_busy`, when there was one since the frame before and not long ago,
+    /// since the core asks just before it makes a paced frame (a preview, a drag's show); else the
+    /// present. Its making (the compose) and its writing are then inside LARGE_FRAME_MS, as they
+    /// were inside the core's own pace in the build checked on the tablet.
+    fn large_began(&self, present_at: u32) -> u32 {
+        let told = self.free_told_at;
+        if told != 0 && present_at.wrapping_sub(told) <= FRAME_MADE_WITHIN_MS {
+            told
+        } else {
+            present_at
+        }
+    }
+    /// The core's display_fast_busy: a large fast frame may still be on its way to the panel (the
+    /// module's notes), so a whole-screen preview waits rather than queue behind it. True while
+    /// one the driver's queue refused is owed (for OWED_BUSY_MS at most), and for LARGE_FRAME_MS
+    /// from when the last one the driver took began. The pen's small updates and the keep-awake
+    /// never count: the keyboard's repeat and the lasso's and widgets' strips keep the pace they
+    /// were checked at on the tablet. A "free" is written down: the core asks just before it makes
+    /// a paced frame, so that is when the next one begins (`large_began`).
+    pub(crate) fn fast_busy(&mut self) -> bool {
+        if !self.driver() {
+            return false;
+        }
+        let now = now_ms();
+        let owed = self.owed_direct && now.wrapping_sub(self.owed_direct_at) < OWED_BUSY_MS;
+        let recent = self.large_at != 0 && now.wrapping_sub(self.large_at) < LARGE_FRAME_MS;
+        if owed || recent {
+            return true;
+        }
+        self.free_told_at = now.max(1);
+        false
+    }
+    /// A gray update over r went out, or is owed and goes out from the shared screen (the newest
+    /// picture): it replaced what fast damage the driver's queue had not taken inside r (the
+    /// module's notes, 1), which is not owed any more. (Left owed, a large frame's whole screen
+    /// grew the next stroke's first update into a whole screen of dots.) A large frame owed that
+    /// r only meets is not asked for again from the plane, whose bytes where they meet are older
+    /// than r's and would cover them for as long as the gray session takes r for sent: it goes
+    /// the gray way, whole. (Small fast damage that r only meets stays owed: the next fast update
+    /// stages it afresh from the core's screen.)
+    fn gray_covers(&mut self, r: Rect) {
+        if rect_contains_rect(r, self.owed_fast) {
+            self.owed_fast = RECT_EMPTY;
+            self.owed_direct = false;
+        } else if rect_overlaps(r, self.owed_fast) {
+            self.owed_direct_to_gray();
+        }
+    }
+    /// A large fast frame found the driver's queue full (`again`: asked for once more by
+    /// `settle_owed`): counted, and written down now and then.
+    fn direct_refused(&mut self, r: Rect, again: bool) {
+        self.direct_busy += 1;
+        let n = self.direct_busy;
+        if n <= 5 || n.is_multiple_of(100) {
+            qlog_str(&format!(
+                "display: the driver's queue was full{} for a large fast frame of {}x{}, #{n}; it is asked for again at the next round",
+                if again { " again" } else { "" },
+                r.w,
+                r.h
+            ));
+        }
     }
     /// The pen's tip came down after being near for `near_ms`: the first fast updates that follow
     /// are taken down with what the driver had before them (the notes, 7).
@@ -686,11 +835,20 @@ impl Screen {
         }
     }
 
-    /// The gray update the driver's queue refused, again, from the copy both processes share
-    /// (the session's own pixels may have been staged over since). Called at every round of the loop.
+    /// What the driver's queue refused, again: called at every round of the loop.
     pub(crate) fn settle_owed(&mut self) {
+        if !self.open || self.gray.is_none() {
+            return;
+        }
+        self.settle_owed_gray();
+        self.settle_owed_direct();
+    }
+
+    /// The gray update the driver's queue refused, again, from the copy both processes share
+    /// (the session's own pixels may have been staged over since).
+    fn settle_owed_gray(&mut self) {
         let r = self.owed_gray;
-        if rect_is_empty(r) || !self.open || self.gray.is_none() {
+        if rect_is_empty(r) {
             return;
         }
         let w = self.w as usize;
@@ -711,8 +869,66 @@ impl Screen {
             }
         }
         if let Some(gray) = self.gray.as_mut() {
-            if !matches!(gray.present(&self.rgba, r.x, r.y, r.x + r.w, r.y + r.h, true), Ok(Presented::Busy)) {
+            let sent = gray.present(&self.rgba, r.x, r.y, r.x + r.w, r.y + r.h, true);
+            if !matches!(sent, Ok(Presented::Busy)) {
                 self.owed_gray = RECT_EMPTY;
+                if sent.is_ok() {
+                    // (the shared screen holds the newest picture, a fast frame's included)
+                    self.gray_covers(r);
+                }
+            }
+        }
+    }
+
+    /// The large fast frame the driver's queue refused, again: its bytes are still in the plane,
+    /// where `present` wrote them, so only the request goes out (the module's notes).
+    fn settle_owed_direct(&mut self) {
+        let r = self.owed_fast;
+        if !self.owed_direct || rect_is_empty(r) {
+            self.owed_direct = false;
+            return;
+        }
+        let (x, y) = (self.x, self.y);
+        let asked = match self.planes.as_mut() {
+            Some(planes) => {
+                let index = planes.binary_plane;
+                planes.update(r.x + x, r.y + y, r.x + r.w + x, r.y + r.h + y, index, DIRECT_MODE, DIRECT_FLAGS)
+            }
+            None => Err("the planes are closed".to_string()),
+        };
+        match asked {
+            Ok(true) => {
+                self.owed_fast = RECT_EMPTY;
+                self.owed_direct = false;
+                self.presents += 1;
+                // (the panel begins it now, however long ago it was made)
+                self.took_large(now_ms());
+            }
+            Ok(false) => {
+                let owed_ms = now_ms().wrapping_sub(self.owed_direct_at);
+                if owed_ms < OWED_BUSY_MS {
+                    self.direct_refused(r, true);
+                } else {
+                    // Refused for longer than the core is told to wait (`fast_busy`): the gray way
+                    // then, from the shared screen, which has the frame as grays.
+                    self.direct_gray += 1;
+                    let n = self.direct_gray;
+                    if n <= 5 || n.is_multiple_of(100) {
+                        qlog_str(&format!(
+                            "display: the driver's queue refused a large fast frame of {}x{} for {owed_ms} ms; it goes the gray way, #{n}",
+                            r.w, r.h
+                        ));
+                    }
+                    self.owed_direct_to_gray();
+                }
+            }
+            Err(e) => {
+                // The gray way then, from the shared screen, which has the frame as grays.
+                self.failed += 1;
+                if self.failed <= 5 || self.failed.is_multiple_of(100) {
+                    qlog_str(&format!("display: a large fast frame of {}x{} asked for again was refused ({e}), #{}", r.w, r.h, self.failed));
+                }
+                self.owed_direct_to_gray();
             }
         }
     }
@@ -738,16 +954,20 @@ impl Screen {
             }
         }
         self.warm_flipped = None;
+        let whole = Rect { x: 0, y: 0, w: self.w, h: self.h };
         match self.gray.as_mut().map(|gray| gray.present(&self.rgba, 0, 0, self.w, self.h, true)) {
             Some(Ok(Presented::Busy)) => {
-                // (the queue was full: the whole screen is owed, and goes out at the next round)
-                self.owed_gray = Rect { x: 0, y: 0, w: self.w, h: self.h };
+                // (the queue was full: the whole screen is owed, and goes out at the next round,
+                // over any fast damage owed)
+                self.owed_gray = whole;
                 self.gray_stale = RECT_EMPTY;
+                self.gray_covers(whole);
                 true
             }
             Some(Ok(_)) => {
                 self.took_update(KIND_GRAY);
                 self.gray_stale = RECT_EMPTY;
+                self.gray_covers(whole);
                 true
             }
             _ => false,
@@ -760,6 +980,8 @@ impl Screen {
     /// away is its sleep picture, and the system shows the shell's layer first at the wake (the
     /// module's notes, 8). The core draws everything again when it is back.
     pub(crate) fn present(&mut self, screen: &Canvas, r: Rect, mode: RefreshMode, away: bool) -> Word {
+        // (said of this present only, whatever becomes of it)
+        let unasked = std::mem::take(&mut self.unasked);
         let (lw, lh) = self.logical();
         if !self.open || screen.w != lw || screen.h != lh || screen.px.len() < screen.stride as usize * screen.h as usize {
             return Word::None;
@@ -798,6 +1020,7 @@ impl Screen {
             self.stage(screen, r, fast);
         }
         let began = std::time::Instant::now();
+        let present_at = now_ms();
         let result = if direct {
             // A large fast frame, written here in one pass (the module's notes). The gray session
             // no longer knows what is there, as after any fast update.
@@ -823,7 +1046,7 @@ impl Screen {
                     shared.as_deref_mut().map(|s| &mut s[to..to + r.w as usize]),
                 );
             }
-            let result = match planes.update(left + self.x, top + self.y, right + self.x, bottom + self.y, index, 9, 1) {
+            let result = match planes.update(left + self.x, top + self.y, right + self.x, bottom + self.y, index, DIRECT_MODE, DIRECT_FLAGS) {
                 Ok(true) => Ok(Presented::Sent),
                 Ok(false) => Ok(Presented::Busy),
                 Err(e) => Err(e),
@@ -882,22 +1105,43 @@ impl Screen {
             }
             Ok(Presented::Sent) | Ok(Presented::Unchanged) => {
                 self.presents += 1;
-                self.took_update(if direct { KIND_LARGE } else if fast { KIND_INK } else { KIND_GRAY });
+                if direct {
+                    self.took_large(self.large_began(present_at));
+                } else {
+                    self.took_update(if fast { KIND_INK } else { KIND_GRAY });
+                }
                 if fast {
                     self.owed_fast = RECT_EMPTY;
-                } else if rect_contains_rect(r, self.gray_stale) {
-                    self.gray_stale = RECT_EMPTY;
+                    self.owed_direct = false;
+                } else {
+                    self.gray_covers(r);
+                    if rect_contains_rect(r, self.gray_stale) {
+                        self.gray_stale = RECT_EMPTY;
+                    }
                 }
             }
             Ok(Presented::Busy) => {
                 if fast {
+                    // (a large frame is in the plane already: `settle_owed` asks for it again; how
+                    // long it has been owed counts from the first refusal)
+                    if direct && !self.owed_direct {
+                        self.owed_direct_at = now_ms().max(1);
+                    }
                     self.owed_fast = r;
+                    self.owed_direct = direct;
+                    if direct {
+                        self.direct_refused(r, false);
+                    }
                 } else {
                     // Never dropped: a region left out would stay wrong on the panel. It goes out
-                    // again at the next round of the loop (`settle_owed`), forced.
+                    // again at the next round of the loop (`settle_owed`), forced, from the shared
+                    // screen: over the fast damage owed there too, when there is that screen.
                     self.owed_gray = rect_union(self.owed_gray, r);
                     if rect_contains_rect(r, self.gray_stale) {
                         self.gray_stale = RECT_EMPTY;
+                    }
+                    if self.shared.is_some() {
+                        self.gray_covers(r);
                     }
                 }
             }
@@ -910,7 +1154,9 @@ impl Screen {
                     // The fast mode takes only black and white, which staging made of the rect: a refusal
                     // is the driver's. Show it the gray way so the ink is not lost.
                     self.stage(screen, r, false);
-                    let _ = self.gray.as_mut().unwrap().present(&self.rgba, left, top, right, bottom, true);
+                    if let Ok(Presented::Sent | Presented::Unchanged) = self.gray.as_mut().unwrap().present(&self.rgba, left, top, right, bottom, true) {
+                        self.gray_covers(r);
+                    }
                 }
                 return Word::None;
             }
@@ -922,9 +1168,9 @@ impl Screen {
         // A flash follows a Full and a Clean, and any other gray update that changed half the
         // panel or more: since the core's 2.1.0-beta.2 a page turn at the fitted view is a Ui of
         // the whole screen, which on its own devices leaves nothing behind and here leaves the
-        // page before (the module's notes, 5).
+        // page before (the module's notes, 5). Not one nobody asked for (`flash_follows`).
         let half = r.w as i64 * r.h as i64 * 2 >= self.w as i64 * self.h as i64;
-        if !fast && (half || matches!(mode, RefreshMode::Full | RefreshMode::Clean)) {
+        if flash_follows(fast, half, mode, unasked) {
             Word::Flash
         } else {
             Word::None
@@ -1150,11 +1396,12 @@ mod tests {
         assert_eq!((s.rgba[at(0)], s.rgba[at(1)], s.warm_flipped, s.stroke.is_none(), s.strokes), (255, 0, None, true, 0));
     }
 
-    /// A driver kept in memory, with the tablet's layout: every update it takes is written down.
+    /// A driver kept in memory, with the tablet's layout: every update it takes is written down,
+    /// and the next `refuse` it is asked for find its queue full.
     struct StandIn {
         buf: Vec<u8>,
         updates: Vec<(i32, i32, i32, i32, u8)>,
-        busy: bool,
+        refuse: u32,
     }
     unsafe extern "C" fn si_query(_ctx: *mut std::ffi::c_void, info: *mut i32) -> std::ffi::c_int {
         // SAFETY: the core hands 32 ints.
@@ -1174,8 +1421,8 @@ mod tests {
     unsafe extern "C" fn si_update(ctx: *mut std::ffi::c_void, u: *const fasteink_sys::fe_update) -> std::ffi::c_int {
         // SAFETY: as in si_map; u is the core's own update for the length of the call.
         let (s, u) = unsafe { (&mut *(ctx as *mut StandIn), &*u) };
-        if s.busy {
-            s.busy = false;
+        if s.refuse > 0 {
+            s.refuse -= 1;
             return -libc::EAGAIN;
         }
         s.updates.push((u.left, u.top, u.right, u.bottom, u.mode));
@@ -1183,7 +1430,7 @@ mod tests {
     }
     unsafe extern "C" fn si_close(_ctx: *mut std::ffi::c_void) {}
     fn stand_in() -> (fasteink_sys::fe_driver, *mut StandIn) {
-        let ctx = Box::into_raw(Box::new(StandIn { buf: Vec::new(), updates: Vec::new(), busy: false }));
+        let ctx = Box::into_raw(Box::new(StandIn { buf: Vec::new(), updates: Vec::new(), refuse: 0 }));
         let driver = fasteink_sys::fe_driver {
             ctx: ctx as *mut std::ffi::c_void,
             query: Some(si_query),
@@ -1256,7 +1503,7 @@ mod tests {
         // a flip the driver's queue did not take leaves them as they were
         s.last_update = s.last_update.wrapping_sub(200);
         // SAFETY: as above.
-        unsafe { (*fast).busy = true };
+        unsafe { (*fast).refuse = 1 };
         s.keep_warm();
         assert_eq!((sent(), s.warm_flipped, s.rgba[at(0)], s.rgba[at(1)]), (9, None, own[0], own[1]));
         // and a picture drawn over them while they stand flipped has them as the picture has them
@@ -1277,6 +1524,421 @@ mod tests {
         assert!(s.warm_flipped.is_some());
         s.slept();
         assert_eq!((s.strokes, s.strokes_slow, s.strokes_logged, s.strokes_told, s.warm_flipped), (2, 1, 1, 2, None));
+    }
+
+    /// A screen at (x, y) of the panel through drivers kept in memory: the gray session, the fast
+    /// session and the planes each on a stand-in of its own, which come back with it.
+    fn through_stand_ins(w: i32, h: i32, x: i32, y: i32) -> (Screen, *mut StandIn, *mut StandIn, *mut StandIn) {
+        const FIRMWARE: &str = "Chauvet.E103.2610191001.2559_release";
+        let (gray_driver, gray) = stand_in();
+        let (fast_driver, fast) = stand_in();
+        let (planes_driver, planes) = stand_in();
+        let mut s = bare(w, h, 0);
+        (s.x, s.y) = (x, y);
+        s.open = true;
+        s.gray = Some(Session::open_on(gray_driver, Mode::Gray, FIRMWARE, x, y, &s.rgba, w, h).expect("a gray session"));
+        s.fast = Some(Session::open_on(fast_driver, Mode::FastBinary, FIRMWARE, x, y, &s.rgba, w, h).expect("a fast session"));
+        s.planes = Some(Planes::open_on(planes_driver, FIRMWARE).expect("the planes"));
+        (s, gray, fast, planes)
+    }
+    /// What a stand-in took so far, and whether its next update is refused.
+    fn took(si: *mut StandIn) -> Vec<(i32, i32, i32, i32, u8)> {
+        // SAFETY: the stand-in is leaked, and only this thread touches it.
+        unsafe { (*si).updates.clone() }
+    }
+    fn refuse_next(si: *mut StandIn) {
+        refuse_times(si, 1);
+    }
+    fn refuse_times(si: *mut StandIn, n: u32) {
+        // SAFETY: as in took.
+        unsafe { (*si).refuse = n };
+    }
+    /// A logical screen of one gray.
+    fn plain(w: i32, h: i32, v: u8) -> Canvas {
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, w, h), 0);
+        c.px.fill(v);
+        c
+    }
+
+    #[test]
+    fn a_gray_update_over_fast_damage_still_owed_takes_it_off_the_books() {
+        let (w, h) = (64, 48);
+        let (mut s, gray, fast, planes) = through_stand_ins(w, h, 8, 4);
+        let c = numbered(w, h);
+        let whole = Rect { x: 0, y: 0, w, h };
+
+        // A pinch's whole-screen frame, refused by the driver's queue: owed, as a large frame.
+        refuse_next(planes);
+        assert!(matches!(s.present(&c, whole, RefreshMode::Fast, false), Word::None));
+        assert_eq!((s.owed_fast, s.owed_direct, s.direct_busy, took(planes).len()), (whole, true, 1, 0));
+        // The lift's settle, a gray Ui of the whole screen, replaces it: nothing is owed now...
+        let grays = took(gray).len();
+        assert!(matches!(s.present(&c, whole, RefreshMode::Ui, false), Word::Flash));
+        assert_eq!(took(gray).len(), grays + 1);
+        assert_eq!((s.owed_fast, s.owed_direct), (RECT_EMPTY, false));
+        // ...so the next stroke's first update is its own few pixels through the pen's session,
+        // not a whole screen of dots through the planes.
+        assert!(matches!(s.present(&c, Rect { x: 5, y: 6, w: 3, h: 3 }, RefreshMode::Fast, false), Word::None));
+        assert_eq!(took(planes).len(), 0, "no large frame");
+        assert_eq!(*took(fast).last().unwrap(), (8 + 5, 4 + 6, 8 + 8, 4 + 9, 9));
+
+        // Small fast damage refused: a gray update that holds it takes it off the books, one that
+        // does not hold all of it leaves it owed.
+        refuse_next(fast);
+        s.present(&c, Rect { x: 20, y: 20, w: 4, h: 4 }, RefreshMode::Fast, false);
+        assert_eq!((s.owed_fast, s.owed_direct), (Rect { x: 20, y: 20, w: 4, h: 4 }, false));
+        s.present(&plain(w, h, 200), Rect { x: 22, y: 0, w: 30, h: 30 }, RefreshMode::Ui, false);
+        assert_eq!(s.owed_fast, Rect { x: 20, y: 20, w: 4, h: 4 }, "only part of it was covered");
+        s.present(&plain(w, h, 100), Rect { x: 10, y: 10, w: 20, h: 20 }, RefreshMode::Ui, false);
+        assert_eq!(s.owed_fast, RECT_EMPTY);
+
+        // The repaint after a system redraw is a whole gray picture: it replaces any fast damage
+        // owed too, also when it is itself owed for a round.
+        let path = std::env::temp_dir().join(format!("grimoire-screen-owed-{}", std::process::id()));
+        s.shared = Some(Shared::open(path.to_str().unwrap(), (w * h) as usize).unwrap());
+        for refused in [false, true] {
+            refuse_next(planes);
+            s.present(&c, whole, RefreshMode::Fast, false);
+            assert!(s.owed_direct);
+            if refused {
+                refuse_next(gray);
+            }
+            assert!(s.repaint());
+            assert_eq!((s.owed_fast, s.owed_direct), (RECT_EMPTY, false), "repaint, refused {refused}");
+            assert_eq!(s.owed_gray, if refused { whole } else { RECT_EMPTY });
+        }
+        // and the gray damage owed goes out at the next round, not the fast frame
+        s.settle_owed();
+        assert_eq!((s.owed_gray, took(planes).len()), (RECT_EMPTY, 0));
+        // A gray update owed and then taken at the next round replaces fast damage owed under it.
+        refuse_next(fast);
+        s.present(&c, Rect { x: 30, y: 30, w: 3, h: 3 }, RefreshMode::Fast, false);
+        s.owed_gray = Rect { x: 28, y: 28, w: 10, h: 10 };
+        s.settle_owed();
+        assert_eq!((s.owed_gray, s.owed_fast), (RECT_EMPTY, RECT_EMPTY));
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_large_fast_frame_the_driver_refused_is_asked_for_again_from_the_plane() {
+        let (w, h) = (64, 48);
+        let (x, y) = (8, 4);
+        let (mut s, _gray, _fast, planes) = through_stand_ins(w, h, x, y);
+        let c = numbered(w, h);
+        let whole = Rect { x: 0, y: 0, w, h };
+        let frame = Rect { x: 4, y: 2, w: 40, h: 30 };
+        let request = (x + 4, y + 2, x + 44, y + 32, DIRECT_MODE);
+        // What the plane holds of the frame: its dots, the fast kind's 0 and 15.
+        let dots = |s: &mut Screen| {
+            let p = s.planes.as_mut().unwrap();
+            let (stride, index) = (p.stride, p.binary_plane);
+            let plane = p.plane(index);
+            (frame.y..frame.y + frame.h)
+                .flat_map(|ly| (frame.x..frame.x + frame.w).map(move |lx| (lx, ly)))
+                .all(|(lx, ly)| plane[(ly + y) as usize * stride + (lx + x) as usize] == live_dot(c.px[(ly * c.stride + lx) as usize], lx, ly) >> 4)
+        };
+
+        refuse_next(planes);
+        s.present(&c, frame, RefreshMode::Fast, false);
+        assert_eq!((s.owed_fast, s.owed_direct, took(planes).len()), (frame, true, 0));
+        assert!(dots(&mut s), "written into the plane all the same");
+        assert!(s.fast_busy(), "busy while it is owed");
+        // refused again at the next round: still owed, counted
+        refuse_next(planes);
+        s.settle_owed();
+        assert_eq!((s.owed_fast, s.owed_direct, s.direct_busy, took(planes).len()), (frame, true, 2, 0));
+        // taken at the round after: the same request, from the bytes the plane holds
+        let before = s.last_update;
+        s.settle_owed();
+        assert_eq!(took(planes), vec![request]);
+        assert_eq!((s.owed_fast, s.owed_direct, s.last_kind), (RECT_EMPTY, false, KIND_LARGE));
+        assert!(s.large_at != 0 && s.last_update != before);
+        assert!(dots(&mut s));
+        assert!(s.fast_busy(), "and busy for LARGE_FRAME_MS after it was taken");
+        s.settle_owed();
+        assert_eq!(took(planes).len(), 1, "nothing more to ask for");
+
+        // The system drew while one is owed: the plane is not the frame's any more, so it goes
+        // out the gray way, from the shared screen.
+        refuse_next(planes);
+        s.present(&c, frame, RefreshMode::Fast, false);
+        s.stale_all();
+        assert_eq!((s.owed_fast, s.owed_direct, s.owed_gray), (RECT_EMPTY, false, frame));
+        s.owed_gray = RECT_EMPTY;
+        // The panel went away while one is owed: the whole picture comes again at the wake.
+        refuse_next(planes);
+        s.present(&c, whole, RefreshMode::Fast, false);
+        assert!(s.owed_direct);
+        s.slept();
+        assert_eq!((s.owed_fast, s.owed_direct, s.owed_gray), (RECT_EMPTY, false, RECT_EMPTY));
+        // A pause and the resume read in one go (by the work pump) never reach `slept`: the wake
+        // drops it as the sleep does, rather than send it the gray way to meet the core's redraw.
+        refuse_next(planes);
+        s.present(&c, whole, RefreshMode::Fast, false);
+        assert!(s.owed_direct);
+        s.woke();
+        s.stale_all();
+        assert_eq!((s.owed_fast, s.owed_direct, s.owed_gray), (RECT_EMPTY, false, RECT_EMPTY));
+        s.settle_owed();
+        assert_eq!(took(planes).len(), 1);
+    }
+
+    #[test]
+    fn a_gray_update_that_only_meets_a_large_frame_still_owed_sends_the_frame_the_gray_way() {
+        let (w, h) = (64, 48);
+        let (x, y) = (8, 4);
+        let (mut s, gray, _fast, planes) = through_stand_ins(w, h, x, y);
+        let path = std::env::temp_dir().join(format!("grimoire-screen-meets-{}", std::process::id()));
+        s.shared = Some(Shared::open(path.to_str().unwrap(), (w * h) as usize).unwrap());
+        let c = numbered(w, h);
+        let whole = Rect { x: 0, y: 0, w, h };
+        // (the clock corner, say)
+        let corner = Rect { x: 50, y: 2, w: 10, h: 6 };
+        let last_gray_is_whole = || took(gray).last().map(|u| (u.0, u.1, u.2, u.3)) == Some((x, y, x + w, y + h));
+
+        // A pinch's frame refused, then a small gray Ui that went out where it meets the frame: the
+        // frame's bytes in the plane are older than the Ui's there, so the plane is not asked for
+        // again. The frame goes the gray way, whole, from the shared screen.
+        refuse_next(planes);
+        s.present(&c, whole, RefreshMode::Fast, false);
+        assert!(s.owed_direct);
+        s.present(&plain(w, h, 120), corner, RefreshMode::Ui, false);
+        assert_eq!((s.owed_fast, s.owed_direct, s.owed_gray), (RECT_EMPTY, false, whole));
+        let grays = took(gray).len();
+        s.settle_owed();
+        assert_eq!(took(planes).len(), 0, "the old frame was not asked for again");
+        assert_eq!((took(gray).len(), s.owed_gray, s.owed_direct), (grays + 1, RECT_EMPTY, false));
+        assert!(last_gray_is_whole());
+
+        // A gray Ui that does not meet it leaves it owed, and the plane is asked for it again.
+        let upper = Rect { x: 0, y: 0, w, h: 30 };
+        refuse_next(planes);
+        s.present(&c, upper, RefreshMode::Fast, false);
+        s.present(&plain(w, h, 120), Rect { x: 0, y: 40, w: 10, h: 8 }, RefreshMode::Ui, false);
+        assert_eq!((s.owed_fast, s.owed_direct), (upper, true));
+        s.settle_owed();
+        assert_eq!((took(planes).len(), s.owed_direct, s.owed_gray), (1, false, RECT_EMPTY));
+
+        // The same with the Ui owed (the gray queue full through all of present's tries): the
+        // frame goes out with it from the shared screen, and never from the plane, also while the
+        // gray queue stays full at the next round.
+        refuse_next(planes);
+        s.present(&c, whole, RefreshMode::Fast, false);
+        refuse_times(gray, 26 + 1);
+        s.present(&plain(w, h, 140), corner, RefreshMode::Ui, false);
+        assert_eq!((s.owed_fast, s.owed_direct, s.owed_gray), (RECT_EMPTY, false, whole));
+        let (grays, frames) = (took(gray).len(), took(planes).len());
+        s.settle_owed();
+        assert_eq!((took(gray).len(), took(planes).len(), s.owed_gray), (grays, frames, whole), "the gray queue still full");
+        s.settle_owed();
+        assert_eq!((took(gray).len(), took(planes).len(), s.owed_gray), (grays + 1, frames, RECT_EMPTY));
+        assert!(last_gray_is_whole());
+
+        // A gray update owed from before the frame does not hold the frame back: the frame is the
+        // newer, and the gray goes out after it, from the shared screen, which has the frame there.
+        refuse_times(gray, 26);
+        s.present(&plain(w, h, 160), corner, RefreshMode::Ui, false);
+        assert_eq!((s.owed_gray, s.owed_direct), (corner, false));
+        refuse_next(planes);
+        s.present(&c, whole, RefreshMode::Fast, false);
+        assert!(s.owed_direct);
+        let frames = took(planes).len();
+        refuse_next(gray);
+        s.settle_owed();
+        assert_eq!((took(planes).len(), s.owed_direct, s.owed_gray), (frames + 1, false, corner));
+        s.settle_owed();
+        assert_eq!(s.owed_gray, RECT_EMPTY);
+
+        // Without the shared screen an owed gray is let go at the next round: it takes nothing
+        // off the books, and the frame is still asked for from the plane.
+        s.shared = None;
+        refuse_next(planes);
+        s.present(&c, whole, RefreshMode::Fast, false);
+        refuse_times(gray, 26);
+        s.present(&plain(w, h, 180), corner, RefreshMode::Ui, false);
+        assert_eq!((s.owed_fast, s.owed_direct), (whole, true));
+        let frames = took(planes).len();
+        s.settle_owed();
+        assert_eq!((took(planes).len(), s.owed_direct), (frames + 1, false));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_large_frame_the_driver_keeps_refusing_holds_the_core_back_for_owed_busy_ms_at_most() {
+        let (w, h) = (64, 48);
+        let (mut s, gray, _fast, planes) = through_stand_ins(w, h, 0, 0);
+        let path = std::env::temp_dir().join(format!("grimoire-screen-bound-{}", std::process::id()));
+        s.shared = Some(Shared::open(path.to_str().unwrap(), (w * h) as usize).unwrap());
+        let c = numbered(w, h);
+        let whole = Rect { x: 0, y: 0, w, h };
+
+        refuse_next(planes);
+        s.present(&c, whole, RefreshMode::Fast, false);
+        let first = s.owed_direct_at;
+        assert!(first != 0 && s.owed_direct && s.fast_busy());
+        // a newer frame refused while one is owed: still counted from the first refusal
+        let first = first.wrapping_sub(100);
+        s.owed_direct_at = first;
+        refuse_next(planes);
+        s.present(&c, whole, RefreshMode::Fast, false);
+        assert_eq!((s.owed_direct_at, s.owed_direct), (first, true));
+        // busy for OWED_BUSY_MS after that, and then no more, though it is still owed
+        s.owed_direct_at = now_ms().wrapping_sub(OWED_BUSY_MS - 50);
+        assert!(s.fast_busy());
+        s.owed_direct_at = now_ms().wrapping_sub(OWED_BUSY_MS);
+        assert!(!s.fast_busy());
+        assert!(s.owed_direct);
+        // asked for once more at the next round; refused, it goes the gray way
+        refuse_next(planes);
+        s.settle_owed();
+        assert_eq!((s.owed_fast, s.owed_direct, s.owed_gray, s.direct_gray, took(planes).len()), (RECT_EMPTY, false, whole, 1, 0));
+        let grays = took(gray).len();
+        s.settle_owed();
+        assert_eq!((s.owed_gray, took(gray).len(), took(planes).len()), (RECT_EMPTY, grays + 1, 0));
+        // taken at that last asking, it is shown as any frame is, and paced as one
+        refuse_next(planes);
+        s.present(&c, whole, RefreshMode::Fast, false);
+        s.owed_direct_at = now_ms().wrapping_sub(OWED_BUSY_MS + 100);
+        assert!(!s.fast_busy());
+        s.settle_owed();
+        assert_eq!((took(planes).len(), s.owed_direct, s.owed_gray, s.direct_gray), (1, false, RECT_EMPTY, 1));
+        assert!(s.fast_busy());
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_large_frames_pace_counts_from_when_the_core_began_making_it() {
+        let (w, h) = (64, 48);
+        let (mut s, _gray, _fast, planes) = through_stand_ins(w, h, 0, 0);
+        let c = numbered(w, h);
+        let whole = Rect { x: 0, y: 0, w, h };
+        let between = |from: u32, t: u32| t.wrapping_sub(from) <= now_ms().wrapping_sub(from);
+
+        // The core asks just before it makes a preview. Told free, the frame that follows began
+        // then (here with 60 ms of compose before its present), and the answer is used up.
+        assert!(!s.fast_busy());
+        assert!(s.free_told_at != 0);
+        let asked = now_ms().wrapping_sub(60).max(1);
+        s.free_told_at = asked;
+        s.present(&c, whole, RefreshMode::Fast, false);
+        assert_eq!((s.large_at, s.free_told_at, took(planes).len()), (asked, 0, 1));
+        // so the next may begin LARGE_FRAME_MS after that, not after the present
+        assert!(s.fast_busy());
+        s.large_at = now_ms().wrapping_sub(LARGE_FRAME_MS).max(1);
+        assert!(!s.fast_busy());
+        // A frame with no "free" told since the one before began at its present...
+        s.free_told_at = 0;
+        let before = now_ms();
+        s.present(&c, whole, RefreshMode::Fast, false);
+        assert!(between(before, s.large_at), "at the present");
+        // ...as does one whose last "free" is older than FRAME_MADE_WITHIN_MS (another question's)
+        s.free_told_at = now_ms().wrapping_sub(FRAME_MADE_WITHIN_MS + 1).max(1);
+        let before = now_ms();
+        s.present(&c, whole, RefreshMode::Fast, false);
+        assert!(between(before, s.large_at), "at the present");
+        // A frame refused and taken at the next round began when the driver took it.
+        s.free_told_at = now_ms().wrapping_sub(60).max(1);
+        refuse_next(planes);
+        s.present(&c, whole, RefreshMode::Fast, false);
+        assert!(s.owed_direct);
+        let before = now_ms();
+        s.settle_owed();
+        assert!(!s.owed_direct && between(before, s.large_at) && s.free_told_at == 0);
+        // Small fast updates and gray ones neither use up a "free" nor begin a pace.
+        s.large_at = now_ms().wrapping_sub(LARGE_FRAME_MS).max(1);
+        assert!(!s.fast_busy());
+        let told = s.free_told_at;
+        s.present(&c, Rect { x: 3, y: 3, w: 4, h: 4 }, RefreshMode::Fast, false);
+        s.present(&c, Rect { x: 3, y: 3, w: 20, h: 20 }, RefreshMode::Ui, false);
+        assert_eq!(s.free_told_at, told);
+        assert!(!s.fast_busy());
+    }
+
+    #[test]
+    fn the_panel_is_busy_only_after_a_large_fast_frame_for_large_frame_ms() {
+        let (w, h) = (64, 48);
+        // nothing to pace without the driver
+        let mut s = bare(w, h, 0);
+        s.owed_direct = true;
+        s.large_at = now_ms().max(1);
+        assert!(!s.fast_busy());
+
+        let (mut s, _gray, fast, planes) = through_stand_ins(w, h, 0, 0);
+        let c = numbered(w, h);
+        assert!(!s.fast_busy(), "never a frame yet");
+        // the pen's small updates and the keep-awake are not counted
+        s.present(&c, Rect { x: 2, y: 2, w: 4, h: 4 }, RefreshMode::Fast, false);
+        s.last_update = s.last_update.wrapping_sub(200);
+        s.keep_warm();
+        assert_eq!((took(fast).len(), s.last_kind, took(planes).len()), (2, KIND_WARM, 0));
+        assert!(!s.fast_busy());
+        // a large fast frame is, for LARGE_FRAME_MS from when it began
+        s.present(&c, Rect { x: 0, y: 0, w, h }, RefreshMode::Fast, false);
+        assert_eq!((took(planes).len(), s.last_kind), (1, KIND_LARGE));
+        assert!(s.fast_busy());
+        s.large_at = now_ms().wrapping_sub(LARGE_FRAME_MS - 100).max(1);
+        assert!(s.fast_busy());
+        s.large_at = now_ms().wrapping_sub(LARGE_FRAME_MS).max(1);
+        assert!(!s.fast_busy(), "past LARGE_FRAME_MS");
+        // a gray update, small updates and the keep-awake after it start no new wait
+        s.present(&c, Rect { x: 0, y: 0, w, h }, RefreshMode::Ui, false);
+        s.present(&c, Rect { x: 9, y: 9, w: 4, h: 4 }, RefreshMode::Fast, false);
+        s.last_update = s.last_update.wrapping_sub(200);
+        s.keep_warm();
+        assert!(!s.fast_busy());
+        // a refused one is busy while it is owed (OWED_BUSY_MS at most), however long ago the
+        // last was taken
+        refuse_next(planes);
+        s.present(&c, Rect { x: 0, y: 0, w, h }, RefreshMode::Fast, false);
+        assert!(s.owed_direct && s.fast_busy());
+        // and nothing is busy once the display is closed
+        s.open = false;
+        assert!(!s.fast_busy());
+    }
+
+    #[test]
+    fn a_large_refresh_nobody_asked_for_goes_without_the_flash() {
+        use RefreshMode::{Clean, Fast, Full, Ui};
+        // the rule alone: unasked takes away only the flash for size
+        for unasked in [false, true] {
+            assert_eq!(flash_follows(false, true, Ui, unasked), !unasked, "a half-panel Ui, unasked {unasked}");
+            assert!(!flash_follows(false, false, Ui, unasked));
+            for half in [false, true] {
+                assert!(flash_follows(false, half, Full, unasked), "a Full always flashes");
+                assert!(flash_follows(false, half, Clean, unasked), "a Clean always flashes");
+                assert!(!flash_follows(true, half, Fast, unasked), "a fast update never does");
+            }
+        }
+
+        let (w, h) = (64, 48);
+        let (mut s, _gray, _fast, _planes) = through_stand_ins(w, h, 0, 0);
+        let c = numbered(w, h);
+        let (top, bottom) = (Rect { x: 0, y: 0, w, h: h / 2 }, Rect { x: 0, y: h / 2, w, h: h / 2 });
+        // previews filling in half the panel: no flash, and the hint is for that present only
+        s.unasked = true;
+        assert!(matches!(s.present(&c, top, RefreshMode::Ui, false), Word::None));
+        assert!(!s.unasked);
+        assert!(matches!(s.present(&c, bottom, RefreshMode::Ui, false), Word::Flash), "asked for: the flash");
+        // a Full or a Clean nobody asked for still flashes
+        s.unasked = true;
+        assert!(matches!(s.present(&plain(w, h, 90), top, RefreshMode::Clean, false), Word::Flash));
+        s.unasked = true;
+        assert!(matches!(s.present(&plain(w, h, 60), top, RefreshMode::Full, false), Word::Flash));
+        // a present that sends nothing takes the hint all the same
+        s.unasked = true;
+        assert!(matches!(s.present(&c, top, RefreshMode::Ui, true), Word::None));
+        assert!(!s.unasked);
+        assert!(matches!(s.present(&plain(w, h, 30), top, RefreshMode::Ui, false), Word::Flash));
+        // the wake's two whole pictures are as they were: the flash after the second
+        s.woke();
+        s.unasked = true;
+        assert!(matches!(s.present(&c, Rect { x: 0, y: 0, w, h }, RefreshMode::Ui, false), Word::None));
+        s.unasked = true;
+        assert!(matches!(s.present(&c, Rect { x: 0, y: 0, w, h }, RefreshMode::Ui, false), Word::Flash));
+        assert!(!s.waking());
     }
 
     #[test]
