@@ -26,6 +26,8 @@
 
 use grimoire_platform::{configure, flush_log, Config, TABLET};
 
+mod state;
+
 fn panel(text: &str) -> Option<(i32, i32, i32, i32)> {
     let mut parts = text.split(',').map(|p| p.trim().parse::<i32>());
     let (x, y, w, h) = (parts.next()?.ok()?, parts.next()?.ok()?, parts.next()?.ok()?, parts.next()?.ok()?);
@@ -147,6 +149,8 @@ fn main() {
             output_fd,
         });
         grimoire::platform::register(&TABLET);
+        // The font check's verdicts made under another glyph limit than the one in force go (state.rs).
+        state::forget_verdicts_of_another_limit();
     }
     let status = grimoire::mainloop::main(args);
     flush_log();
