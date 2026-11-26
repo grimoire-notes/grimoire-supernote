@@ -58,6 +58,12 @@ class Wire {
     /** How the tablet is held: quarter turns clockwise from upright, 0..3. */
     fun turn(quarters: Int) { buffer.putShort(TURN).putShort(1).put(quarters.toByte()) }
 
+    /** The display lab's seven numbers (Lab.kt), in their order; sent before every resume. */
+    fun lab(n: IntArray) {
+        buffer.putShort(LAB).putShort(7)
+        for (i in 0 until 7) buffer.put(n[i].toByte())
+    }
+
     companion object {
         const val PEN: Short = 1
         const val TOUCH: Short = 2
@@ -67,6 +73,7 @@ class Wire {
         const val TURN: Short = 6
         const val HID: Short = 7
         const val HAT: Short = 8
+        const val LAB: Short = 9
 
         const val PEN_DOWN = 0
         const val PEN_MOVE = 1

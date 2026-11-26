@@ -91,6 +91,8 @@ pub(crate) struct Pens {
     /// the shell said the screen went away, or came back, since the display half last looked
     pub paused: bool,
     pub resumed: bool,
+    /// the display lab's numbers the shell sent since lib.rs last looked (the newest; lab.rs)
+    pub lab: Option<[u8; crate::lab::NUMBERS]>,
     pub battery: Battery,
     /// the side strip's keys so far (none of them is anything here: `take`), when the last came
     /// (now_ms, 0 for never), and how many turns had the strip's state written down (`at_turn`)
@@ -136,6 +138,7 @@ impl Default for Pens {
             covered: false,
             paused: false,
             resumed: false,
+            lab: None,
             battery: Battery { percent: -1, charging: false },
             strip_keys: 0,
             strip_at: 0,
@@ -609,6 +612,9 @@ impl Pens {
                 }
             }
             Record::Battery { percent, charging } => self.battery = Battery { percent, charging },
+            // (no event: lib.rs hands them to the display half with the panel's news, before the
+            // resume that follows them is acted on)
+            Record::Lab(numbers) => self.lab = Some(numbers),
             Record::Turn(quarters) => {
                 // The core turns its screen when its settings say to follow the device.
                 self.turn = Some(quarters as i32);

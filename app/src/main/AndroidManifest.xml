@@ -19,5 +19,15 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- The display lab: a second launcher entry with Grimoire's display options (LabActivity).
+             Opened while Grimoire runs, it comes over Grimoire in its task, and Done goes back to it. -->
+        <activity android:name=".LabActivity" android:exported="true"
+            android:label="@string/lab_name" android:icon="@mipmap/ic_launcher"
+            android:screenOrientation="portrait" android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
     </application>
 </manifest>

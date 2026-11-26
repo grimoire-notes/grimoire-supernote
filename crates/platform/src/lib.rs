@@ -9,9 +9,15 @@
 //! it all the same. The shell calls the firmware at once on the word. penstats.rs writes the owner's
 //! pen pressure, lean and settle times into the log at his pauses.
 //!
+//! lab.rs holds the display lab's settings (the shell's "Grimoire Lab" screen): how live ink goes,
+//! whether a clean is the firmware's flash or a region update of the driver's (`clean_due`), and a
+//! tone on the grays. The shell names them at the start (GRIMOIRE_LAB) and at every resume (wire.rs,
+//! LAB); the first option of each is the port as it was.
+//!
 //! The program that links this (crates/grimoire-tablet) calls `configure`, registers `TABLET` with
 //! the core and runs the core's main loop. All state is the main thread's, as the core's own is.
 
+pub mod lab;
 pub mod wire;
 
 mod flash;
@@ -42,6 +48,8 @@ pub struct Config {
     /// Where the shell's records come from, and where the few words to the shell go.
     pub input_fd: i32,
     pub output_fd: i32,
+    /// The display lab's numbers as the shell keeps them (GRIMOIRE_LAB, lab.rs), if it named any.
+    pub lab: Option<String>,
 }
 
 struct State {
@@ -52,6 +60,8 @@ struct State {
     output_fd: i32,
     /// when the shell was last told the panel changed (now_ms), 0 for never
     told_changed: u32,
+    /// region cleans in a row the driver's queue would not take (`clean_due`)
+    clean_busy: u8,
 }
 
 thread_local! {
@@ -61,8 +71,13 @@ thread_local! {
         flashes: flash::Flashes::default(),
         output_fd: -1,
         told_changed: 0,
+        clean_busy: 0,
     });
 }
+
+/// A region clean the driver's queue would not take is due again at the gate's next opening this
+/// many times in a row at most (`clean_due`); then its area waits for the next clean the core asks for.
+const CLEAN_BUSY_AGAIN: u8 = 3;
 
 /// The shell is told that the panel changed at most this often (ms). It brings its own layer up
 /// to date some time after the last such word (wire.rs has no say here: these are the few words
@@ -83,6 +98,15 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 /// system did draw counts: the side strip's keys, which a resting hand sends too, are nothing here
 /// (pens.rs, `take`).
 fn panel_news(s: &mut State) {
+    // The display lab's numbers come before the resume they go with (wire.rs, LAB): in force for
+    // the core's redraw at the wake.
+    if let Some(numbers) = s.pens.lab.take() {
+        let (lab, notes) = lab::Lab::from_numbers(numbers);
+        for line in notes {
+            qlog_str(&line);
+        }
+        s.screen.set_lab(lab);
+    }
     if std::mem::take(&mut s.pens.paused) {
         s.screen.slept();
         s.flashes.slept();
@@ -113,7 +137,7 @@ fn flash_round(s: &mut State) {
         let pen = s.pens.pen_now(now);
         let waking = s.screen.waking();
         if s.flashes.poll(now, &pen, waking) {
-            say(s.output_fd, "flash");
+            clean_due(s, now);
         }
     }
     for line in s.flashes.notes.drain(..) {
@@ -121,6 +145,40 @@ fn flash_round(s: &mut State) {
     }
     if let Some(line) = s.pens.stats.line_due(now) {
         qlog_str(&line);
+    }
+}
+
+/// A clean is due: the flashes' gate let it through (the burst is over, the pen is out of the way).
+/// The display lab's cleaning (lab.rs) says how: the firmware's flash is the word to the shell; a
+/// region clean is one region update of the area the gray updates refreshed (screen.rs,
+/// `region_clean`), sent here and now, under the same gate; both is the region update and then
+/// the word. A region clean the driver refuses is the flash instead, so the ghosts still go. One
+/// its queue would not take is due again at the gate's next opening (CLEAN_BUSY_AGAIN in a row at
+/// most), unless the flash went out anyway.
+fn clean_due(s: &mut State, now: u32) {
+    let lab = s.screen.lab();
+    let mut flash = lab.says_flash();
+    match s.screen.region_clean() {
+        screen::Cleaned::Nothing => {}
+        screen::Cleaned::Sent(_) => s.clean_busy = 0,
+        screen::Cleaned::Busy => {
+            if !flash && s.clean_busy < CLEAN_BUSY_AGAIN {
+                s.clean_busy += 1;
+                s.flashes.want(now);
+            } else {
+                s.clean_busy = 0;
+            }
+        }
+        screen::Cleaned::Refused => {
+            if !flash {
+                qlog_str("display lab: the region clean did not go out: the firmware's flash instead");
+                flash = true;
+            }
+        }
+    }
+    if flash {
+        say(s.output_fd, "flash");
+        s.screen.flashed();
     }
 }
 
@@ -194,6 +252,24 @@ pub fn configure(c: Config) {
         s.pens.w = c.w.max(1) as f32;
         s.pens.h = c.h.max(1) as f32;
         s.output_fd = c.output_fd;
+        // The display lab's settings from the start (written down once here, and at every change).
+        let lab = match c.lab.as_deref() {
+            None => lab::Lab::default(),
+            Some(text) => match lab::parse_numbers(text) {
+                Some(numbers) => {
+                    let (lab, notes) = lab::Lab::from_numbers(numbers);
+                    for line in notes {
+                        qlog_str(&line);
+                    }
+                    lab
+                }
+                None => {
+                    qlog_str(&format!("display lab: GRIMOIRE_LAB {text:?} is not seven numbers: today's display"));
+                    lab::Lab::default()
+                }
+            },
+        };
+        s.screen.set_lab(lab);
     });
     OUT_FD.store(c.output_fd, Relaxed);
     // SAFETY: getpid has no preconditions.
@@ -739,6 +815,7 @@ mod tests {
             flashes: flash::Flashes::default(),
             output_fd: -1,
             told_changed: 0,
+            clean_busy: 0,
         };
         assert_eq!(s.pens.open(), 0);
         let mut ev = InEvent::default();
@@ -781,7 +858,7 @@ mod tests {
         let (r, w) = pipe();
         let mut pens = pens::Pens::default();
         (pens.fd, pens.w, pens.h) = (r, 100.0, 100.0);
-        let mut s = State { screen: screen::Screen::default(), pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0 };
+        let mut s = State { screen: screen::Screen::default(), pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0, clean_busy: 0 };
         assert_eq!(s.pens.open(), 0);
         let t = now_ms();
         s.flashes.want(t);
@@ -887,5 +964,111 @@ mod tests {
         // Sleep screen mode 2 (the system's own sleep picture) must not make the core leave (G04).
         assert!(TABLET.sys_kindle_ui(true));
         assert!(TABLET.sys_kindle_ui(false));
+    }
+
+    // ---- the display lab ----
+
+    #[test]
+    fn a_clean_due_is_the_flash_a_region_update_or_both_as_the_lab_says() {
+        use screen::tests::{fail_next, plain, refuse_times, share, through_one_plane, took, took_flags};
+        let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (r, w) = pipe();
+        // SAFETY: getpid has no preconditions.
+        MAIN_PID.store(unsafe { libc::getpid() }, Relaxed);
+        let (mut screen, _gray, _fast, planes) = through_one_plane(64, 48, 0, 0);
+        let path = share(&mut screen, "clean-due");
+        let mut s = State { screen, pens: pens::Pens::default(), flashes: flash::Flashes::default(), output_fd: w, told_changed: 0, clean_busy: 0 };
+        let whole = Rect { x: 0, y: 0, w: 64, h: 48 };
+        s.screen.present(&plain(64, 48, 200), whole, RefreshMode::Ui, false);
+        let now = now_ms();
+        let due = |s: &State| s.flashes.wake_in(now, &flash::PenNow::default(), false).is_some();
+        // today's: the word to the shell, no region update
+        let frames = took(planes).len();
+        clean_due(&mut s, now);
+        assert_eq!((drain(r), took(planes).len()), ("@flash\n".to_string(), frames));
+        // a region clean: the region update in its mode and flags, no word
+        s.screen.set_lab(lab::Lab { clean: lab::Clean::Region { mode: 4, flags: 0 }, ..lab::Lab::default() });
+        clean_due(&mut s, now);
+        assert_eq!((drain(r), took(planes).len()), (String::new(), frames + 1));
+        assert_eq!((took(planes).last().unwrap().4, *took_flags(planes).last().unwrap()), (4, 0));
+        // both: the region update, then the word
+        s.screen.set_lab(lab::Lab { clean: lab::Clean::Both { mode: 3, flags: 1 }, ..lab::Lab::default() });
+        clean_due(&mut s, now);
+        assert_eq!((drain(r), took(planes).len()), ("@flash\n".to_string(), frames + 2));
+        assert_eq!((took(planes).last().unwrap().4, *took_flags(planes).last().unwrap()), (3, 1));
+        // a region clean the driver refuses: the flash instead
+        s.screen.set_lab(lab::Lab { clean: lab::Clean::Region { mode: 4, flags: 0 }, ..lab::Lab::default() });
+        fail_next(planes);
+        clean_due(&mut s, now);
+        assert_eq!(drain(r), "@flash\n");
+        // one the queue would not take: due again at the gate's next opening, CLEAN_BUSY_AGAIN times
+        // in a row, then it waits for the next clean the core asks for
+        for k in 1..=CLEAN_BUSY_AGAIN {
+            s.flashes = flash::Flashes::default();
+            refuse_times(planes, 26);
+            clean_due(&mut s, now);
+            assert_eq!((drain(r), s.clean_busy, due(&s)), (String::new(), k, true), "busy #{k}");
+        }
+        s.flashes = flash::Flashes::default();
+        refuse_times(planes, 26);
+        clean_due(&mut s, now);
+        assert_eq!((drain(r), s.clean_busy, due(&s)), (String::new(), 0, false));
+        // and one taken ends the row
+        s.clean_busy = 2;
+        clean_due(&mut s, now);
+        assert_eq!(s.clean_busy, 0);
+        // with both, a full queue is not asked again: the flash went out anyway
+        s.screen.set_lab(lab::Lab { clean: lab::Clean::Both { mode: 4, flags: 0 }, ..lab::Lab::default() });
+        s.flashes = flash::Flashes::default();
+        refuse_times(planes, 26);
+        clean_due(&mut s, now);
+        assert_eq!((drain(r), due(&s)), ("@flash\n".to_string(), false));
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+        close(r);
+        close(w);
+    }
+
+    #[test]
+    fn the_labs_numbers_sent_before_a_resume_are_in_force_when_the_resume_is_read() {
+        let (r, w) = pipe();
+        let mut pens = pens::Pens::default();
+        (pens.fd, pens.w, pens.h) = (r, 100.0, 100.0);
+        let mut s = State { screen: screen::Screen::default(), pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0, clean_busy: 0 };
+        assert_eq!(s.pens.open(), 0);
+        let mut ev = InEvent::default();
+        assert_eq!(s.screen.lab(), lab::Lab::default());
+        send(w, &[wire::Record::Life(wire::LIFE_PAUSE)]);
+        poll_piece(&mut s, &mut ev, 0);
+        // back from the Lab: its numbers, then the resume, read in one go
+        let chosen = lab::Lab { live: lab::Live::FastGray { mode: 8, flags: 1 }, clean: lab::Clean::Both { mode: 4, flags: 0 }, tone: lab::Tone::Darker(0) };
+        send(w, &[wire::Record::Lab(chosen.numbers()), wire::Record::Life(wire::LIFE_RESUME)]);
+        assert_eq!(poll_piece(&mut s, &mut ev, 0).0, 1);
+        assert_eq!(ev.type_, InType::Wake);
+        assert_eq!(s.screen.lab(), chosen);
+        assert!(s.pens.lab.is_none(), "taken");
+        // a shell of another build naming a mode that changes the driver's state: today's for it
+        send(w, &[wire::Record::Lab([lab::LIVE_FAST_GRAY, 17, 1, lab::CLEAN_REGION, 4, 0, 2])]);
+        poll_piece(&mut s, &mut ev, 0);
+        assert_eq!(s.screen.lab(), lab::Lab { live: lab::Live::FastBinary, clean: lab::Clean::Region { mode: 4, flags: 0 }, tone: lab::Tone::Darker(1) });
+        // Restore: the first of each
+        send(w, &[wire::Record::Lab(lab::Lab::default().numbers())]);
+        poll_piece(&mut s, &mut ev, 0);
+        assert_eq!(s.screen.lab(), lab::Lab::default());
+        close(r);
+        close(w);
+    }
+
+    #[test]
+    fn the_start_takes_the_labs_numbers_from_the_environment() {
+        let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let config = |lab: Option<&str>| Config { w: 10, h: 10, input_fd: -1, output_fd: -1, lab: lab.map(str::to_string), ..Config::default() };
+        configure(config(Some("2,8,1,1,4,0,3")));
+        assert_eq!(with(|s| s.screen.lab()), lab::Lab { live: lab::Live::Split, clean: lab::Clean::Region { mode: 4, flags: 0 }, tone: lab::Tone::Darker(2) });
+        for today in [None, Some("garbage"), Some("1,18,1,0,4,0,0")] {
+            configure(config(today));
+            assert_eq!(with(|s| s.screen.lab()), lab::Lab::default(), "{today:?}");
+        }
+        OUT_FD.store(-1, Relaxed);
     }
 }

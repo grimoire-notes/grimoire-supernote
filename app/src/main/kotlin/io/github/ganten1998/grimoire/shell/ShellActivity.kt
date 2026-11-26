@@ -141,7 +141,11 @@ class ShellActivity : Activity(), Core.Listener {
             // (after the first layout: the program needs the view's place on the panel)
             screen.post { start() }
         } else if (core.running) {
-            lifeNote("shell: resume (window focus ${hasWindowFocus()})")
+            // The display lab's settings first (the Lab screen may have changed them meanwhile):
+            // in force for the core's redraw at the resume, with no restart.
+            val lab = Lab.load(this)
+            lifeNote("shell: resume (window focus ${hasWindowFocus()}), display lab ${Lab.envText(lab)}")
+            wire.lab(lab)
             wire.life(Wire.LIFE_RESUME); core.send(wire)
         }
         watchTurn(true)

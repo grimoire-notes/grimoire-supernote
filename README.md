@@ -53,6 +53,13 @@ standard output (`@ready`, `@damage`, `@refresh`) and logs on its standard error
 for the screen, so the shell can repaint Grimoire's picture whenever the system redraws. Without
 the driver (an unknown firmware) the program draws into that file only and the shell shows it.
 
+A second launcher entry, "Grimoire Lab" (`LabActivity`), holds the display lab: how live ink goes
+(today's dots, the split, or grays in a driver mode of the owner's), how ghosts are cleaned (the
+firmware's flash, a region update in a driver mode of his, or both) and a tone curve on the grays.
+The shell keeps the choice and tells the program at its start (`GRIMOIRE_LAB`) and at every resume
+(the wire's `LAB` record), so it applies without a restart; the first option of each is the port as
+it was. `crates/platform/src/lab.rs` has what each does; driver modes 16 to 21 are never sent.
+
 ## Building
 
 Needs JDK 21, the Android SDK (platform 34, build-tools 34.0.0), NDK 27.3.13750724 and CMake 3.22.1.

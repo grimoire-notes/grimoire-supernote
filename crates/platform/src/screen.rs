@@ -5,10 +5,17 @@
 //!
 //! | the core asks | the panel gets |
 //! |---|---|
-//! | Fast (live ink) | a fast binary update: the rect's changed pixels in black and white dots (an ordered dither, by the core's rule) |
+//! | Fast (live ink) | a fast binary update: the rect in black and white dots (an ordered dither); or as the display lab says (below) |
 //! | Ui | a gray update of the rect; a flash after it when it is half the panel or more, unless nobody asked for it (note 5) |
 //! | Clean | a gray update of the rect, then a flash (note 5) |
 //! | Full | a gray update of the whole screen, then a flash (note 5) |
+//!
+//! The display lab (lab.rs, the shell's "Grimoire Lab" screen) switches three things at run time,
+//! its first option of each being the above: live ink as dots, by the core's rule left of the
+//! middle (split), or as the pen's grays in a driver mode of the owner's (fast gray); the flash, or a
+//! region update of the refreshed area in a mode of his (`region_clean`), or both; and a tone curve
+//! on the grays a gray update stages (`Lut`). Modes that change the driver's state are never sent
+//! (`lab_update`).
 //!
 //! An update is sent whatever its own session sent before, wherever the other session or the
 //! system may have drawn since (notes 2 and 6). What the panel taught (the owner's tablet,
@@ -102,17 +109,21 @@
 //! so the gray bytes of the unchanged pixels are already there, as the last gray update left them:
 //! only the changed pixels are written, and the request goes out as a large frame's does. That
 //! needs a record of what the panel was last told (`Shadow`); until it holds for the whole panel
-//! (after a whole gray picture), a pen update is dithered whole, as before. While `LIVE_SPLIT`
-//! holds, the rule is used on the left half of the logical screen only, to be judged beside the
-//! right half's old way. A pen update the driver's queue refused goes out with the next one
-//! (`owed_pen`): never the gray way and never alone, for that would put a gray update into a
-//! stroke still being drawn.
+//! (after a whole gray picture), a pen update is dithered whole, as before. Where the rule is used
+//! is the display lab's live ink (`by_rule_until`): nowhere for today's dots (every pen update
+//! dithered whole, as on port main), the left half of the logical screen for the split (the test
+//! builds 0.26 to 0.28, to be judged beside the right half's old way). Fast gray (`gray_rows`) writes
+//! the pen's grays as 4-bit values, no dots, by the same record: only the pixels whose gray changed
+//! while it holds, the whole rect while it does not; and asks for them in the lab's mode and flags.
+//! A pen update the driver's queue refused goes out with the next one (`owed_pen`): never the gray
+//! way and never alone, for that would put a gray update into a stroke still being drawn.
 //!
 //! Without the driver (an unknown layout, a firmware that refuses): the shell draws. Either way
 //! each present copies its rect into the screen both processes share (except while the panel is
 //! away: note 8), because the shell repaints from it when the system redraws around something of
 //! its own (its toolbar), and the platform repaints from it when that is gone.
 
+use crate::lab::{self, Lab, Live, Lut};
 use fasteink_sys::{Mode, Planes, Presented, Session};
 use grimoire::prelude::*;
 use grimoire::util::qlog_str;
@@ -138,11 +149,6 @@ fn live_dot(v: u8, x: i32, y: i32) -> u8 {
         0
     }
 }
-
-/// Live ink by the core's rule (`ink_rows`) on the left half of the logical screen only, and the
-/// right half's pixels dithered whole as before, so that the owner can judge the two side by side
-/// in one build. false: the rule on the whole screen.
-const LIVE_SPLIT: bool = true;
 
 /// What the panel was last told, kept for live ink by the core's rule: its own devices keep the
 /// same two records (display_fbink.rs, `g_shown` and `g_previous`), and its fbpack moves only the
@@ -354,6 +360,40 @@ pub(crate) struct Screen {
     waking: Waking,
     woke_at: u32,
     wake_logged: u32,
+    /// the display lab's settings (lab.rs), its tone as a table, and whether the log has them
+    lab: Lab,
+    lut: Lut,
+    lab_told: bool,
+    /// what the gray updates refreshed since the last clean (the panel's pixels): a region clean's
+    /// area (`region_clean`)
+    clean_area: Rect,
+    /// region cleans asked for so far, and whether the log heard that live ink in gray cannot be
+    /// had here
+    cleans: u32,
+    gray_live_told: bool,
+}
+
+/// What became of a region clean (`region_clean`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Cleaned {
+    /// the lab's cleaning sends none, or the panel is not drawn through the driver
+    Nothing,
+    /// the driver took it, over this area
+    Sent(Rect),
+    /// the driver's queue stayed full: the area is kept for the next clean
+    Busy,
+    /// the driver refused it, or it cannot be had here
+    Refused,
+}
+
+/// A region update of the panel's planes in a mode the display lab may have picked: never one of
+/// the modes that change the driver's state, whoever asks (lab.rs, `mode_allowed`).
+#[allow(clippy::too_many_arguments)]
+fn lab_update(planes: &mut Planes, left: i32, top: i32, right: i32, bottom: i32, index: i32, mode: u8, flags: u8) -> Result<bool, String> {
+    if !lab::mode_allowed(mode) {
+        return Err(format!("mode {mode} is never sent ({})", lab::refused_why(mode)));
+    }
+    planes.update(left, top, right, bottom, index, mode, flags)
 }
 
 /// After a wake (the module's notes, 8): how many of the core's whole pictures are still to be
@@ -393,6 +433,7 @@ const KIND_INK: u8 = 1;
 const KIND_WARM: u8 = 2;
 const KIND_GRAY: u8 = 4;
 const KIND_LARGE: u8 = 5;
+const KIND_CLEAN: u8 = 6;
 
 /// How many of a stroke's first fast updates are taken down; from what wait on (ms) a stroke's
 /// start counts as one that waited; and how many of those go into the log.
@@ -433,6 +474,7 @@ impl StrokeNote {
             KIND_WARM => "keep-awake",
             KIND_GRAY => "gray",
             KIND_LARGE => "large fast frame",
+            KIND_CLEAN => "region clean",
             _ => "none",
         };
         let gap = self.gap_ms.map_or("never".to_string(), |g| format!("{g} ms earlier"));
@@ -1017,6 +1059,143 @@ impl Screen {
     pub(crate) fn set_pen_mode(&mut self, on: bool) {
         self.pen_mode = on;
     }
+
+    /// The display lab's settings (lab.rs), in force from the next update: at the start, and at
+    /// every resume, before the core's redraw of the whole picture. The log has them at the first
+    /// and at every change. Nothing the panel shows is forgotten for it: the record keeps the
+    /// core's grays whatever the tone, and holds for dots and grays alike.
+    pub(crate) fn set_lab(&mut self, lab: Lab) {
+        let changed = lab != self.lab;
+        if lab.tone != self.lab.tone {
+            self.lut = Lut::of(lab.tone);
+        }
+        if lab.live != self.lab.live {
+            // (the next pen updates are timed in the log again, the new way's)
+            self.pen_timed = 0;
+        }
+        self.lab = lab;
+        if changed || !self.lab_told {
+            self.lab_told = true;
+            qlog_str(&lab.line());
+        }
+    }
+    pub(crate) fn lab(&self) -> Lab {
+        self.lab
+    }
+
+    /// Where the pen's updates by the core's rule end, on the logical screen's x (`ink_rows`): the
+    /// display lab's live ink. Split: the middle. Today's dots: nowhere, so every pen update is
+    /// dithered whole, as on port main. Fast gray goes its own way (`gray_rows`).
+    fn by_rule_until(&self, lw: i32) -> i32 {
+        match self.lab.live {
+            Live::Split => lw / 2,
+            Live::FastBinary => 0,
+            Live::FastGray { .. } => lw,
+        }
+    }
+
+    /// The driver mode and flags the pen's own updates are asked for in: the fast kind's, or the
+    /// display lab's for live ink in gray.
+    fn live_mode(&self) -> (u8, u8) {
+        match self.lab.live {
+            Live::FastGray { mode, flags } => (mode, flags),
+            _ => (DIRECT_MODE, DIRECT_FLAGS),
+        }
+    }
+
+    /// A firmware flash went out (lib.rs, `clean_due`): the whole panel was driven again, so a
+    /// region clean's area starts afresh.
+    pub(crate) fn flashed(&mut self) {
+        self.clean_area = RECT_EMPTY;
+    }
+    /// A gray update over panel rect r went out (or is owed): part of the next region clean's area.
+    fn refreshed(&mut self, r: Rect) {
+        self.clean_area = rect_union(self.clean_area, r);
+    }
+
+    /// A clean is due (flash.rs said so: the burst is over and the pen is out of the way) and the
+    /// display lab's cleaning is a region update (lab.rs). The area the gray updates refreshed since
+    /// the last clean, or the whole panel when none did (a repair, a clean after a turn), is staged
+    /// again from the shared screen, the newest picture, toned, into the plane the gray kind draws
+    /// on, and asked for as one region update in the lab's mode and flags. No flash: whether the
+    /// mode drives unchanged pixels (and so wipes ghosts inside the rect) is what the owner judges.
+    /// A full queue gets the gray update's short wait. Each is written down.
+    pub(crate) fn region_clean(&mut self) -> Cleaned {
+        let Some((mode, flags)) = self.lab.clean_mode() else { return Cleaned::Nothing };
+        if !self.driver() {
+            return Cleaned::Nothing;
+        }
+        let whole = Rect { x: 0, y: 0, w: self.w, h: self.h };
+        let area = if rect_is_empty(self.clean_area) { whole } else { rect_intersect(self.clean_area, whole) };
+        self.cleans += 1;
+        let n = self.cleans;
+        let told = |what: String| qlog_str(&format!("display lab: region clean #{n} of {}x{} at ({},{}) in mode {mode} flags {flags}: {what}", area.w, area.h, area.x, area.y));
+        // (the planes' plane for the fast kind is the gray kind's on this firmware: plane 0)
+        if !self.planes.as_ref().is_some_and(|p| p.binary_plane == 0) {
+            told("not sent, the gray kind's plane is not known here".to_string());
+            return Cleaned::Refused;
+        }
+        let (pw, x0, y0, invert) = (self.w as usize, self.x as usize, self.y as usize, self.invert);
+        let kept = self.shadow.image.len() == pw * self.h as usize;
+        let mut staged = false;
+        let planes = self.planes.as_mut().unwrap();
+        let (pstride, index) = (planes.stride, planes.binary_plane);
+        if let Some(shared) = self.shared.as_mut() {
+            let ink = shared.bytes();
+            let plane = planes.plane(index);
+            for row in area.y as usize..(area.y + area.h) as usize {
+                let at = row * pw + area.x as usize;
+                let plane_at = (row + y0) * pstride + area.x as usize + x0;
+                for i in 0..area.w as usize {
+                    let v = 255 - ink[at + i];
+                    plane[plane_at + i] = self.lut.get(v) >> 4;
+                    // (the panel is told the gray; the core's own was that, before inversion)
+                    if kept {
+                        self.shadow.image[at + i] = v;
+                        self.shadow.sent[at + i] = if invert { 255 - v } else { v };
+                    }
+                }
+            }
+            staged = true;
+        }
+        let began = std::time::Instant::now();
+        let (l, t, r, b) = (area.x + self.x, area.y + self.y, area.x + area.w + self.x, area.y + area.h + self.y);
+        let mut asked = lab_update(planes, l, t, r, b, index, mode, flags);
+        let mut tries = 0;
+        while matches!(asked, Ok(false)) && tries < 25 {
+            sleep_ms(2);
+            tries += 1;
+            asked = lab_update(planes, l, t, r, b, index, mode, flags);
+        }
+        let ms = began.elapsed().as_millis();
+        if staged && !rect_is_empty(rect_intersect(area, Rect { x: self.w - 2, y: self.h - 1, w: 2, h: 1 })) {
+            // (the keep-awake's two pixels are the core's own gray now, as after a repaint)
+            self.warm_flipped = None;
+        }
+        match asked {
+            Ok(true) => {
+                self.presents += 1;
+                self.took_update(KIND_CLEAN);
+                self.clean_area = RECT_EMPTY;
+                // (it replaced what fast damage was owed inside it, as a gray update does)
+                self.gray_covers(area);
+                if staged && area == whole {
+                    self.shadow.learn();
+                }
+                told(format!("sent{} (the driver's call took {ms} ms)", if staged { ", from the shared screen" } else { ", the plane as it stood" }));
+                Cleaned::Sent(area)
+            }
+            Ok(false) => {
+                told(format!("the driver's queue stayed full for {ms} ms; the area waits for the next clean"));
+                Cleaned::Busy
+            }
+            Err(e) => {
+                self.shadow.forget("a refusal");
+                told(format!("refused ({e})"));
+                Cleaned::Refused
+            }
+        }
+    }
     pub(crate) fn pen_mode(&self) -> bool {
         self.pen_mode
     }
@@ -1039,6 +1218,7 @@ impl Screen {
         let mut shared = self.shared.as_mut().map(|s| s.bytes());
         let kept = self.shadow.image.len() == w * ph as usize;
         let Shadow { image, sent, .. } = &mut self.shadow;
+        let lut = &self.lut;
         for row in r.y..r.y + r.h {
             let (mut from, step) = walk(rot, pw, ph, stride, r.x, row);
             let to = row as usize * w + r.x as usize;
@@ -1048,9 +1228,12 @@ impl Screen {
                 from += step;
                 let v = if invert { 255 - core } else { core };
                 let shown = if binary { live_dot(v, r.x + i as i32, row) } else { v };
-                dst[i * 4] = shown;
-                dst[i * 4 + 1] = shown;
-                dst[i * 4 + 2] = shown;
+                // (the display lab's tone, on a gray update's pixels only: the shared screen and
+                // the record keep the core's)
+                let staged = if binary { shown } else { lut.get(shown) };
+                dst[i * 4] = staged;
+                dst[i * 4 + 1] = staged;
+                dst[i * 4 + 2] = staged;
                 dst[i * 4 + 3] = 255;
                 if let Some(s) = shared.as_deref_mut() {
                     s[to + i] = 255 - v;
@@ -1086,14 +1269,14 @@ impl Screen {
     /// dithers the pixels whose gray changed since the record's, toward what the record says the
     /// panel shows, and only those reach the plane. The bytes of the others are left as
     /// the last update put them, gray ones included, which the fast session would refuse. Left of
-    /// `LIVE_SPLIT`'s line the rule is used while the record holds; right of it, or while it does
-    /// not, every pixel of the rect is dithered whole and written, as before the rule. The record
-    /// and the shared screen follow either way. Answers how many pixels reached the plane, and how
-    /// many of the rect's were by the rule.
+    /// the line the display lab's live ink draws (`by_rule_until`) the rule is used while the record
+    /// holds; right of it, or while it does not, every pixel of the rect is dithered whole and
+    /// written, as before the rule. The record and the shared screen follow either way. Answers how
+    /// many pixels reached the plane, and how many of the rect's were by the rule.
     fn ink_rows(&mut self, screen: &Canvas, r: Rect) -> (u32, u32) {
         let lr = self.to_logical(r);
         let (lw, _) = self.logical();
-        let by_rule_until = if LIVE_SPLIT { lw / 2 } else { lw };
+        let by_rule_until = self.by_rule_until(lw);
         let (pw, ph, rot, invert, known) = (self.w, self.h, self.rot, self.invert, self.shadow.known);
         let (x0, y0) = (self.x as isize, self.y as isize);
         let stride = screen.stride as usize;
@@ -1149,6 +1332,56 @@ impl Screen {
         (written, ruled)
     }
 
+    /// The pen's update of panel rect r as grays (the display lab's live ink in gray), written
+    /// straight into the pen's plane as 4-bit values, no dots, with the lab's tone: while the record
+    /// holds, only the pixels whose gray changed since it (the core's rule, without its dither: the
+    /// others keep the bytes the last update left); while it does not, the whole rect. The record
+    /// and the shared screen follow, with the core's own grays. Answers how many pixels reached the
+    /// plane, and how many of the rect's were by the rule.
+    fn gray_rows(&mut self, screen: &Canvas, r: Rect) -> (u32, u32) {
+        let lr = self.to_logical(r);
+        let (pw, ph, rot, invert, known) = (self.w, self.h, self.rot, self.invert, self.shadow.known);
+        let (x0, y0) = (self.x as isize, self.y as isize);
+        let stride = screen.stride as usize;
+        let planes = self.planes.as_mut().unwrap();
+        let (pstride, index) = (planes.stride as isize, planes.binary_plane);
+        let plane = planes.plane(index);
+        let mut shared = self.shared.as_mut().map(|s| s.bytes());
+        if !known {
+            self.shadow.whole_since += 1;
+        }
+        let Shadow { image, sent, .. } = &mut self.shadow;
+        let lut = &self.lut;
+        let mut written = 0u32;
+        for ly in lr.y..lr.y + lr.h {
+            let row = &screen.px[ly as usize * stride..];
+            // (along a logical row the panel moves by a constant step, as in `ink_rows`)
+            let (fx0, fy0) = to_fb(rot, pw, ph, lr.x, ly);
+            let (fx1, fy1) = to_fb(rot, pw, ph, lr.x + 1, ly);
+            let (dx, dy) = ((fx1 - fx0) as isize, (fy1 - fy0) as isize);
+            let at = fy0 as isize * pw as isize + fx0 as isize;
+            let step = dy * pw as isize + dx;
+            let plane_at = (fy0 as isize + y0) * pstride + fx0 as isize + x0;
+            let plane_step = dy * pstride + dx;
+            for i in 0..lr.w as isize {
+                let core = row[(lr.x as isize + i) as usize];
+                let p = (at + i * step) as usize;
+                if let Some(s) = shared.as_deref_mut() {
+                    s[p] = if invert { core } else { 255 - core };
+                }
+                if known && sent[p] == core {
+                    continue;
+                }
+                let v = if invert { 255 - core } else { core };
+                sent[p] = core;
+                image[p] = v;
+                plane[(plane_at + i * plane_step) as usize] = lut.get(v) >> 4;
+                written += 1;
+            }
+        }
+        (written, if known { (lr.w * lr.h).max(0) as u32 } else { 0 })
+    }
+
     /// What the driver's queue refused, again: called at every round of the loop.
     pub(crate) fn settle_owed(&mut self) {
         if !self.open || self.gray.is_none() {
@@ -1176,10 +1409,11 @@ impl Screen {
             let at = row as usize * w + r.x as usize;
             for i in 0..r.w as usize {
                 let v = 255 - ink[at + i];
+                let toned = self.lut.get(v);
                 let px = &mut self.rgba[(at + i) * 4..(at + i) * 4 + 4];
-                px[0] = v;
-                px[1] = v;
-                px[2] = v;
+                px[0] = toned;
+                px[1] = toned;
+                px[2] = toned;
                 px[3] = 255;
                 // (the panel is told the gray; the core's own was that, before inversion)
                 if kept {
@@ -1273,9 +1507,10 @@ impl Screen {
             let ink = s.bytes();
             for i in 0..n {
                 let v = 255 - ink[i];
-                self.rgba[i * 4] = v;
-                self.rgba[i * 4 + 1] = v;
-                self.rgba[i * 4 + 2] = v;
+                let toned = self.lut.get(v);
+                self.rgba[i * 4] = toned;
+                self.rgba[i * 4 + 1] = toned;
+                self.rgba[i * 4 + 2] = toned;
                 self.rgba[i * 4 + 3] = 255;
                 if kept {
                     self.shadow.image[i] = v;
@@ -1285,6 +1520,7 @@ impl Screen {
         }
         self.warm_flipped = None;
         let whole = Rect { x: 0, y: 0, w: self.w, h: self.h };
+        self.refreshed(whole);
         match self.gray.as_mut().map(|gray| gray.present(&self.rgba, 0, 0, self.w, self.h, true)) {
             Some(Ok(Presented::Busy)) => {
                 // (the queue was full: the whole screen is owed, and goes out at the next round,
@@ -1355,8 +1591,14 @@ impl Screen {
             self.gray_stale = whole;
         }
         let direct = fast && self.planes.is_some() && r.w as i64 * r.h as i64 * DIRECT_FROM >= self.w as i64 * self.h as i64;
-        // The pen's own updates by the core's rule, where it can be had (the module's notes).
+        // The pen's own updates by the core's rule, where it can be had (the module's notes), as
+        // dots or, by the display lab's live ink, as grays.
         let ink = fast && !direct && self.ink_by_rule();
+        let gray_live = ink && matches!(self.lab.live, Live::FastGray { .. });
+        if fast && !direct && !ink && matches!(self.lab.live, Live::FastGray { .. }) && !self.gray_live_told {
+            self.gray_live_told = true;
+            qlog_str("display lab: live ink in gray needs the planes and the panel's record, not here: dots through the fast session instead");
+        }
         let put_back = self.warm_covered(r);
         if !direct && !ink {
             self.stage(screen, r, fast);
@@ -1414,7 +1656,7 @@ impl Screen {
             self.gray_stale = rect_union(self.gray_stale, r);
             let idle = if self.last_update == 0 { 0 } else { self.since_update() };
             let made = std::time::Instant::now();
-            let (written, ruled) = self.ink_rows(screen, r);
+            let (written, ruled) = if gray_live { self.gray_rows(screen, r) } else { self.ink_rows(screen, r) };
             if put_back {
                 // (the keep-awake's two pixels were put back in the record: into the plane as such,
                 // whether or not the core's gray there changed)
@@ -1422,10 +1664,11 @@ impl Screen {
             }
             let made_us = made.elapsed().as_micros();
             let (x, y) = (self.x, self.y);
+            let (mode, flags) = self.live_mode();
             let planes = self.planes.as_mut().unwrap();
             let index = planes.binary_plane;
             let began = std::time::Instant::now();
-            let result = match planes.update(left + x, top + y, right + x, bottom + y, index, DIRECT_MODE, DIRECT_FLAGS) {
+            let result = match lab_update(planes, left + x, top + y, right + x, bottom + y, index, mode, flags) {
                 Ok(true) => Ok(Presented::Sent),
                 Ok(false) => Ok(Presented::Busy),
                 Err(e) => Err(e),
@@ -1435,12 +1678,18 @@ impl Screen {
             // session's way, whose check, copy and record of the whole rect this replaces)
             if self.pen_timed < PEN_TIMED {
                 self.pen_timed += 1;
+                let how = if gray_live { format!(" in gray (mode {mode} flags {flags})") } else { String::new() };
                 qlog_str(&format!(
-                    "display: pen update #{} of {}x{}: {written} pixels written, {ruled} of its {} by the core's rule; made in {made_us} us, the driver's call {call_us} us",
+                    "display: pen update #{}{how} of {}x{}: {written} pixels written, {ruled} of its {} by the core's rule; made in {made_us} us, the driver's call {call_us} us{}",
                     self.pen_timed,
                     r.w,
                     r.h,
-                    r.w * r.h
+                    r.w * r.h,
+                    match &result {
+                        Ok(Presented::Busy) => " (the queue was full)",
+                        Err(_) => " (refused)",
+                        _ => "",
+                    }
                 ));
             }
             self.fast_waited(r, (call_us / 1000) as u32, idle);
@@ -1488,6 +1737,11 @@ impl Screen {
                 Err(_) => "refused",
             };
             self.turn_told(kind, forced_whole, outcome);
+        }
+        // Every gray update that reached the driver is part of the next region clean's area (a Full
+        // or a Clean the panel had already too: it still gets its clean).
+        if !fast && result.is_ok() {
+            self.refreshed(r);
         }
         // A whole gray picture that went out (or that the panel has already) is what the record
         // says, as staged: the pen's updates may go by the core's rule from here on.
@@ -1564,6 +1818,7 @@ impl Screen {
                     self.stage(screen, r, false);
                     if let Ok(Presented::Sent | Presented::Unchanged) = self.gray.as_mut().unwrap().present(&self.rgba, left, top, right, bottom, true) {
                         self.gray_covers(r);
+                        self.refreshed(r);
                     }
                 }
                 return Word::None;
@@ -1587,7 +1842,7 @@ impl Screen {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// How many of an 8x8 block's 64 pixels come out black for a gray.
@@ -1808,10 +2063,12 @@ mod tests {
     /// the next `refuse` it is asked for find its queue full, and the `fail` after those are
     /// refused outright. Its pixels are its own, or another stand-in's (`pixels_of`): on the
     /// tablet the gray session, the fast session and the planes all draw on plane 0 of one buffer.
-    /// The next update it takes keeps its caller `wait_ms` first, as a dozing driver does.
-    struct StandIn {
+    /// The next update it takes keeps its caller `wait_ms` first, as a dozing driver does. Each
+    /// update's flags are written down beside it (`flags`).
+    pub(crate) struct StandIn {
         buf: Vec<u8>,
         updates: Vec<(i32, i32, i32, i32, u8)>,
+        flags: Vec<u8>,
         refuse: u32,
         fail: u32,
         pixels_of: *mut StandIn,
@@ -1851,6 +2108,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(std::mem::take(&mut s.wait_ms)));
         }
         s.updates.push((u.left, u.top, u.right, u.bottom, u.mode));
+        s.flags.push(u.flags);
         0
     }
     unsafe extern "C" fn si_close(_ctx: *mut std::ffi::c_void) {}
@@ -1859,7 +2117,7 @@ mod tests {
     }
     /// A stand-in whose pixels are `pixels_of`'s (null: its own).
     fn stand_in_over(pixels_of: *mut StandIn) -> (fasteink_sys::fe_driver, *mut StandIn) {
-        let ctx = Box::into_raw(Box::new(StandIn { buf: Vec::new(), updates: Vec::new(), refuse: 0, fail: 0, pixels_of, wait_ms: 0 }));
+        let ctx = Box::into_raw(Box::new(StandIn { buf: Vec::new(), updates: Vec::new(), flags: Vec::new(), refuse: 0, fail: 0, pixels_of, wait_ms: 0 }));
         let driver = fasteink_sys::fe_driver {
             ctx: ctx as *mut std::ffi::c_void,
             query: Some(si_query),
@@ -1971,19 +2229,24 @@ mod tests {
         (s, gray, fast, planes)
     }
     /// What a stand-in took so far, and whether its next update is refused.
-    fn took(si: *mut StandIn) -> Vec<(i32, i32, i32, i32, u8)> {
+    pub(crate) fn took(si: *mut StandIn) -> Vec<(i32, i32, i32, i32, u8)> {
         // SAFETY: the stand-in is leaked, and only this thread touches it.
         unsafe { (*si).updates.clone() }
     }
-    fn refuse_next(si: *mut StandIn) {
+    /// The flags of each update a stand-in took, in order.
+    pub(crate) fn took_flags(si: *mut StandIn) -> Vec<u8> {
+        // SAFETY: as in took.
+        unsafe { (*si).flags.clone() }
+    }
+    pub(crate) fn refuse_next(si: *mut StandIn) {
         refuse_times(si, 1);
     }
-    fn refuse_times(si: *mut StandIn, n: u32) {
+    pub(crate) fn refuse_times(si: *mut StandIn, n: u32) {
         // SAFETY: as in took.
         unsafe { (*si).refuse = n };
     }
     /// A logical screen of one gray.
-    fn plain(w: i32, h: i32, v: u8) -> Canvas {
+    pub(crate) fn plain(w: i32, h: i32, v: u8) -> Canvas {
         let mut c = Canvas::default();
         assert_eq!(canvas_init(&mut c, w, h), 0);
         c.px.fill(v);
@@ -2390,8 +2653,9 @@ mod tests {
     /// As `through_stand_ins`, but as on the tablet: the gray session, the fast session and the
     /// planes draw on one buffer (its plane 0), and the record for the pen's updates by the core's
     /// rule is kept, as `open` keeps it there. The stand-ins come back: the gray session's (whose
-    /// buffer it is), the fast session's and the planes'.
-    fn through_one_plane(w: i32, h: i32, x: i32, y: i32) -> (Screen, *mut StandIn, *mut StandIn, *mut StandIn) {
+    /// buffer it is), the fast session's and the planes'. Live ink is the split (the test builds
+    /// 0.26 to 0.28), where the rule these tests are about is used: the left half.
+    pub(crate) fn through_one_plane(w: i32, h: i32, x: i32, y: i32) -> (Screen, *mut StandIn, *mut StandIn, *mut StandIn) {
         const FIRMWARE: &str = "Chauvet.E103.2610191001.2559_release";
         let (gray_driver, gray) = stand_in();
         let (fast_driver, fast) = stand_in_over(gray);
@@ -2404,11 +2668,12 @@ mod tests {
         s.planes = Some(Planes::open_on(planes_driver, FIRMWARE).expect("the planes"));
         let n = (w * h) as usize;
         s.shadow = Shadow { image: vec![255; n], sent: vec![255; n], ..Shadow::default() };
+        s.lab.live = Live::Split;
         assert!(s.ink_by_rule());
         (s, gray, fast, planes)
     }
     /// The app's rect of plane 0 of the buffer the stand-ins share, row after row of the panel's w.
-    fn plane_of(si: *mut StandIn, s: &Screen) -> Vec<u8> {
+    pub(crate) fn plane_of(si: *mut StandIn, s: &Screen) -> Vec<u8> {
         // SAFETY: as in took.
         let buf = unsafe { &(*si).buf };
         let mut out = Vec::with_capacity((s.w * s.h) as usize);
@@ -2419,7 +2684,7 @@ mod tests {
         }
         out
     }
-    fn fail_next(si: *mut StandIn) {
+    pub(crate) fn fail_next(si: *mut StandIn) {
         // SAFETY: as in took.
         unsafe { (*si).fail = 1 };
     }
@@ -2878,10 +3143,11 @@ mod tests {
     }
 
     #[test]
-    fn while_split_the_rule_is_used_on_the_left_half_only() {
+    fn while_split_the_rule_is_used_on_the_left_half_only_and_todays_dots_dither_the_whole_rect() {
         let (pw, ph) = (160, 120);
-        let (mut s, gray, _fast, _planes) = through_one_plane(pw, ph, 0, 0);
-        for rot in [0, 1] {
+        let (mut s, gray, _fast, planes) = through_one_plane(pw, ph, 0, 0);
+        for (split, rot) in [(true, 0), (true, 1), (false, 0), (false, 1)] {
+            s.set_lab(Lab { live: if split { Live::Split } else { Live::FastBinary }, ..Lab::default() });
             s.set_rotation(rot);
             let (lw, lh) = s.logical();
             let paper = plain(lw, lh, 200);
@@ -2895,15 +3161,18 @@ mod tests {
             for ly in r.y..r.y + r.h {
                 for lx in r.x..r.x + r.w {
                     let got = plane[panel_index(&s, lx, ly)];
-                    if LIVE_SPLIT && lx >= lw / 2 {
-                        assert_eq!(got, dot_whole(200, lx, ly, false), "rot {rot}: right of the line, {lx},{ly} dithered whole");
+                    if !split || lx >= lw / 2 {
+                        assert_eq!(got, dot_whole(200, lx, ly, false), "split {split} rot {rot}: {lx},{ly} dithered whole");
                         dots += 1;
                     } else {
                         assert_eq!(got, 200 >> 4, "rot {rot}: left of the line, {lx},{ly} as the gray update left it");
                     }
                 }
             }
-            assert_eq!(dots, if LIVE_SPLIT { r.w / 2 * r.h } else { 0 });
+            assert_eq!(dots, if split { r.w / 2 * r.h } else { r.w * r.h }, "split {split}");
+            // the fast kind's mode and flags either way
+            assert_eq!(took(planes).last().unwrap().4, DIRECT_MODE);
+            assert_eq!(*took_flags(planes).last().unwrap(), DIRECT_FLAGS);
         }
     }
 
@@ -3031,5 +3300,298 @@ mod tests {
             s.set_rotation(k & 1);
         }
         assert_eq!(s.turns_told, TURNS_TOLD);
+    }
+
+    // ---- the display lab (lab.rs) ----
+
+    /// A shared screen for `s`, in a file of its own: its path, for the caller to remove.
+    pub(crate) fn share(s: &mut Screen, name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("grimoire-screen-{name}-{}", std::process::id()));
+        s.shared = Some(Shared::open(path.to_str().unwrap(), (s.w * s.h) as usize).unwrap());
+        path
+    }
+
+    #[test]
+    fn the_lab_is_todays_display_until_it_is_set_and_a_change_is_in_force_at_once() {
+        let s = Screen::default();
+        assert_eq!(s.lab(), Lab::default());
+        assert_eq!((s.by_rule_until(100), s.live_mode()), (0, (DIRECT_MODE, DIRECT_FLAGS)), "today's dots, in the fast kind's mode");
+        assert_eq!(s.lut, Lut::default());
+        let mut s = bare(12, 20, 0);
+        s.pen_timed = 5;
+        s.set_lab(Lab { live: Live::FastGray { mode: 8, flags: 1 }, ..Lab::default() });
+        assert_eq!((s.pen_timed, s.live_mode(), s.by_rule_until(100), s.lab_told), (0, (8, 1), 100, true), "the new way is timed in the log again");
+        s.pen_timed = 3;
+        s.set_lab(s.lab());
+        assert_eq!(s.pen_timed, 3, "the same settings again change nothing");
+        s.set_lab(Lab { live: Live::Split, tone: lab::Tone::Darker(2), ..Lab::default() });
+        assert_eq!((s.by_rule_until(100), s.live_mode(), s.lut.clone()), (50, (DIRECT_MODE, DIRECT_FLAGS), Lut::of(lab::Tone::Darker(2))));
+        s.set_lab(Lab::default());
+        assert_eq!((s.by_rule_until(100), s.lut.clone()), (0, Lut::default()), "Restore: today's");
+    }
+
+    #[test]
+    fn live_ink_in_gray_writes_the_pens_grays_in_the_labs_mode_and_only_where_they_changed() {
+        let (w, h) = (160, 120);
+        let (mut s, gray, fast, planes) = through_one_plane(w, h, 8, 4);
+        s.set_lab(Lab { live: Live::FastGray { mode: 8, flags: 1 }, ..Lab::default() });
+        // white paper with a gray ruling and an earlier stroke, as the gray update left them
+        let mut paper = plain(w, h, 255);
+        for x in 0..w {
+            for y in [58, 59] {
+                paper.px[(y * paper.stride + x) as usize] = 160;
+            }
+        }
+        for y in 30..90 {
+            paper.px[(y * paper.stride + 30) as usize] = 90;
+        }
+        s.present(&paper, Rect { x: 0, y: 0, w, h }, RefreshMode::Ui, false);
+        assert!(s.shadow.known);
+        let ruled = plane_of(gray, &s);
+        // a pencil stroke across the whole width: no split in gray
+        let mut c = paper.clone();
+        let mut pen = Pencil::new(14.0, 146.0, 58.0);
+        let mut between = 0;
+        for f in 0..PENCIL_FRAMES {
+            let r = pen.frame(&mut c);
+            s.present(&c, r, RefreshMode::Fast, false);
+            assert_eq!(*took(planes).last().unwrap(), (8 + r.x, 4 + r.y, 8 + r.x + r.w, 4 + r.y + r.h, 8), "frame {f}: in the lab's mode");
+            assert_eq!(*took_flags(planes).last().unwrap(), 1, "frame {f}: with the lab's flags");
+            let plane = plane_of(gray, &s);
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) as usize;
+                    if gray_at(&c, x, y) == gray_at(&paper, x, y) {
+                        assert_eq!(plane[i], ruled[i], "frame {f}: unchanged {x},{y} rewritten");
+                    } else {
+                        assert_eq!(plane[i], gray_at(&c, x, y) >> 4, "frame {f}: {x},{y} is not the core's gray");
+                        if plane[i] != 0 && plane[i] != 15 {
+                            between += 1;
+                        }
+                    }
+                    assert_eq!((s.shadow.image[i], s.shadow.sent[i]), (gray_at(&c, x, y), gray_at(&c, x, y)), "the record has the core's gray at {x},{y}");
+                }
+            }
+        }
+        assert!(between > 0, "the pencil's grays go as grays, not dots");
+        assert!(took(fast).is_empty(), "never through the fast session");
+        assert_eq!(took(gray).len(), 1, "nor the gray way");
+        // refused by the queue: owed as the pen's, and it goes with the next one, in gray
+        let r1 = Rect { x: 40, y: 20, w: 6, h: 6 };
+        let mut c2 = c.clone();
+        c2.px[(22 * c2.stride + 42) as usize] = 120;
+        refuse_next(planes);
+        s.present(&c2, r1, RefreshMode::Fast, false);
+        assert_eq!((s.owed_fast, s.owed_pen, s.owed_direct), (r1, true, false));
+        assert_eq!(plane_of(gray, &s)[(22 * w + 42) as usize], 120 >> 4, "in the plane already");
+        let r2 = Rect { x: 60, y: 20, w: 4, h: 4 };
+        s.present(&c2, r2, RefreshMode::Fast, false);
+        let u = rect_union(r1, r2);
+        assert_eq!(*took(planes).last().unwrap(), (8 + u.x, 4 + u.y, 8 + u.x + u.w, 4 + u.y + u.h, 8));
+        assert_eq!((s.owed_fast, s.owed_pen), (RECT_EMPTY, false));
+    }
+
+    #[test]
+    fn live_ink_in_gray_writes_the_whole_rect_while_the_panels_picture_is_not_known() {
+        let (w, h) = (160, 120);
+        let (mut s, gray, _fast, planes) = through_one_plane(w, h, 0, 0);
+        s.set_lab(Lab { live: Live::FastGray { mode: 15, flags: 0 }, ..Lab::default() });
+        let paper = plain(w, h, 200);
+        s.present(&paper, Rect { x: 0, y: 0, w, h }, RefreshMode::Ui, false);
+        s.stale_all();
+        assert!(!s.shadow.known);
+        // (what the system drew meanwhile, in the paper)
+        s.planes.as_mut().unwrap().plane(0)[14 * 1920 + 12] = 3;
+        let mut c = paper.clone();
+        c.px[(20 * c.stride + 20) as usize] = 40;
+        let r = Rect { x: 12, y: 14, w: 16, h: 12 };
+        s.present(&c, r, RefreshMode::Fast, false);
+        assert_eq!((*took(planes).last().unwrap(), *took_flags(planes).last().unwrap()), ((12, 14, 28, 26, 15), 0));
+        let plane = plane_of(gray, &s);
+        for y in r.y..r.y + r.h {
+            for x in r.x..r.x + r.w {
+                assert_eq!(plane[(y * w + x) as usize], gray_at(&c, x, y) >> 4, "{x},{y}: the whole rect, as grays");
+            }
+        }
+        assert_eq!(s.shadow.whole_since, 1, "counted for the log");
+    }
+
+    #[test]
+    fn the_tone_darkens_what_a_gray_update_stages_and_live_ink_only_when_it_is_gray() {
+        let (w, h) = (64, 48);
+        let (mut s, gray, _fast, _planes) = through_one_plane(w, h, 0, 0);
+        let path = share(&mut s, "tone");
+        let tone = Lab { tone: lab::Tone::Darker(1), ..Lab::default() };
+        s.set_lab(tone);
+        let lut = Lut::of(lab::Tone::Darker(1));
+        let c = numbered(w, h);
+        let whole = Rect { x: 0, y: 0, w, h };
+        // a gray update: the plane has the toned gray's four bits; the shared screen and the
+        // record have the core's
+        s.present(&c, whole, RefreshMode::Ui, false);
+        let plane = plane_of(gray, &s);
+        let ink = s.shared.as_mut().unwrap().bytes().to_vec();
+        let mut darker = 0;
+        for y in 0..h {
+            for x in 0..w {
+                let (i, v) = ((y * w + x) as usize, gray_at(&c, x, y));
+                assert_eq!(plane[i], lut.get(v) >> 4, "{x},{y}");
+                if lut.get(v) >> 4 < v >> 4 {
+                    darker += 1;
+                }
+                assert_eq!(ink[i], 255 - v, "the shared screen keeps the core's gray");
+                assert_eq!((s.shadow.image[i], s.shadow.sent[i]), (v, v), "so does the record");
+            }
+        }
+        assert!(darker > w * h / 4, "{darker} of {} a level darker or more", w * h);
+        // the repaint and an owed gray update go out from the shared screen: toned too
+        s.shared.as_mut().unwrap().bytes()[(5 * w + 5) as usize] = 255 - 128;
+        assert!(s.repaint());
+        let plane = plane_of(gray, &s);
+        assert_eq!(plane[(5 * w + 5) as usize], lut.get(128) >> 4);
+        assert!(plane.iter().zip(s.shared.as_mut().unwrap().bytes().iter()).all(|(p, k)| *p == lut.get(255 - k) >> 4));
+        s.shared.as_mut().unwrap().bytes()[(6 * w + 6) as usize] = 255 - 200;
+        s.owed_gray = Rect { x: 6, y: 6, w: 1, h: 1 };
+        s.settle_owed();
+        assert_eq!(plane_of(gray, &s)[(6 * w + 6) as usize], lut.get(200) >> 4);
+        // live ink as dots: the tone stays out of them
+        let paper = plain(w, h, 200);
+        let mut inked = paper.clone();
+        for x in 10..20 {
+            inked.px[(10 * inked.stride + x) as usize] = 120;
+        }
+        let r = Rect { x: 8, y: 8, w: 16, h: 6 };
+        for live in [Live::FastBinary, Live::FastGray { mode: 8, flags: 1 }] {
+            s.set_lab(Lab { live, ..tone });
+            s.present(&paper, whole, RefreshMode::Ui, false);
+            s.present(&inked, r, RefreshMode::Fast, false);
+            let plane = plane_of(gray, &s);
+            for y in r.y..r.y + r.h {
+                for x in r.x..r.x + r.w {
+                    let got = plane[(y * w + x) as usize];
+                    match live {
+                        Live::FastBinary => assert!(got == 0 || got == 15, "{x},{y}: {got} is no dot"),
+                        _ if gray_at(&inked, x, y) == 120 => assert_eq!(got, lut.get(120) >> 4, "{x},{y}: live ink in gray is toned"),
+                        _ => assert_eq!(got, lut.get(200) >> 4, "{x},{y}: the paper as the toned gray update left it"),
+                    }
+                    assert_eq!(s.shadow.sent[(y * w + x) as usize], gray_at(&inked, x, y));
+                }
+            }
+        }
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_region_clean_sends_the_refreshed_area_again_from_the_shared_screen_in_the_labs_mode() {
+        let (w, h) = (160, 120);
+        let (mut s, gray, _fast, planes) = through_one_plane(w, h, 8, 4);
+        let path = share(&mut s, "clean");
+        let whole = Rect { x: 0, y: 0, w, h };
+        // today's cleaning sends none
+        assert_eq!(s.region_clean(), Cleaned::Nothing);
+        s.set_lab(Lab { clean: lab::Clean::Region { mode: 4, flags: 0 }, tone: lab::Tone::Darker(2), ..Lab::default() });
+        let lut = Lut::of(lab::Tone::Darker(2));
+        let c = numbered(w, h);
+        // two gray updates: the area is both
+        let (a, b) = (Rect { x: 10, y: 10, w: 30, h: 20 }, Rect { x: 100, y: 70, w: 20, h: 30 });
+        s.present(&c, a, RefreshMode::Ui, false);
+        s.present(&c, b, RefreshMode::Clean, false);
+        let area = rect_union(a, b);
+        assert_eq!(s.clean_area, area);
+        // what live ink left in the plane since, inside the area, and a byte outside it
+        {
+            let p = s.planes.as_mut().unwrap().plane(0);
+            p[(4 + 15) * 1920 + 8 + 15] = 0;
+            p[(4 + 5) * 1920 + 8 + 5] = 7;
+        }
+        let before = plane_of(gray, &s);
+        let frames = took(planes).len();
+        assert_eq!(s.region_clean(), Cleaned::Sent(area));
+        assert_eq!(&took(planes)[frames..], &[(8 + area.x, 4 + area.y, 8 + area.x + area.w, 4 + area.y + area.h, 4)][..], "one region update in the lab's mode");
+        assert_eq!(*took_flags(planes).last().unwrap(), 0);
+        let plane = plane_of(gray, &s);
+        let ink = s.shared.as_mut().unwrap().bytes().to_vec();
+        let one = |x, y| Rect { x, y, w: 1, h: 1 };
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                if rect_contains_rect(area, one(x, y)) {
+                    // (the shared screen has the core's picture where it was presented: a and b)
+                    let v = 255 - ink[i];
+                    if rect_contains_rect(a, one(x, y)) || rect_contains_rect(b, one(x, y)) {
+                        assert_eq!(v, gray_at(&c, x, y));
+                    }
+                    assert_eq!(plane[i], lut.get(v) >> 4, "{x},{y}: the shared screen's gray, toned");
+                    assert_eq!((s.shadow.image[i], s.shadow.sent[i]), (v, v));
+                } else {
+                    assert_eq!(plane[i], before[i], "{x},{y}: outside the area, not written");
+                }
+            }
+        }
+        assert_eq!(plane[(5 * w + 5) as usize], 7);
+        assert_eq!((s.clean_area, s.last_kind), (RECT_EMPTY, KIND_CLEAN));
+        // nothing refreshed since (a repair): the whole panel, and the record holds for all of it
+        s.stale_all();
+        assert!(!s.shadow.known);
+        assert_eq!(s.region_clean(), Cleaned::Sent(whole));
+        assert!(s.shadow.known);
+        assert_eq!(*took(planes).last().unwrap(), (8, 4, 8 + w, 4 + h, 4));
+        // pen damage still owed inside the area is off the books after it, as after a gray update
+        s.present(&c, a, RefreshMode::Ui, false);
+        let mut c2 = c.clone();
+        c2.px[(15 * c2.stride + 15) as usize] = 3;
+        refuse_next(planes);
+        s.present(&c2, Rect { x: 14, y: 14, w: 3, h: 3 }, RefreshMode::Fast, false);
+        assert!(s.owed_pen);
+        assert_eq!(s.region_clean(), Cleaned::Sent(a));
+        assert_eq!((s.owed_fast, s.owed_pen), (RECT_EMPTY, false));
+        // a queue that stays full: the area waits for the next clean
+        s.present(&c, b, RefreshMode::Ui, false);
+        refuse_times(planes, 26);
+        assert_eq!(s.region_clean(), Cleaned::Busy);
+        assert_eq!(s.clean_area, b);
+        // refused outright: the record is not trusted
+        fail_next(planes);
+        assert_eq!(s.region_clean(), Cleaned::Refused);
+        assert!(!s.shadow.known);
+        // a firmware flash: the area starts afresh
+        s.flashed();
+        assert_eq!(s.clean_area, RECT_EMPTY);
+        // both: the same region update, in its own mode and flags
+        s.set_lab(Lab { clean: lab::Clean::Both { mode: 3, flags: 16 }, ..Lab::default() });
+        s.present(&c, b, RefreshMode::Ui, false);
+        assert_eq!(s.region_clean(), Cleaned::Sent(b));
+        assert_eq!((took(planes).last().unwrap().4, *took_flags(planes).last().unwrap()), (3, 16));
+        // a gray update the queue refused is part of the area too
+        refuse_times(gray, 26);
+        s.present(&c, a, RefreshMode::Ui, false);
+        assert_eq!((s.owed_gray, s.clean_area), (a, a));
+        // without the driver: nothing
+        s.open = false;
+        assert_eq!(s.region_clean(), Cleaned::Nothing);
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn modes_that_change_the_drivers_state_never_reach_it_whoever_asks() {
+        let (w, h) = (64, 48);
+        let (mut s, gray, _fast, planes) = through_one_plane(w, h, 0, 0);
+        let path = share(&mut s, "forbidden");
+        let c = numbered(w, h);
+        s.present(&c, Rect { x: 0, y: 0, w, h }, RefreshMode::Ui, false);
+        for mode in 16..=21u8 {
+            // (past the lab's own check, as a mistake would be)
+            s.lab = Lab { live: Live::FastGray { mode, flags: 1 }, clean: lab::Clean::Region { mode, flags: 0 }, tone: lab::Tone::Off };
+            let grays = took(gray).len();
+            s.present(&c, Rect { x: 3, y: 3, w: 5, h: 5 }, RefreshMode::Fast, false);
+            assert_eq!(took(gray).len(), grays + 1, "mode {mode}: the pen's update went the gray way instead");
+            assert_eq!(s.region_clean(), Cleaned::Refused, "mode {mode}");
+            assert!(lab_update(s.planes.as_mut().unwrap(), 0, 0, 4, 4, 0, mode, 0).is_err());
+        }
+        assert!(took(planes).iter().all(|u| !(16..=21).contains(&u.4)), "{:?}", took(planes));
+        drop(s);
+        let _ = std::fs::remove_file(&path);
     }
 }

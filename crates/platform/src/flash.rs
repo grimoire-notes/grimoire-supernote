@@ -36,6 +36,10 @@
 //!
 //! Every flash said is written down with how long the pen held it and when the tip last touched,
 //! beside the shell's line for the call (same clock), so the log shows each of the gate's choices.
+//!
+//! The display lab (lab.rs) can make what goes out when a flash is due a region update of the
+//! driver's instead, or as well (lib.rs, `clean_due`): the same gate, the same burst and the same
+//! repair times it.
 
 use std::collections::VecDeque;
 

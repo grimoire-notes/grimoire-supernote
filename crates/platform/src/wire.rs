@@ -13,10 +13,14 @@
 //! | 6 TURN | u8 quarter turns clockwise the tablet is held at (0 upright), from the system's sensor |
 //! | 7 HID | i32 device, u8 came (1) or went (0), u8 controller (1) or keyboard (0), u16 vendor, u16 product, u8 name length, the name |
 //! | 8 HAT | i32 device, u8 axis (0 across, 1 down), i8 value (-1, 0, 1) |
+//! | 9 LAB | the display lab's seven numbers (lab.rs): u8 live ink, u8 its mode, u8 its flags, u8 cleaning, u8 its mode, u8 its flags, u8 tone |
 //!
 //! A key's scan code is the device's own number for it (the Linux input code), which is what the
 //! core's shortcuts are written in; `device` is the system's id for the keyboard or controller it
 //! came from, as HID announced it (-1 from a shell that does not say).
+//!
+//! LAB comes before every LIFE_RESUME (and the same numbers in GRIMOIRE_LAB at the start), so a
+//! change made on the shell's Lab screen is in force for the core's redraw at the resume.
 //!
 //! Positions are screen pixels. Times are nanoseconds on the clock the system stamps input with
 //! (CLOCK_MONOTONIC). Tilt is in degrees from upright, x lean and y lean.
@@ -29,6 +33,7 @@ pub const BATTERY: u16 = 5;
 pub const TURN: u16 = 6;
 pub const HID: u16 = 7;
 pub const HAT: u16 = 8;
+pub const LAB: u16 = 9;
 
 pub const HEADER: usize = 4;
 
@@ -117,6 +122,8 @@ pub enum Record {
     Battery { percent: i32, charging: bool },
     /// How the tablet is held: quarter turns clockwise, 0..3.
     Turn(u8),
+    /// The display lab's numbers, as the shell has them (lab.rs reads them).
+    Lab([u8; crate::lab::NUMBERS]),
     /// A kind this build does not know, or a payload too short for its kind: skipped.
     Other(u16),
 }
@@ -192,6 +199,11 @@ pub fn parse(buf: &[u8]) -> Option<(Record, usize)> {
         LIFE if len >= 1 => Record::Life(p[0]),
         BATTERY if len >= 2 => Record::Battery { percent: p[0] as i8 as i32, charging: p[1] != 0 },
         TURN if len >= 1 => Record::Turn(p[0] & 3),
+        LAB if len >= crate::lab::NUMBERS => {
+            let mut n = [0u8; crate::lab::NUMBERS];
+            n.copy_from_slice(&p[..crate::lab::NUMBERS]);
+            Record::Lab(n)
+        }
         other => Record::Other(other),
     };
     Some((record, HEADER + len))
@@ -257,6 +269,10 @@ pub fn encode(record: &Record, out: &mut Vec<u8>) {
             out.push(*quarters);
             TURN
         }
+        Record::Lab(n) => {
+            out.extend_from_slice(n);
+            LAB
+        }
         Record::Other(kind) => *kind,
     };
     let len = (out.len() - start - HEADER) as u16;
@@ -280,6 +296,8 @@ mod tests {
             Record::Life(LIFE_COVERED),
             Record::Battery { percent: -1, charging: true },
             Record::Turn(3),
+            Record::Lab([1, 8, 1, 2, 4, 0, 3]),
+            Record::Lab(crate::lab::Lab::default().numbers()),
         ];
         let mut bytes = Vec::new();
         for r in &records {
@@ -311,5 +329,21 @@ mod tests {
         // a known kind whose payload is too short for it is skipped by its length too
         let short = [PEN as u8, 0, 2, 0, 9, 9];
         assert_eq!(parse(&short), Some((Record::Other(PEN), 6)));
+        let short = [LAB as u8, 0, 6, 0, 1, 8, 1, 2, 4, 0];
+        assert_eq!(parse(&short), Some((Record::Other(LAB), 10)));
+        // a LAB from a newer shell with more numbers: the seven are read, the rest skipped
+        let long = [LAB as u8, 0, 9, 0, 2, 8, 1, 1, 4, 0, 1, 77, 78, 99];
+        assert_eq!(parse(&long), Some((Record::Lab([2, 8, 1, 1, 4, 0, 1]), 13)));
+    }
+
+    #[test]
+    fn the_lab_record_is_what_the_shells_writer_puts() {
+        // Wire.kt's lab(): kind 9, length 7, the seven numbers in the Lab's order
+        let mut bytes = Vec::new();
+        encode(&Record::Lab([1, 8, 1, 2, 4, 0, 3]), &mut bytes);
+        assert_eq!(bytes, [9, 0, 7, 0, 1, 8, 1, 2, 4, 0, 3]);
+        let (lab, notes) = crate::lab::Lab::from_numbers([1, 8, 1, 2, 4, 0, 3]);
+        assert!(notes.is_empty());
+        assert_eq!(lab.line(), "display lab: live ink fast gray in mode 8 flags 1; cleaning region clean in mode 4 flags 0 and the firmware flash; tone darker C (gamma 1.8 on darkness)");
     }
 }

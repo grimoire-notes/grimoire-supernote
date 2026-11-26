@@ -109,6 +109,8 @@ class Core(private val context: Context, private val listener: Listener) {
             env["GRIMOIRE_DPI"] = dpi.toString()
             env["GRIMOIRE_FIRMWARE"] = Build.DISPLAY
             env["GRIMOIRE_SCREEN_FILE"] = screenFile.path
+            // The display lab's settings from the start (the Lab screen keeps them; Lab.kt).
+            env["GRIMOIRE_LAB"] = Lab.envText(Lab.load(context))
             env["HOME"] = context.filesDir.path
             env["TMPDIR"] = context.cacheDir.path
             val locale = Locale.getDefault()

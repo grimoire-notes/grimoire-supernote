@@ -18,6 +18,7 @@
 //! | GRIMOIRE_DPI | the panel's dots per inch (300 when absent) |
 //! | GRIMOIRE_FIRMWARE | the firmware's build name |
 //! | GRIMOIRE_SCREEN_FILE | a file the shell maps too, for the screen |
+//! | GRIMOIRE_LAB | the display lab's seven numbers, split by commas ("0,8,1,0,4,0,0" is today's display): live ink, its mode, its flags, cleaning, its mode, its flags, tone (crates/platform/src/lab.rs). Absent: today's display |
 //! | PATH | the shell's bin folder first, where its curl is the port's fetcher (libgrimoire_fetch.so): the core runs curl by name for widget packages |
 //!
 //! The shell's two pipes do not stay on 0 and 1 (`move_pipes`): the program takes them to numbers
@@ -147,6 +148,7 @@ fn main() {
             screen_file: var("GRIMOIRE_SCREEN_FILE"),
             input_fd,
             output_fd,
+            lab: var("GRIMOIRE_LAB"),
         });
         grimoire::platform::register(&TABLET);
         // The font check's verdicts made under another glyph limit than the one in force go (state.rs).
