@@ -55,6 +55,18 @@
 //! shows its strokes as the core's grays, and so does a page made on the Kindle. Making that exact
 //! would need the core (it knows the tool and the paper of every stroke it draws): a proposal for
 //! the owner, not done here.
+//!
+//! Solid (0.32): the notes app's way, both halves. Its pen daemon writes every pixel its pen's
+//! bitmap covers at all as black and never draws the stroke again; the owner, after the 0.31 Lab:
+//! the notes app "feels "wet" because there's a smooth transition from off to on in the liquid
+//! pixels", where the port shows dots first and then a second, gray picture of the stroke. The
+//! display lab's live ink Solid (screen.rs) sends each pixel the pen's frame darkens by SOLID_FROM
+//! or more against what the panel shows as black, and nothing else (`solid_black`); the Ink
+//! "binary, no second pass" shows the gate's ink at the same threshold (`solid`), so the settle
+//! finds a pen stroke Solid drew already as it would show it, and sends nothing for it (screen.rs
+//! sends only the pixels that differ from what the panel shows). Binary's own threshold (half
+//! dark) would send every rim pixel from a 16th to half dark back to paper at the settle: the
+//! stroke thinner after the pen lifts, a second change on its edge.
 
 use crate::lab::Ink;
 use grimoire::prelude::*;
@@ -86,6 +98,18 @@ pub const CURVE_PAPER: f32 = 0.35;
 pub const EXTRUDE_FROM: f32 = 0.25;
 /// Binary: black from half dark, else the gray under it, no rim at all.
 pub const BINARY_FROM: f32 = 0.5;
+/// Solid's black point, in 255ths of relative darkness: a pixel at least SOLID_FROM/255 darker
+/// than what is under it (live ink: what the panel shows; the settle: its base) is black, the
+/// others are left. The notes app's daemon writes a pen pixel at level G >> 4 of its pen's bitmap,
+/// premultiplied, so black ink at any coverage is level 0 (the firmware's display library, read on
+/// the Mac). Here coverage is baked into the core's gray, and read back as relative darkness
+/// (base - v) / base, which over black ink is the coverage times the ink's opacity. 16 is one of
+/// the panel's levels (v >> 4): over white, every gray of 239 or darker (level 14 or darker), which
+/// is every pixel of the stroke that a gray settle shows as anything but paper. The ballpoint's
+/// column at 0.6 (254 106 42 38 54 186) is then 5 px of black, its soft rim included, with 254 the
+/// paper as level 15 shows it; the fineliner's (240 27 9 131) 3 px: the widths crisp + extrude
+/// gave them (5 and 3), one of the two the owner found closest to the notes app.
+pub const SOLID_FROM: u32 = 16;
 /// The gate's darkness: the new ink's 10th-percentile gray. 96 takes the ballpoint at every
 /// pressure down to 0.2 and keeps the highlighter (110 at its darkest) out.
 pub const GATE_P10: u8 = 96;
@@ -464,6 +488,7 @@ impl Records {
                 Some(if beside { 0 } else { out })
             }
             Ink::Binary => Some(binary(base, v)),
+            Ink::BinaryNoSecond => Some(solid(base, v)),
         }
     }
 }
@@ -500,6 +525,26 @@ pub fn binary(base: u8, v: u8) -> u8 {
     if v >= base {
         v
     } else if darkness(base, v) >= BINARY_FROM {
+        0
+    } else {
+        base
+    }
+}
+
+/// Whether gray v is at least SOLID_FROM/255 darker, relatively, than `under` (in whole numbers:
+/// 255 (under - v) >= SOLID_FROM under): live ink Solid's black (screen.rs), and `solid`'s.
+#[inline]
+pub fn solid_black(under: u8, v: u8) -> bool {
+    v < under && (under - v) as u32 * 255 >= SOLID_FROM * under as u32
+}
+
+/// The Ink "binary, no second pass" on an ink pixel: black where live ink Solid made it black
+/// (`solid_black` against its base), else its base.
+#[inline]
+pub fn solid(base: u8, v: u8) -> u8 {
+    if v >= base {
+        v
+    } else if solid_black(base, v) {
         0
     } else {
         base
@@ -547,6 +592,38 @@ mod tests {
         assert_eq!([0u8, 100, 127, 128, 200, 255].map(|v| binary(255, v)), [0, 0, 0, 255, 255, 255]);
         assert_eq!([0u8, 34, 35, 60].map(|v| binary(68, v)), [0, 0, 68, 68]);
         assert_eq!(binary(68, 90), 90, "not ink: its own gray");
+    }
+
+    #[test]
+    fn solid_is_black_from_a_16th_dark_the_ballpoints_rim_included() {
+        // over white: 239 and darker black (level 14 or darker), 240 and lighter the paper
+        for v in 0..=239u8 {
+            assert!(solid_black(255, v), "{v}");
+            assert_eq!(solid(255, v), 0, "{v}");
+        }
+        for v in 240..=255u8 {
+            assert!(!solid_black(255, v), "{v}");
+            assert_eq!(solid(255, v), 255, "{v}");
+        }
+        // every gray a settle shows as anything but paper is black, every other is paper
+        for v in 0..=255u8 {
+            assert_eq!(solid(255, v) == 0, v >> 4 < 15, "{v}");
+        }
+        // the ballpoint's column at 0.6: 5 px black, its rim with them; the fineliner's: 3 px
+        assert_eq!([254u8, 106, 42, 38, 54, 186].map(|v| solid(255, v)), [255, 0, 0, 0, 0, 0]);
+        assert_eq!([240u8, 27, 9, 131].map(|v| solid(255, v)), [255, 0, 0, 0]);
+        // Binary's own threshold sends the faint side of that rim back to paper (186: level 11)
+        assert_eq!([106u8, 42, 38, 54, 186].map(|v| binary(255, v)), [0, 0, 0, 0, 255]);
+        // over a gray ruling, relative to it; never lighter than the base; not ink: its own gray
+        assert_eq!([68u8, 64, 63, 0].map(|v| solid(68, v)), [68, 68, 0, 0]);
+        assert_eq!(solid(68, 90), 90);
+        assert!(!solid_black(0, 0), "black is never darker");
+        for base in [255u8, 200, 68, 34, 1] {
+            for v in 0..=255u8 {
+                assert!(solid(base, v) <= base.max(v));
+                assert_eq!(solid_black(base, v), solid(base, v) == 0 && v < base, "{base}/{v}");
+            }
+        }
     }
 
     /// A panel of w x h of one gray, its records started and trusted.

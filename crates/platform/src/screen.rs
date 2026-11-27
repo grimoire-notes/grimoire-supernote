@@ -10,13 +10,15 @@
 //! | Clean | a gray update of the rect, then a flash (note 5) |
 //! | Full | a gray update of the whole screen, then a flash (note 5) |
 //!
-//! The display lab (lab.rs, the shell's "Grimoire Lab" screen) switches four things at run time:
-//! live ink as dots (the default), or by the core's rule left of the middle (split); a region
-//! update of the refreshed area in a mode of the owner's (`region_clean`, the default since 0.31),
-//! the firmware's flash, or both; a tone curve on the grays a gray update stages (`Lut`); and the
-//! pen's strokes crisp when they settle (`crisp_area`, crisp.rs: ink pixels only, pencil kept
-//! gray). Modes that change the driver's state, and the ones the driver refused in probe 0.9 (0,
-//! 22, 23), are never sent (`lab_update`).
+//! The display lab (lab.rs, the shell's "Grimoire Lab" screen) switches these at run time: live
+//! ink as dots (the default), by the core's rule left of the middle (split), or solid (the notes
+//! app's way: each pixel the pen darkens black, nothing else sent), and the flags of its requests
+//! (1, or the notes app's 5); a region update of the refreshed area in a mode of the owner's
+//! (`region_clean`, the default since 0.31), the firmware's flash, or both; a tone curve on the
+//! grays a gray update stages (`Lut`); and the pen's strokes crisp when they settle (`crisp_area`,
+//! crisp.rs: ink pixels only, pencil kept gray), or binary with no second pass (the settle sends
+//! only what differs from the panel, `differs`). Modes that change the driver's state, and the
+//! ones the driver refused in probe 0.9 (0, 22, 23), are never sent (`lab_update`).
 //!
 //! An update is sent whatever its own session sent before, wherever the other session or the
 //! system may have drawn since (notes 2 and 6). What the panel taught (the owner's tablet,
@@ -134,12 +136,26 @@
 //! region clean shows the ink crisp again from them, and the shell's own layer (what a system
 //! redraw shows for a moment) shows the core's grays.
 //!
+//! The notes app's way (0.32; crisp.rs has the why and the threshold). Live ink Solid: while the
+//! core's pen mode is on (and in its tail), `ink_rows` writes only the pixels the frame darkened
+//! by crisp.rs's SOLID_FROM or more against what the record says the panel shows, and those in
+//! black; every other pixel of the rect is left as it is, neither dotted nor whitened, until the
+//! settle. Updates without the pen mode (an erase stroke, the lasso) go by the core's rule then,
+//! and while the record does not hold, every pen update is dithered whole, as before. The Ink
+//! "binary, no second pass": a settle after the pen's ink (a Ui of part of the panel with pen
+//! touches to judge, while the record holds) is staged as ever, then only the box of the pixels
+//! whose panel level differs from what the record said before is sent (with any pen update still
+//! owed inside it), or nothing: a pen stroke Solid drew is not drawn again; pencil, which the
+//! gate leaves gray, goes from its live black to the core's grays there. The record then holds
+//! exactly as after a whole send (outside the box the panel showed the same levels already); a
+//! whole picture, a Clean, a Full, a repaint and a region clean send everything, as ever.
+//!
 //! Without the driver (an unknown layout, a firmware that refuses): the shell draws. Either way
 //! each present copies its rect into the screen both processes share (except while the panel is
 //! away: note 8), because the shell repaints from it when the system redraws around something of
 //! its own (its toolbar), and the platform repaints from it when that is gone.
 
-use crate::crisp::{Records, Settled};
+use crate::crisp::{self, Records, Settled};
 use crate::lab::{self, Ink, Lab, Live, Lut};
 use fasteink_sys::{Mode, Planes, Presented, Session};
 use grimoire::prelude::*;
@@ -394,6 +410,11 @@ pub(crate) struct Screen {
     crisp_afresh_told: u32,
     crisp_lost_told: u32,
     crisp_none_told: bool,
+    /// the display lab's Ink "binary, no second pass": its settles so far, how many of them sent
+    /// nothing, and how many the log has
+    no_second: u32,
+    no_second_none: u32,
+    no_second_told: u32,
     /// the core's pen mode was on until just now: the next present is still the stroke's (the core
     /// flushes a stroke's last frame after the lift that turns the pen mode off)
     pen_tail: bool,
@@ -411,6 +432,8 @@ enum Onto {
 const CRISP_TOLD: u32 = 40;
 const CRISP_AFRESH_TOLD: u32 = 20;
 const CRISP_LOST_TOLD: u32 = 20;
+/// How many settles of the display lab's Ink "binary, no second pass" the log has.
+const NO_SECOND_TOLD: u32 = 40;
 /// How far (panel pixels) a stroke's last frame may reach past the rect of its earlier ones, when
 /// it goes out in a gray update (`present`): 64 is 5.4 mm, a frame's worth of pen at well over
 /// handwriting's speed. Changes farther away in that update (the toolbar's) are not the pen's.
@@ -1146,11 +1169,24 @@ impl Screen {
 
     /// Where the pen's updates by the core's rule end, on the logical screen's x (`ink_rows`): the
     /// display lab's live ink. Split: the middle. The default dots: nowhere, so every pen update is
-    /// dithered whole, as on port main.
+    /// dithered whole, as on port main. Solid: everywhere (the pen's updates with its pen mode on
+    /// go solid there instead, `ink_rows`; an erase stroke's and the lasso's by the rule, so that
+    /// nothing they leave unchanged is dithered again).
     fn by_rule_until(&self, lw: i32) -> i32 {
         match self.lab.live {
             Live::Split => lw / 2,
             Live::FastBinary => 0,
+            Live::Solid => lw,
+        }
+    }
+
+    /// The flags of live ink's mode 9 requests: the display lab's (1, or the notes app's 5), never
+    /// another (lab.rs, `live_flags_allowed`).
+    fn live_flags(&self) -> u8 {
+        if lab::live_flags_allowed(self.lab.live_flags) {
+            self.lab.live_flags
+        } else {
+            DIRECT_FLAGS
         }
     }
 
@@ -1256,6 +1292,61 @@ impl Screen {
             }
             _ => {}
         }
+    }
+
+    /// The record of what the panel was told (`Shadow::image`) over panel rect r, row after row.
+    fn told_in(&self, r: Rect) -> Vec<u8> {
+        let w = self.w as usize;
+        let mut out = Vec::with_capacity(r.w.max(0) as usize * r.h.max(0) as usize);
+        for row in r.y..r.y + r.h {
+            let at = row as usize * w + r.x as usize;
+            out.extend_from_slice(&self.shadow.image[at..at + r.w as usize]);
+        }
+        out
+    }
+
+    /// The box of the panel pixels of r whose record of what the panel was told differs now from
+    /// `before` (`told_in` before the update was staged) in the panel's level (toned, its upper
+    /// four bits: two grays of one level are the same on the glass), and how many there are: what
+    /// a gray update of r must send for the panel to show what the record says, while the record
+    /// holds. The pen's update still owed inside r goes too: its bytes are in the plane and the
+    /// record already, but not on the panel.
+    fn differs(&self, r: Rect, before: &[u8]) -> (Rect, u32) {
+        let (w, lut) = (self.w as usize, &self.lut);
+        let (mut x0, mut y0, mut x1, mut y1, mut n) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN, 0u32);
+        for (k, row) in (r.y..r.y + r.h).enumerate() {
+            let at = row as usize * w + r.x as usize;
+            let now = &self.shadow.image[at..at + r.w as usize];
+            let was = &before[k * r.w as usize..(k + 1) * r.w as usize];
+            for (i, _) in now.iter().zip(was).enumerate().filter(|(_, (a, b))| lut.get(**a) >> 4 != lut.get(**b) >> 4) {
+                let x = r.x + i as i32;
+                (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(row), y1.max(row));
+                n += 1;
+            }
+        }
+        let differ = if n == 0 { RECT_EMPTY } else { Rect { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 } };
+        (rect_union(differ, rect_intersect(self.owed_fast, r)), n)
+    }
+
+    /// A settle of the display lab's Ink "binary, no second pass" over panel rect r: the box it
+    /// sends (empty: nothing) and how many pixels differed, into the log for the first
+    /// NO_SECOND_TOLD, with how many sent nothing so far.
+    fn no_second_note(&mut self, r: Rect, send: Rect, differ: u32) {
+        self.no_second += 1;
+        self.no_second_none += rect_is_empty(send) as u32;
+        if self.no_second_told >= NO_SECOND_TOLD {
+            return;
+        }
+        self.no_second_told += 1;
+        let what = if rect_is_empty(send) {
+            "the panel shows it already: nothing sent".to_string()
+        } else {
+            format!("{differ} pixels differ from what the panel shows: {}x{} at ({},{}) sent", send.w, send.h, send.x, send.y)
+        };
+        qlog_str(&format!(
+            "display lab: no second pass #{}: the settle of {}x{} at ({},{}): {what}; {} of {} settles sent nothing",
+            self.no_second, r.w, r.h, r.x, r.y, self.no_second_none, self.no_second
+        ));
     }
 
     /// The core's picture moved under the crisp records (`why`: a turn, an inversion, a large fast
@@ -1476,9 +1567,14 @@ impl Screen {
     /// holds; right of it, or while it does not, every pixel of the rect is dithered whole and
     /// written, as before the rule. The record and the shared screen follow either way. With
     /// `touch` (the display lab's Ink, while the core's pen mode is on), every panel pixel whose
-    /// core gray this update changes is written down in the crisp records first. Answers how many
-    /// pixels reached the plane, and how many of the rect's were by the rule.
-    fn ink_rows(&mut self, screen: &Canvas, r: Rect, touch: bool) -> (u32, u32) {
+    /// core gray this update changes is written down in the crisp records first. With `solid`
+    /// (the display lab's live ink Solid, while the core's pen mode is on) the rule's pixels go
+    /// solid instead: a pixel this update darkens, by crisp.rs's SOLID_FROM or more against what
+    /// the record says the panel shows, is written black; every other pixel is left as it is (no
+    /// dot, no white), its new gray only in the record of the core's grays and the shared screen.
+    /// Answers how many pixels reached the plane, and how many of the rect's were by the rule (or
+    /// solid).
+    fn ink_rows(&mut self, screen: &Canvas, r: Rect, touch: bool, solid: bool) -> (u32, u32) {
         let lr = self.to_logical(r);
         let (lw, _) = self.logical();
         let by_rule_until = self.by_rule_until(lw);
@@ -1527,7 +1623,23 @@ impl Screen {
                         }
                     }
                 }
-                fbpack_row_cached(out, out_at, out_step, Some(&mut sent[..]), Some(&mut image[..]), at as usize, step, &row[from as usize..], n as i32, from, ly, 8, invert, true, rule);
+                if rule && solid {
+                    // The notes app's way: black where the pen darkened the pixel enough against
+                    // what the panel shows (inverted: white), nothing else (crisp.rs, Solid).
+                    let black = if invert { 255 } else { 0 };
+                    for i in 0..n {
+                        let p = (at + i as isize * step) as usize;
+                        let v = row[from as usize + i];
+                        let was = std::mem::replace(&mut sent[p], v);
+                        let shown = if invert { 255 - image[p] } else { image[p] };
+                        if v < was && crisp::solid_black(shown, v) {
+                            image[p] = black;
+                            out[(out_at as isize + i as isize * out_step) as usize] = black;
+                        }
+                    }
+                } else {
+                    fbpack_row_cached(out, out_at, out_step, Some(&mut sent[..]), Some(&mut image[..]), at as usize, step, &row[from as usize..], n as i32, from, ly, 8, invert, true, rule);
+                }
                 for i in 0..n as isize {
                     let dot = out[(out_at as isize + i * out_step) as usize];
                     if dot != KEPT {
@@ -1771,6 +1883,23 @@ impl Screen {
         let direct = fast && self.planes.is_some() && r.w as i64 * r.h as i64 * DIRECT_FROM >= self.w as i64 * self.h as i64;
         // The pen's own updates by the core's rule, where it can be had (the module's notes).
         let ink = fast && !direct && self.ink_by_rule();
+        // The display lab's Ink "binary, no second pass": the settle after the pen's ink (a Ui of
+        // part of the panel with the pen's touches still to be judged) sends only the pixels whose
+        // value now differs from what the record says the panel shows, as one gray update of their
+        // box, or nothing at all (`differs`). Only while the record holds for the whole panel, when
+        // it is what the panel shows; a whole picture (a page turned, a wake's, a repaint), a Clean
+        // and a Full go whole, as ever.
+        let only_differs = !fast
+            && mode == RefreshMode::Ui
+            && r != whole
+            && self.lab.ink == Ink::BinaryNoSecond
+            && self.crisp_on()
+            && self.crisp.takes_touches()
+            && !rect_is_empty(self.crisp.touch_box())
+            && self.shadow.known;
+        // (what the panel shows there, before anything is staged over it: the keep-awake's two
+        // pixels as they stand included)
+        let told_before = if only_differs { Some(self.told_in(r)) } else { None };
         let put_back = self.warm_covered(r);
         if !direct && !ink {
             if !fast && pen_live && self.crisp_on() && self.crisp.takes_touches() {
@@ -1787,6 +1916,15 @@ impl Screen {
                 self.crisp_area(r, Onto::Rgba);
             }
         }
+        // What the gray session sends of r: all of it, or only the box of what differs.
+        let send = match told_before {
+            Some(before) => {
+                let (send, differ) = self.differs(r, &before);
+                self.no_second_note(r, send, differ);
+                send
+            }
+            None => r,
+        };
         let began = std::time::Instant::now();
         let present_at = now_ms();
         // (one of the first turns' whole gray pictures, written down below: forced or not is
@@ -1851,7 +1989,11 @@ impl Screen {
             let idle = if self.last_update == 0 { 0 } else { self.since_update() };
             let made = std::time::Instant::now();
             let touch = pen_live && self.crisp_on() && self.crisp.takes_touches();
-            let (written, ruled) = self.ink_rows(screen, r, touch);
+            // (the display lab's live ink Solid: the pen's own updates, its pen mode on or the
+            // stroke's last frame; an erase stroke or the lasso goes by the core's rule)
+            let solid = pen_live && self.lab.live == Live::Solid;
+            let flags = self.live_flags();
+            let (written, ruled) = self.ink_rows(screen, r, touch, solid);
             if touch {
                 self.crisp.touched_in(r);
             }
@@ -1865,7 +2007,7 @@ impl Screen {
             let planes = self.planes.as_mut().unwrap();
             let index = planes.binary_plane;
             let began = std::time::Instant::now();
-            let result = match planes.update(left + x, top + y, right + x, bottom + y, index, DIRECT_MODE, DIRECT_FLAGS) {
+            let result = match planes.update(left + x, top + y, right + x, bottom + y, index, DIRECT_MODE, flags) {
                 Ok(true) => Ok(Presented::Sent),
                 Ok(false) => Ok(Presented::Busy),
                 Err(e) => Err(e),
@@ -1876,11 +2018,12 @@ impl Screen {
             if self.pen_timed < PEN_TIMED {
                 self.pen_timed += 1;
                 qlog_str(&format!(
-                    "display: pen update #{} of {}x{}: {written} pixels written, {ruled} of its {} by the core's rule; made in {made_us} us, the driver's call {call_us} us{}",
+                    "display: pen update #{} of {}x{}: {written} pixels written, {ruled} of its {} {}; made in {made_us} us, the driver's call {call_us} us in flags {flags}{}",
                     self.pen_timed,
                     r.w,
                     r.h,
                     r.w * r.h,
+                    if solid { "solid (only what the pen darkened, in black)" } else { "by the core's rule" },
                     match &result {
                         Ok(Presented::Busy) => " (the queue was full)",
                         Err(_) => " (refused)",
@@ -1901,10 +2044,15 @@ impl Screen {
             let took = began.elapsed().as_millis() as u32;
             self.fast_waited(r, took, idle);
             result
+        } else if rect_is_empty(send) {
+            // (the display lab's Ink, binary with no second pass: the panel shows the settle's
+            // picture already, the stroke as live ink Solid drew it, so nothing goes out)
+            Ok(Presented::Unchanged)
         } else {
+            let (left, top, right, bottom) = (send.x, send.y, send.x + send.w, send.y + send.h);
             // Forced where the fast session or the system has drawn since this session last sent;
             // elsewhere its own skip works, and the same picture is not sent twice (notes, 6).
-            let force = !rect_is_empty(rect_intersect(r, self.gray_stale));
+            let force = !rect_is_empty(rect_intersect(send, self.gray_stale));
             let gray = self.gray.as_mut().unwrap();
             let mut result = gray.present(&self.rgba, left, top, right, bottom, force);
             // A gray update is never the pen's: a full queue is worth a short wait.
@@ -1966,8 +2114,10 @@ impl Screen {
                     self.owed_direct = false;
                     self.owed_pen = false;
                 } else {
-                    self.gray_covers(r);
-                    if rect_contains_rect(r, self.gray_stale) {
+                    // (what went out is `send`: all of r, or the box of what differed, where the
+                    // rest of r is on the panel already and the pen's damage owed in r went too)
+                    self.gray_covers(send);
+                    if rect_contains_rect(send, self.gray_stale) {
                         self.gray_stale = RECT_EMPTY;
                     }
                 }
@@ -1991,12 +2141,12 @@ impl Screen {
                     // Never dropped: a region left out would stay wrong on the panel. It goes out
                     // again at the next round of the loop (`settle_owed`), forced, from the shared
                     // screen: over the fast damage owed there too, when there is that screen.
-                    self.owed_gray = rect_union(self.owed_gray, r);
-                    if rect_contains_rect(r, self.gray_stale) {
+                    self.owed_gray = rect_union(self.owed_gray, send);
+                    if rect_contains_rect(send, self.gray_stale) {
                         self.gray_stale = RECT_EMPTY;
                     }
                     if self.shared.is_some() {
-                        self.gray_covers(r);
+                        self.gray_covers(send);
                     }
                 }
             }
@@ -3724,7 +3874,8 @@ pub(crate) mod tests {
             assert_eq!(s.region_clean(), Cleaned::Refused, "mode {mode}");
             assert!(lab_update(s.planes.as_mut().unwrap(), 0, 0, 4, 4, 0, mode, 0).is_err());
         }
-        // the pen's own updates go in the fast kind's mode and flags, whatever the lab says
+        // the pen's own updates go in the fast kind's mode and live ink's flags (1 by default),
+        // whatever the region clean's are
         let mut c2 = c.clone();
         c2.px[(4 * c2.stride + 4) as usize] = 0;
         s.present(&c2, Rect { x: 3, y: 3, w: 5, h: 5 }, RefreshMode::Fast, false);
@@ -3760,14 +3911,18 @@ pub(crate) mod tests {
     /// frames (what the core's settle refreshes).
     #[allow(clippy::too_many_arguments)]
     fn write(s: &mut Screen, c: &mut Canvas, tool: ToolKind, seed: u32, x0: f32, x1: f32, y: f32, ink: bool) -> Rect {
-        write_with(s, c, tool, seed, x0, x1, y, ink, None)
+        write_with(s, c, tool, seed, x0, x1, y, ink, None, None)
     }
+
+    /// What a test looks at after each of a stroke's frames went out: the screen, the core's
+    /// picture, the frame's rect (logical).
+    type EachFrame<'a> = Option<&'a mut dyn FnMut(&Screen, &Canvas, Rect)>;
 
     /// `write`, its last frame merged into a Ui update with `tail_with` (logical), which something
     /// else (the toolbar) darkens to 40 at the same moment: the core's one rect at its strongest
-    /// mode, when a Ui was pending at the lift.
+    /// mode, when a Ui was pending at the lift. `each` is called after every frame.
     #[allow(clippy::too_many_arguments)]
-    fn write_with(s: &mut Screen, c: &mut Canvas, tool: ToolKind, seed: u32, x0: f32, x1: f32, y: f32, ink: bool, tail_with: Option<Rect>) -> Rect {
+    fn write_with(s: &mut Screen, c: &mut Canvas, tool: ToolKind, seed: u32, x0: f32, x1: f32, y: f32, ink: bool, tail_with: Option<Rect>, mut each: EachFrame) -> Rect {
         let mut params = ToolParams::default();
         tool_params_default(tool, &mut params);
         let mut stroke = stroke_new(tool, &params, seed);
@@ -3811,6 +3966,9 @@ pub(crate) mod tests {
                     None => {
                         s.present(c, r, RefreshMode::Fast, false);
                     }
+                }
+                if let Some(each) = each.as_deref_mut() {
+                    each(s, c, r);
                 }
                 all = rect_union(all, r);
                 frame = RECT_EMPTY;
@@ -3929,6 +4087,7 @@ pub(crate) mod tests {
                 }
             }
             Ink::Binary => crisp::binary(base, v),
+            Ink::BinaryNoSecond => crisp::solid(base, v),
         }
     }
 
@@ -4179,7 +4338,7 @@ pub(crate) mod tests {
             s.present(&c, Rect { x: 0, y: 0, w: lw, h: lh }, RefreshMode::Ui, false);
             // the toolbar's button, far from the stroke (more than TAIL_REACH), changes at the lift
             let toolbar = Rect { x: 4, y: lh - 24, w: 20, h: 20 };
-            let word = write_with(&mut s, &mut c, TOOL_BALLPOINT, 7, 16.0, lw as f32 - 16.0, lh as f32 * 0.3, true, Some(toolbar));
+            let word = write_with(&mut s, &mut c, TOOL_BALLPOINT, 7, 16.0, lw as f32 - 16.0, lh as f32 * 0.3, true, Some(toolbar), None);
             assert!(!rect_overlaps(rect_inflate(word, TAIL_REACH), toolbar));
             s.present(&c, word, RefreshMode::Ui, false);
             let plane = plane_of(gray, &s);
@@ -4257,6 +4416,273 @@ pub(crate) mod tests {
             }
         }
         assert!(black > 100, "{black}");
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // ---- the notes app's way (0.32): live ink Solid, Ink "binary, no second pass", flags 5 ----
+
+    /// A screen on one plane with a Seyes page drawn whole, turned `rot`, the lab as given, and a
+    /// shared screen (its path, to remove): the record holds, and Ink's records started.
+    fn notes_way(lab: Lab, rot: i32, name: &str) -> (Screen, *mut StandIn, *mut StandIn, Canvas, std::path::PathBuf) {
+        let (pw, ph) = (240, 180);
+        let (mut s, gray, _fast, planes) = through_one_plane(pw, ph, 8, 4);
+        let path = share(&mut s, name);
+        s.set_rotation(rot);
+        s.set_lab(lab);
+        let (lw, lh) = s.logical();
+        let paper = seyes(lw, lh);
+        s.present(&paper, Rect { x: 0, y: 0, w: lw, h: lh }, RefreshMode::Ui, false);
+        records_hold(&s, gray, &paper, "the page");
+        assert!(s.shadow.known);
+        (s, gray, planes, paper, path)
+    }
+
+    #[test]
+    fn solid_live_ink_sends_only_what_the_pen_darkened_and_only_black() {
+        for rot in [0, 1] {
+            for flags in lab::LIVE_FLAGS_SEEN {
+                let lab = Lab { live: Live::Solid, live_flags: flags, ..Lab::default() };
+                let (mut s, gray, planes, paper, path) = notes_way(lab, rot, &format!("solid-{rot}-{flags}"));
+                let (lw, lh) = s.logical();
+                let mut c = paper.clone();
+                let requests = took(planes).len();
+                // after every frame: a pixel the frame darkened by a 16th or more against what the
+                // panel showed is black on the plane and in the record; every other is as it was
+                let (mut prev_core, mut prev_plane, mut prev_told) = (c.px.clone(), plane_of(gray, &s), s.shadow.image.clone());
+                let (mut blacks, mut left, mut frames) = (0, 0, 0);
+                let mut each = |s: &Screen, c: &Canvas, _r: Rect| {
+                    frames += 1;
+                    let plane = plane_of(gray, s);
+                    for ly in 0..lh {
+                        for lx in 0..lw {
+                            let p = panel_index(s, lx, ly);
+                            let (was, v) = (prev_core[(ly * c.stride + lx) as usize], gray_at(c, lx, ly));
+                            if v < was && crisp::solid_black(prev_told[p], v) {
+                                assert_eq!((plane[p], s.shadow.image[p]), (0, 0), "rot {rot} flags {flags}: {lx},{ly} darkened ({was} to {v} under {}): black", prev_told[p]);
+                                blacks += 1;
+                            } else {
+                                assert_eq!(plane[p], prev_plane[p], "rot {rot} flags {flags}: {lx},{ly} ({was} to {v}) rewritten");
+                                assert_eq!(s.shadow.image[p], prev_told[p], "rot {rot}: {lx},{ly}: the record of the panel changed");
+                                left += (v < was) as i32;
+                            }
+                            assert_eq!(s.shadow.sent[p], v, "rot {rot}: {lx},{ly}: the record of the core's gray");
+                        }
+                    }
+                    (prev_core, prev_plane, prev_told) = (c.px.clone(), plane, s.shadow.image.clone());
+                };
+                let word = write_with(&mut s, &mut c, TOOL_BALLPOINT, 7, 16.0, lw as f32 - 16.0, lh as f32 * 0.3, true, None, Some(&mut each));
+                assert!(frames > 20 && blacks > 300 && left > 0, "rot {rot}: {frames} frames, {blacks} black, {left} darkened too little");
+                records_hold(&s, gray, &c, "the word's solid live ink");
+                // the word as a whole: every pixel a 16th darker than the paper black (its soft rim
+                // too, as the notes app's), the fainter ones and the rest the paper as it was
+                let plane = plane_of(gray, &s);
+                for ly in 0..lh {
+                    for lx in 0..lw {
+                        let (base, v, p) = (gray_at(&paper, lx, ly), gray_at(&c, lx, ly), panel_index(&s, lx, ly));
+                        assert_eq!(plane[p], if crisp::solid_black(base, v) { 0 } else { base >> 4 }, "rot {rot}: {lx},{ly} (paper {base}, core {v})");
+                    }
+                }
+                // every request in mode 9, in the lab's flags; none through the fast session
+                let pens = &took(planes)[requests..];
+                assert!(!pens.is_empty() && pens.iter().all(|u| u.4 == DIRECT_MODE), "{pens:?}");
+                assert!(took_flags(planes)[requests..].iter().all(|f| *f == flags), "rot {rot}: {:?}", &took_flags(planes)[requests..]);
+                // an erase stroke (no pen mode) goes by the core's rule: only what it changed moves,
+                // toward its new gray, in dots; nothing else is drawn again
+                let before = (c.px.clone(), plane_of(gray, &s));
+                let rubbed = rect_intersect(Rect { x: lw / 2 - 12, y: word.y, w: 24, h: word.h }, Rect { x: 0, y: 0, w: lw, h: lh });
+                for ly in rubbed.y..rubbed.y + rubbed.h {
+                    for lx in rubbed.x..rubbed.x + rubbed.w {
+                        c.px[(ly * c.stride + lx) as usize] = gray_at(&paper, lx, ly);
+                    }
+                }
+                s.set_pen_mode(false);
+                s.present(&c, rubbed, RefreshMode::Fast, false);
+                let plane = plane_of(gray, &s);
+                let mut whitened = 0;
+                for ly in 0..lh {
+                    for lx in 0..lw {
+                        let p = panel_index(&s, lx, ly);
+                        if gray_at(&c, lx, ly) == before.0[(ly * c.stride + lx) as usize] {
+                            assert_eq!(plane[p], before.1[p], "rot {rot}: {lx},{ly} unchanged by the erase, drawn again");
+                        } else {
+                            assert!(plane[p] == 0 || plane[p] == 15, "rot {rot}: {lx},{ly} erased to {}", plane[p]);
+                            whitened += (plane[p] == 15) as i32;
+                        }
+                    }
+                }
+                assert!(whitened > 50, "{whitened}");
+                assert_eq!(*took_flags(planes).last().unwrap(), flags, "the erase is live ink too: the lab's flags");
+                records_hold(&s, gray, &c, "the erase");
+                // while the record does not hold (the system drew), the pen's frames are dithered whole
+                s.stale_all();
+                let lower = write(&mut s, &mut c, TOOL_BALLPOINT, 9, 16.0, lw as f32 - 16.0, lh as f32 * 0.75, true);
+                let plane = plane_of(gray, &s);
+                let lower_p = s.to_panel(lower);
+                for y in lower_p.y..lower_p.y + lower_p.h {
+                    for x in lower_p.x..lower_p.x + lower_p.w {
+                        let got = plane[(y * s.w + x) as usize];
+                        assert!(got == 0 || got == 15, "rot {rot}: {x},{y} is {got}: not dithered whole");
+                    }
+                }
+                drop(s);
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    /// The settled picture of `c` over `paper` for the Ink "binary, no second pass", with the
+    /// pixels of `pens` (logical) taken by the gate: theirs by `solid`, every other the core's cut.
+    fn settled_solid(s: &Screen, paper: &Canvas, c: &Canvas, pens: &[Rect]) -> Vec<u8> {
+        let (lw, lh) = s.logical();
+        let mut want = vec![0u8; (s.w * s.h) as usize];
+        for ly in 0..lh {
+            for lx in 0..lw {
+                let (base, v) = (gray_at(paper, lx, ly), gray_at(c, lx, ly));
+                let pen = pens.iter().any(|r| rect_contains_rect(*r, Rect { x: lx, y: ly, w: 1, h: 1 }));
+                want[panel_index(s, lx, ly)] = if pen && v < base { crisp::solid(base, v) >> 4 } else { v >> 4 };
+            }
+        }
+        want
+    }
+
+    /// The panel's box of the pixels where two planes differ (empty: none).
+    fn box_of_change(s: &Screen, a: &[u8], b: &[u8]) -> Rect {
+        let mut out = RECT_EMPTY;
+        for (p, _) in a.iter().zip(b).enumerate().filter(|(_, (x, y))| x != y) {
+            out = rect_union(out, Rect { x: p as i32 % s.w, y: p as i32 / s.w, w: 1, h: 1 });
+        }
+        out
+    }
+
+    #[test]
+    fn binary_with_no_second_pass_sends_nothing_after_solid_ink_and_only_what_differs_otherwise() {
+        for rot in [0, 1] {
+            let lab = Lab { live: Live::Solid, ink: Ink::BinaryNoSecond, ..Lab::default() };
+            let (mut s, gray, planes, paper, path) = notes_way(lab, rot, &format!("no-second-{rot}"));
+            let (pw, ph) = (s.w, s.h);
+            let (lw, lh) = s.logical();
+            let mut c = paper.clone();
+            assert!(s.crisp.takes_touches());
+            // a ballpoint word drawn solid: the settle finds the panel showing it already, and
+            // sends nothing at all
+            let word = write(&mut s, &mut c, TOOL_BALLPOINT, 7, 16.0, lw as f32 - 16.0, lh as f32 * 0.3, true);
+            let (live, grays) = (plane_of(gray, &s), took(gray).len());
+            assert!(matches!(s.present(&c, word, RefreshMode::Ui, false), Word::None));
+            assert_eq!(took(gray).len(), grays, "rot {rot}: the word's settle sent nothing");
+            assert_eq!(plane_of(gray, &s), live);
+            assert_eq!((s.no_second, s.no_second_none), (1, 1));
+            assert_eq!(plane_of(gray, &s), settled_solid(&s, &paper, &c, &[word]), "rot {rot}: the word as the Ink shows it, the paper and rulings as they were");
+            records_hold(&s, gray, &c, "the word settled");
+            let word_ink = (0..lh).flat_map(|ly| (0..lw).map(move |lx| (lx, ly))).filter(|&(lx, ly)| gray_at(&c, lx, ly) < gray_at(&paper, lx, ly)).count();
+            let treated = (0..(pw * ph) as usize).filter(|&p| s.crisp.flags_at(p) & (crisp::INK | crisp::TREAT) == crisp::INK | crisp::TREAT).count();
+            assert_eq!(treated, word_ink, "rot {rot}: the word was judged a pen's, all of it");
+            // a pencil line drawn solid too (the platform cannot tell the tool), left gray by the
+            // gate: its settle sends the box of the pixels whose gray differs from the black they
+            // were drawn in, as the core's grays; the paper, the rulings and the word stay
+            let line = write(&mut s, &mut c, TOOL_PENCIL, 8, 16.0, lw as f32 - 16.0, lh as f32 * 0.72, true);
+            assert!(!rect_overlaps(word, line));
+            let (live, grays) = (plane_of(gray, &s), took(gray).len());
+            s.present(&c, line, RefreshMode::Ui, false);
+            let after = plane_of(gray, &s);
+            let changed = box_of_change(&s, &live, &after);
+            let line_p = s.to_panel(line);
+            assert!(!rect_is_empty(changed) && rect_contains_rect(line_p, changed), "rot {rot}: {changed:?} in {line_p:?}");
+            assert_eq!(took(gray).len(), grays + 1, "rot {rot}: one gray update");
+            assert_eq!(*took(gray).last().unwrap(), (8 + changed.x, 4 + changed.y, 8 + changed.x + changed.w, 4 + changed.y + changed.h, 7), "rot {rot}: only the box of what differs");
+            assert_eq!(after, settled_solid(&s, &paper, &c, &[word]), "rot {rot}: the pencil as the core's grays, today's");
+            assert!((changed.w * changed.h) < line_p.w * line_p.h, "rot {rot}: {changed:?} is all of {line_p:?}");
+            records_hold(&s, gray, &c, "the line settled");
+            let settled = plane_of(gray, &s);
+            // the region clean (the default cleaning) and a repaint send all of it again, the same
+            assert_eq!(s.region_clean(), Cleaned::Sent(Rect { x: 0, y: 0, w: pw, h: ph }));
+            assert_eq!(plane_of(gray, &s), settled, "rot {rot}: the region clean's picture is the settle's");
+            records_hold(&s, gray, &c, "the region clean");
+            assert!(s.repaint());
+            assert_eq!(plane_of(gray, &s), settled, "rot {rot}: the repaint's picture is the settle's");
+            records_hold(&s, gray, &c, "the repaint");
+            // a page turned to (a blank one): drawn whole, nothing of the ink left
+            let grays = took(gray).len();
+            s.present(&paper, Rect { x: 0, y: 0, w: lw, h: lh }, RefreshMode::Ui, false);
+            assert_eq!(took(gray).len(), grays + 1);
+            assert_eq!(*took(gray).last().unwrap(), (8, 4, 8 + pw, 4 + ph, 7), "rot {rot}: the page turn goes whole");
+            assert_eq!(plane_of(gray, &s), settled_solid(&s, &paper, &paper, &[]));
+            records_hold(&s, gray, &paper, "the page turned");
+            assert!(s.shadow.known && s.crisp.takes_touches());
+            drop(s);
+            let _ = std::fs::remove_file(&path);
+            let _ = planes;
+        }
+    }
+
+    #[test]
+    fn a_settle_with_no_second_pass_keeps_the_records_exact_when_the_driver_refuses() {
+        let lab = Lab { live: Live::Solid, ink: Ink::BinaryNoSecond, ..Lab::default() };
+        let (mut s, gray, planes, paper, path) = notes_way(lab, 0, "no-second-refused");
+        let (lw, lh) = s.logical();
+        let mut c = paper.clone();
+        let word = write(&mut s, &mut c, TOOL_BALLPOINT, 7, 16.0, lw as f32 - 16.0, lh as f32 * 0.3, true);
+        s.present(&c, word, RefreshMode::Ui, false);
+        // a pencil line whose settle the gray queue refuses for as long as it waits: the box of
+        // what differs is owed, and goes out at the next round, from the shared screen and the
+        // records, as it would have
+        let line = write(&mut s, &mut c, TOOL_PENCIL, 8, 16.0, lw as f32 - 16.0, lh as f32 * 0.72, true);
+        let live = plane_of(gray, &s);
+        refuse_times(gray, 26);
+        s.present(&c, line, RefreshMode::Ui, false);
+        let want = settled_solid(&s, &paper, &c, &[word]);
+        let owed = s.owed_gray;
+        assert_eq!(owed, box_of_change(&s, &live, &want), "the box of what differs is owed");
+        // (what the session was given is staged over meanwhile, as the pen's updates may)
+        for y in owed.y..owed.y + owed.h {
+            for x in owed.x..owed.x + owed.w {
+                let i = (y * s.w + x) as usize * 4;
+                s.rgba[i..i + 3].fill(128);
+            }
+        }
+        s.settle_owed();
+        assert_eq!(s.owed_gray, RECT_EMPTY);
+        assert_eq!(plane_of(gray, &s), want);
+        records_hold(&s, gray, &c, "the owed settle");
+        // a short word whose every pen update the queue refused: all of it owed (still less than a
+        // large frame's eighth of the panel), its bytes in the plane and the record, none on the
+        // panel; the settle sends it, though nothing differs from the record
+        let mut refuse = |_: &Screen, _: &Canvas, _: Rect| refuse_next(planes);
+        refuse_next(planes);
+        let late = write_with(&mut s, &mut c, TOOL_BALLPOINT, 11, 16.0, 90.0, lh as f32 * 0.5, true, None, Some(&mut refuse));
+        refuse_times(planes, 0);
+        assert!(s.owed_pen && !rect_is_empty(s.owed_fast));
+        let owed_pen = s.owed_fast;
+        let grays = took(gray).len();
+        s.present(&c, late, RefreshMode::Ui, false);
+        assert_eq!(took(gray).len(), grays + 1, "the owed pen update goes with the settle");
+        let sent = *took(gray).last().unwrap();
+        let sent = Rect { x: sent.0 - 8, y: sent.1 - 4, w: sent.2 - sent.0, h: sent.3 - sent.1 };
+        assert!(rect_contains_rect(sent, rect_intersect(owed_pen, s.to_panel(late))), "{sent:?} does not cover {owed_pen:?}");
+        assert_eq!((s.owed_fast, s.owed_pen), (RECT_EMPTY, false));
+        assert_eq!(plane_of(gray, &s), settled_solid(&s, &paper, &c, &[word, late]));
+        records_hold(&s, gray, &c, "the late word settled");
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn without_solid_live_ink_no_second_pass_sends_the_box_of_what_differs_from_the_dots() {
+        let lab = Lab { ink: Ink::BinaryNoSecond, ..Lab::default() };
+        let (mut s, gray, _planes, paper, path) = notes_way(lab, 0, "no-second-dots");
+        let (lw, lh) = s.logical();
+        let mut c = paper.clone();
+        let word = write(&mut s, &mut c, TOOL_BALLPOINT, 7, 16.0, lw as f32 - 16.0, lh as f32 * 0.3, true);
+        let (live, grays) = (plane_of(gray, &s), took(gray).len());
+        s.present(&c, word, RefreshMode::Ui, false);
+        let after = plane_of(gray, &s);
+        let changed = box_of_change(&s, &live, &after);
+        assert!(!rect_is_empty(changed));
+        assert_eq!(took(gray).len(), grays + 1);
+        assert_eq!(*took(gray).last().unwrap(), (8 + changed.x, 4 + changed.y, 8 + changed.x + changed.w, 4 + changed.y + changed.h, 7));
+        assert_eq!(after, settled_solid(&s, &paper, &c, &[word]), "the word by the Ink, the rest the core's cut");
+        assert_eq!((s.no_second, s.no_second_none), (1, 0));
+        records_hold(&s, gray, &c, "the dots settled");
         drop(s);
         let _ = std::fs::remove_file(&path);
     }

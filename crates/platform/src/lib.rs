@@ -270,7 +270,7 @@ pub fn configure(c: Config) {
                     lab
                 }
                 None => {
-                    qlog_str(&format!("display lab: GRIMOIRE_LAB {text:?} is not eight numbers (or an older shell's seven): the defaults"));
+                    qlog_str(&format!("display lab: GRIMOIRE_LAB {text:?} is not nine numbers (or an older shell's eight or seven): the defaults"));
                     lab::Lab::default()
                 }
             },
@@ -1079,7 +1079,7 @@ mod tests {
         send(w, &[wire::Record::Life(wire::LIFE_PAUSE)]);
         poll_piece(&mut s, &mut ev, 0);
         // back from the Lab: its numbers, then the resume, read in one go
-        let chosen = lab::Lab { live: lab::Live::Split, clean: lab::Clean::Both { mode: 4, flags: 0 }, tone: lab::Tone::Darker(0), ink: lab::Ink::CrispExtrude };
+        let chosen = lab::Lab { live: lab::Live::Split, clean: lab::Clean::Both { mode: 4, flags: 0 }, tone: lab::Tone::Darker(0), ink: lab::Ink::CrispExtrude, live_flags: 5 };
         send(w, &[wire::Record::Lab(chosen.numbers()), wire::Record::Life(wire::LIFE_RESUME)]);
         assert_eq!(poll_piece(&mut s, &mut ev, 0).0, 1);
         assert_eq!(ev.type_, InType::Wake);
@@ -1087,9 +1087,14 @@ mod tests {
         assert!(s.pens.lab.is_none(), "taken");
         // a shell of another build naming live ink in gray and a mode that changes the driver's
         // state: the defaults for those
-        send(w, &[wire::Record::Lab([lab::LIVE_FAST_GRAY_GONE, 17, 1, lab::CLEAN_REGION, 17, 0, 2, lab::INK_BINARY])]);
+        send(w, &[wire::Record::Lab([lab::LIVE_FAST_GRAY_GONE, 17, 1, lab::CLEAN_REGION, 17, 0, 2, lab::INK_BINARY, 9])]);
         poll_piece(&mut s, &mut ev, 0);
         assert_eq!(s.screen.lab(), lab::Lab { tone: lab::Tone::Darker(1), ink: lab::Ink::Binary, ..lab::Lab::default() });
+        // the notes app's way: live ink solid in flags 5, binary with no second pass
+        let notes_way = lab::Lab { live: lab::Live::Solid, ink: lab::Ink::BinaryNoSecond, live_flags: 5, ..lab::Lab::default() };
+        send(w, &[wire::Record::Lab(notes_way.numbers())]);
+        poll_piece(&mut s, &mut ev, 0);
+        assert_eq!(s.screen.lab(), notes_way);
         // Restore: the defaults
         send(w, &[wire::Record::Lab(lab::Lab::default().numbers())]);
         poll_piece(&mut s, &mut ev, 0);
@@ -1102,12 +1107,17 @@ mod tests {
     fn the_start_takes_the_labs_numbers_from_the_environment() {
         let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let config = |lab: Option<&str>| Config { w: 10, h: 10, input_fd: -1, output_fd: -1, lab: lab.map(str::to_string), ..Config::default() };
+        configure(config(Some("2,0,0,2,4,0,3,1,5")));
+        assert_eq!(with(|s| s.screen.lab()), lab::Lab { live: lab::Live::Split, clean: lab::Clean::Both { mode: 4, flags: 0 }, tone: lab::Tone::Darker(2), ink: lab::Ink::Crisp, live_flags: 5 });
+        configure(config(Some("3,0,0,1,3,0,0,4,1")));
+        assert_eq!(with(|s| s.screen.lab()), lab::Lab { live: lab::Live::Solid, ink: lab::Ink::BinaryNoSecond, ..lab::Lab::default() });
+        // a 0.31 shell's eight: live ink flags 1
         configure(config(Some("2,0,0,2,4,0,3,1")));
-        assert_eq!(with(|s| s.screen.lab()), lab::Lab { live: lab::Live::Split, clean: lab::Clean::Both { mode: 4, flags: 0 }, tone: lab::Tone::Darker(2), ink: lab::Ink::Crisp });
+        assert_eq!(with(|s| s.screen.lab()), lab::Lab { live: lab::Live::Split, clean: lab::Clean::Both { mode: 4, flags: 0 }, tone: lab::Tone::Darker(2), ink: lab::Ink::Crisp, live_flags: 1 });
         // a 0.30 shell's seven: ink off, and its live ink in gray the default
         configure(config(Some("1,12,0,0,3,0,3")));
         assert_eq!(with(|s| s.screen.lab()), lab::Lab { clean: lab::Clean::Flash, tone: lab::Tone::Darker(2), ..lab::Lab::default() });
-        for given in [None, Some("garbage"), Some("1,0,0,1,18,0,0,0"), Some("0,0,0,1,3,0,0,0,0")] {
+        for given in [None, Some("garbage"), Some("1,0,0,1,18,0,0,0"), Some("0,0,0,1,3,0,0,0,1,0"), Some("0,0,0,1,3,0,0,0,7")] {
             configure(config(given));
             assert_eq!(with(|s| s.screen.lab()), lab::Lab::default(), "{given:?}");
         }

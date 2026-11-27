@@ -13,7 +13,7 @@
 //! | 6 TURN | u8 quarter turns clockwise the tablet is held at (0 upright), from the system's sensor |
 //! | 7 HID | i32 device, u8 came (1) or went (0), u8 controller (1) or keyboard (0), u16 vendor, u16 product, u8 name length, the name |
 //! | 8 HAT | i32 device, u8 axis (0 across, 1 down), i8 value (-1, 0, 1) |
-//! | 9 LAB | the display lab's eight numbers (lab.rs): u8 live ink, two u8 not used any more (0: fast gray's mode and flags until 0.30), u8 cleaning, u8 its mode, u8 its flags, u8 tone, u8 ink; a shell of 0.29 or 0.30 sends the first seven (ink off) |
+//! | 9 LAB | the display lab's nine numbers (lab.rs): u8 live ink, two u8 not used any more (0: fast gray's mode and flags until 0.30), u8 cleaning, u8 its mode, u8 its flags, u8 tone, u8 ink, u8 live ink's flags; a shell of 0.31 sends the first eight (live ink flags 1), of 0.29 or 0.30 the first seven (ink off too) |
 //!
 //! A key's scan code is the device's own number for it (the Linux input code), which is what the
 //! core's shortcuts are written in; `device` is the system's id for the keyboard or controller it
@@ -295,7 +295,7 @@ mod tests {
             Record::Life(LIFE_COVERED),
             Record::Battery { percent: -1, charging: true },
             Record::Turn(3),
-            Record::Lab([2, 0, 0, 2, 4, 0, 3, 1]),
+            Record::Lab([2, 0, 0, 2, 4, 0, 3, 1, 5]),
             Record::Lab(crate::lab::Lab::default().numbers()),
         ];
         let mut bytes = Vec::new();
@@ -332,19 +332,22 @@ mod tests {
         assert_eq!(parse(&short), Some((Record::Other(LAB), 10)));
         // a LAB from a 0.29 or 0.30 shell: its seven numbers, ink off
         let older = [LAB as u8, 0, 7, 0, 1, 12, 0, 1, 3, 0, 2];
-        assert_eq!(parse(&older), Some((Record::Lab([1, 12, 0, 1, 3, 0, 2, crate::lab::INK_OFF]), 11)));
-        // a LAB from a newer shell with more numbers: the eight are read, the rest skipped
-        let long = [LAB as u8, 0, 10, 0, 2, 0, 0, 1, 4, 0, 1, 3, 78, 99];
-        assert_eq!(parse(&long), Some((Record::Lab([2, 0, 0, 1, 4, 0, 1, 3]), 14)));
+        assert_eq!(parse(&older), Some((Record::Lab([1, 12, 0, 1, 3, 0, 2, crate::lab::INK_OFF, crate::lab::LIVE_FLAGS_FIRST]), 11)));
+        // a LAB from a 0.31 shell: its eight numbers, live ink flags 1
+        let lab4 = [LAB as u8, 0, 8, 0, 0, 0, 0, 1, 3, 0, 0, 3];
+        assert_eq!(parse(&lab4), Some((Record::Lab([0, 0, 0, 1, 3, 0, 0, 3, crate::lab::LIVE_FLAGS_FIRST]), 12)));
+        // a LAB from a newer shell with more numbers: the nine are read, the rest skipped
+        let long = [LAB as u8, 0, 11, 0, 2, 0, 0, 1, 4, 0, 1, 3, 5, 78, 99];
+        assert_eq!(parse(&long), Some((Record::Lab([2, 0, 0, 1, 4, 0, 1, 3, 5]), 15)));
     }
 
     #[test]
     fn the_lab_record_is_what_the_shells_writer_puts() {
-        // Wire.kt's lab(): kind 9, length 8, the eight numbers in the Lab's order
+        // Wire.kt's lab(): kind 9, length 9, the nine numbers in the Lab's order
         let mut bytes = Vec::new();
-        encode(&Record::Lab([2, 0, 0, 2, 4, 0, 3, 2]), &mut bytes);
-        assert_eq!(bytes, [9, 0, 8, 0, 2, 0, 0, 2, 4, 0, 3, 2]);
-        let (lab, notes) = crate::lab::Lab::from_numbers([2, 0, 0, 2, 4, 0, 3, 2]);
+        encode(&Record::Lab([2, 0, 0, 2, 4, 0, 3, 2, 1]), &mut bytes);
+        assert_eq!(bytes, [9, 0, 9, 0, 2, 0, 0, 2, 4, 0, 3, 2, 1]);
+        let (lab, notes) = crate::lab::Lab::from_numbers([2, 0, 0, 2, 4, 0, 3, 2, 1]);
         assert!(notes.is_empty());
         assert_eq!(lab.line(), "display lab: live ink split (Kindle rule left, dithered right); cleaning region clean in mode 4 flags 0 and the firmware flash; tone darker C (gamma 1.8 on darkness); ink crisp + extrude (crisp, and 1 px more black into the stroke's edge)");
     }

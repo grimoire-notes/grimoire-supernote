@@ -7,7 +7,7 @@ import kotlin.math.abs
 
 /**
  * The display lab's settings, as the "Grimoire Lab" screen (LabActivity) keeps them in the app's
- * own storage: eight numbers, in the order of the platform's crates/platform/src/lab.rs, which says
+ * own storage: nine numbers, in the order of the platform's crates/platform/src/lab.rs, which says
  * what each does. The program is told them at its start (GRIMOIRE_LAB, Core.start) and at every
  * resume (Wire.lab, before the resume), so a change made on the Lab is in force when Grimoire is
  * back, without a restart. Restore puts the defaults back (DEFAULT).
@@ -21,6 +21,8 @@ object Lab {
     /** Live ink in gray until 0.30: gone (the driver refused it with ENOMEM at every pen update). */
     const val LIVE_FAST_GRAY_GONE = 1
     const val LIVE_SPLIT = 2
+    /** Each pixel the pen darkens straight to black, nothing else drawn: the notes app's way (0.32). */
+    const val LIVE_SOLID = 3
     const val CLEAN_FLASH = 0
     const val CLEAN_REGION = 1
     const val CLEAN_BOTH = 2
@@ -30,11 +32,13 @@ object Lab {
     const val INK_CRISP = 1
     const val INK_CRISP_EXTRUDE = 2
     const val INK_BINARY = 3
-    const val INKS = 4
+    /** Binary at live ink Solid's own threshold; the settle sends only what differs from the panel (0.32). */
+    const val INK_BINARY_NO_SECOND = 4
+    const val INKS = 5
 
     /**
      * Where each number is: live ink, two not used any more (live ink in gray's mode and flags
-     * until 0.30: always 0), cleaning, its mode, its flags, tone, ink.
+     * until 0.30: always 0), cleaning, its mode, its flags, tone, ink, live ink's flags.
      */
     const val LIVE = 0
     const val CLEAN = 3
@@ -42,7 +46,8 @@ object Lab {
     const val CLEAN_FLAGS = 5
     const val TONE = 6
     const val INK = 7
-    const val COUNT = 8
+    const val LIVE_FLAGS = 8
+    const val COUNT = 9
     /** The two numbers not used any more. */
     val UNUSED = intArrayOf(1, 2)
 
@@ -50,25 +55,44 @@ object Lab {
     val OPTIONS = intArrayOf(LIVE, CLEAN, TONE, INK)
 
     /** The live ink options there are, in the Lab's order. */
-    val LIVES = intArrayOf(LIVE_FAST_BINARY, LIVE_SPLIT)
+    val LIVES = intArrayOf(LIVE_FAST_BINARY, LIVE_SPLIT, LIVE_SOLID)
+
+    /**
+     * Live ink's flags (its mode 9 requests): 1, as ever, or 5, which the notes app's pen also
+     * sends (it looked blacker than 1 in one photo of probe 0.9's). The platform refuses others
+     * (crates/platform/src/lab.rs, live_flags_allowed).
+     */
+    val LIVE_FLAGS_SEEN = intArrayOf(1, 5)
+    fun liveFlagsAllowed(flags: Int): Boolean = flags in LIVE_FLAGS_SEEN
+
+    /** Why live ink's flags are refused, in the Lab's words. */
+    const val LIVE_FLAGS_WHY = "live ink takes flags 1 or 5 only (5 is the notes app's other flags for its pen)"
+
+    /** The Lab's words on live ink Solid: it holds for every tool, since the tablet's side cannot tell them apart. */
+    const val SOLID_NOTE =
+        "Solid holds for every tool alike: this side of Grimoire cannot tell a pen from a pencil. Try it with a " +
+            "pen (ballpoint, fineliner, fountain pen), not pencil or the highlighter: those go black while you " +
+            "draw and turn gray when the stroke settles."
 
     /**
      * The defaults (the platform's DEFAULT_NUMBERS): fast binary live ink; a region clean in mode
      * 3 with flags 0 (in probe 0.9 it flashed only its own region and fully replaced the old
      * picture, grays kept; in the 0.30 Lab it left no ghosts, as the flash leaves none); no tone; no ink.
      */
-    val DEFAULT: IntArray get() = intArrayOf(LIVE_FAST_BINARY, 0, 0, CLEAN_REGION, 3, 0, TONE_OFF, INK_OFF)
+    val DEFAULT: IntArray get() = intArrayOf(LIVE_FAST_BINARY, 0, 0, CLEAN_REGION, 3, 0, TONE_OFF, INK_OFF, 1)
 
-    private val KEYS = arrayOf("live", "live_mode", "live_flags", "clean", "clean_mode", "clean_flags", "tone", "ink")
+    /** (live ink's flags are kept as "live_ink_flags": "live_flags" was live ink in gray's until 0.30) */
+    private val KEYS = arrayOf("live", "live_mode", "live_flags", "clean", "clean_mode", "clean_flags", "tone", "ink", "live_ink_flags")
     private const val BOOT_COUNT = "boot_count"
     /**
      * Which build the kept numbers were saved by: what a 0.29 build kept (below SAVED_BY_030; its
      * first values were 8, 1 and 4, 0, and it took modes 0, 22 and 23) gives way to the defaults; a
      * 0.30 build's (SAVED_BY_030) are kept, but for its live ink in gray, which is the default live
-     * ink now, and the ink it did not have, which is off.
+     * ink now, and the ink it did not have, which is off; a 0.31 build's (4) are kept, with live
+     * ink's flags it did not have at 1.
      */
     private const val SAVED_BY = "defaults"
-    private const val SAVED_BY_NOW = 4
+    private const val SAVED_BY_NOW = 5
     private const val SAVED_BY_030 = 3
     private const val BOOT_AT = "boot_at"
     /** Two readings of when this boot began differ by less than this within one boot (ms). */
@@ -193,6 +217,7 @@ object Lab {
         if (n[CLEAN] !in 0..2) n[CLEAN] = d[CLEAN]
         if (n[TONE] !in 0 until TONES) n[TONE] = d[TONE]
         if (n[INK] !in 0 until INKS) n[INK] = d[INK]
+        if (!liveFlagsAllowed(n[LIVE_FLAGS])) n[LIVE_FLAGS] = d[LIVE_FLAGS]
         if (!modeAllowed(n[CLEAN_MODE])) n[CLEAN_MODE] = d[CLEAN_MODE]
         if (!flagsAllowed(n[CLEAN_FLAGS])) n[CLEAN_FLAGS] = d[CLEAN_FLAGS]
         return n
@@ -217,18 +242,24 @@ object Lab {
     fun describe(n: IntArray): String {
         val d = DEFAULT
         fun mark(at: Int) = if (n[at] == d[at] &&
-            (at != CLEAN || (n[CLEAN_MODE] == d[CLEAN_MODE] && n[CLEAN_FLAGS] == d[CLEAN_FLAGS]))) " (default)" else ""
-        val live = when (n[LIVE]) {
+            (at != CLEAN || (n[CLEAN_MODE] == d[CLEAN_MODE] && n[CLEAN_FLAGS] == d[CLEAN_FLAGS])) &&
+            (at != LIVE || n[LIVE_FLAGS] == d[LIVE_FLAGS])) " (default)" else ""
+        val way = when (n[LIVE]) {
             LIVE_SPLIT -> "split"
+            LIVE_SOLID -> "solid"
             else -> "fast binary"
         }
+        val live = if (n[LIVE_FLAGS] != d[LIVE_FLAGS]) "$way, flags ${n[LIVE_FLAGS]}" else way
         val clean = when (n[CLEAN]) {
             CLEAN_REGION -> "region clean in mode ${n[CLEAN_MODE]}, flags ${n[CLEAN_FLAGS]}"
             CLEAN_BOTH -> "region clean in mode ${n[CLEAN_MODE]}, flags ${n[CLEAN_FLAGS]}, then the flash"
             else -> "firmware flash"
         }
         val tone = when (n[TONE]) { 1 -> "darker A"; 2 -> "darker B"; 3 -> "darker C"; else -> "off" }
-        val ink = when (n[INK]) { INK_CRISP -> "crisp"; INK_CRISP_EXTRUDE -> "crisp + extrude"; INK_BINARY -> "binary"; else -> "off" }
+        val ink = when (n[INK]) {
+            INK_CRISP -> "crisp"; INK_CRISP_EXTRUDE -> "crisp + extrude"; INK_BINARY -> "binary"
+            INK_BINARY_NO_SECOND -> "binary, no second pass"; else -> "off"
+        }
         return "live ink $live${mark(LIVE)}; cleaning $clean${mark(CLEAN)}; tone $tone${mark(TONE)}; ink $ink${mark(INK)}"
     }
 

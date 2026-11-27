@@ -41,8 +41,11 @@ class LabActivity : Activity() {
     private val fields = ArrayList<Field>()
     private val groups = ArrayList<Pair<Int, RadioGroup>>()
 
-    /** A number field: which of the eight numbers it holds, and whether it is a mode (else flags). */
-    private class Field(val at: Int, val mode: Boolean, val edit: EditText, val what: String)
+    /**
+     * A number field: which of the nine numbers it holds, and whether it is a mode (else flags);
+     * `live`: live ink's flags (1 or 5 only), not the region clean's.
+     */
+    private class Field(val at: Int, val mode: Boolean, val edit: EditText, val what: String, val live: Boolean = false)
 
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
@@ -60,7 +63,7 @@ class LabActivity : Activity() {
                 "black stay). Ink is how a pen stroke settles when you pause: the core's soft gray edges, or " +
                 "darker and harder, like the notes app's pens. Nothing changes until you tap Done (or Back): " +
                 "then Grimoire uses your choice as soon as it is back, without a restart. The first choice of " +
-                "each is the default: \"Restore the defaults\" puts all four back at once. A reboot does too. " +
+                "each is the default: \"Restore the defaults\" puts them all back at once. A reboot does too. " +
                 "For the region clean, driver modes 0, 22 and 23 are refused (the driver refuses them), and so " +
                 "are 16 to 21 (they change the driver's state) and flags other than 0, 1, 5, 9 and 16 (the " +
                 "only ones the firmware sends). Modes 13 and 1, and mode 8 with flags 9, are taken with a " +
@@ -69,7 +72,11 @@ class LabActivity : Activity() {
         box.addView(text("Live ink", 22f, bold = true), gap(48))
         box.addView(choices(Lab.LIVE, listOf(
             Lab.LIVE_FAST_BINARY to "Fast binary, dithered (default)",
-            Lab.LIVE_SPLIT to "Split: left half the Kindle's rule (only changed pixels), right half dithered")))
+            Lab.LIVE_SPLIT to "Split: left half the Kindle's rule (only changed pixels), right half dithered",
+            Lab.LIVE_SOLID to "Solid: each pixel the pen darkens goes straight to black, the rest is left as it is, " +
+                "like the notes app's pens (pair it with Ink: Binary, no second pass)")))
+        box.addView(text(Lab.SOLID_NOTE, 17f), gap(8))
+        box.addView(liveFlags())
 
         box.addView(text("Cleaning", 22f, bold = true), gap(48))
         box.addView(choices(Lab.CLEAN, listOf(
@@ -91,15 +98,18 @@ class LabActivity : Activity() {
             "How a pen stroke settles, on its own pixels only: the paper, the rulings and pencil stay as they " +
                 "are (pencil is told apart by its paper grain), and erasing gives the paper back. Only what you " +
                 "write after the page was drawn whole settles crisp: the strokes already on a page you open, " +
-                "turn to or zoom show soft as before. Changing between Crisp, Crisp + extrude and Binary " +
-                "redraws the strokes already crisp in the new style, so the same words can be compared; " +
-                "Off, then on again, starts soft.", 17f), gap(8))
+                "turn to or zoom show soft as before. Changing between the choices other than Off redraws " +
+                "the strokes already crisp in the new style, so the same words can be compared; Off, then on " +
+                "again, starts soft. A small mark (a dot) before any word was judged stays soft.", 17f), gap(8))
         box.addView(choices(Lab.INK, listOf(
             Lab.INK_OFF to "Off (default): the core's grays, soft anti-aliased edges",
             Lab.INK_CRISP to "Crisp: the stroke's body black (from level 5 darkness), its faint outer edge back to paper",
             Lab.INK_CRISP_EXTRUDE to "Crisp + extrude: crisp, and one pixel more black into the stroke's own edge " +
                 "(the one to try for wet black)",
-            Lab.INK_BINARY to "Binary ink: black from half dark, else paper, no gray edge at all")))
+            Lab.INK_BINARY to "Binary ink: black from half dark, else paper, no gray edge at all",
+            Lab.INK_BINARY_NO_SECOND to "Binary, no second pass: black from the faintest visible edge (as Solid), " +
+                "else paper; at the pause only what differs from the screen is sent, so a stroke drawn with " +
+                "Solid is never drawn again")))
 
         box.addView(text("What probe 0.9 saw, mode by mode", 22f, bold = true), gap(48))
         box.addView(text(Lab.FAST_GRAY_GONE, 16f), gap(8))
@@ -175,14 +185,25 @@ class LabActivity : Activity() {
         addView(field(flagsAt, mode = false, what))
     }
 
-    private fun field(at: Int, mode: Boolean, what: String): EditText {
+    /** Live ink's flags field: 1 or 5. */
+    private fun liveFlags() = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(16, 8, 0, 0)
+        addView(text("Live ink: driver flags", 18f))
+        addView(field(Lab.LIVE_FLAGS, mode = false, "live ink", live = true))
+        addView(text("1 (default) or 5: 5 is the notes app's other flags for its pen", 16f),
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = 24 })
+    }
+
+    private fun field(at: Int, mode: Boolean, what: String, live: Boolean = false): EditText {
         val edit = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
             filters = arrayOf(InputFilter.LengthFilter(3))
             setText(n[at].toString()); textSize = 20f; setTextColor(Color.BLACK)
             minEms = 3; gravity = Gravity.CENTER
         }
-        val f = Field(at, mode, edit, what)
+        val f = Field(at, mode, edit, what, live)
         fields.add(f)
         edit.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -201,7 +222,8 @@ class LabActivity : Activity() {
         val v = f.edit.text.toString().toIntOrNull()
             ?: return "The ${f.what} ${if (f.mode) "mode" else "flags"} needs a number (${if (f.mode) "mode" else "flags"} $kept is kept)."
         if (f.mode && !Lab.modeAllowed(v)) return "Mode $v is refused for ${f.what}: ${Lab.refusedWhy(v)}. Mode $kept is kept."
-        if (!f.mode && !Lab.flagsAllowed(v)) return "Flags $v are refused for ${f.what}: ${Lab.FLAGS_WHY}. Flags $kept are kept."
+        if (f.live && !Lab.liveFlagsAllowed(v)) return "Flags $v are refused for ${f.what}: ${Lab.LIVE_FLAGS_WHY}. Flags $kept are kept."
+        if (!f.mode && !f.live && !Lab.flagsAllowed(v)) return "Flags $v are refused for ${f.what}: ${Lab.FLAGS_WHY}. Flags $kept are kept."
         n[f.at] = v
         return null
     }
@@ -226,7 +248,7 @@ class LabActivity : Activity() {
     private fun cautions(): List<String> =
         Lab.cautions(n).map { (what, why) -> "Warning for $what: $why (allowed; Restore undoes it)." }
 
-    /** The defaults at once, the region clean's mode and flags with them (3 and 0), kept now. */
+    /** The defaults at once, the region clean's mode and flags with them (3 and 0) and live ink's flags (1), kept now. */
     private fun restore() {
         val d = Lab.DEFAULT
         d.copyInto(n)

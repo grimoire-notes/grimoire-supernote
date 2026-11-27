@@ -6,10 +6,11 @@
 //!
 //! | option | default | the others |
 //! |---|---|---|
-//! | Live ink | fast binary: the pen's rect in black and white dots, in mode 9 flags 1 | split: the core's changed-pixels rule left of the middle, the dots right of it (the test builds 0.26 to 0.28) |
+//! | Live ink | fast binary: the pen's rect in black and white dots, in mode 9 flags 1 | split: the core's changed-pixels rule left of the middle, the dots right of it (the test builds 0.26 to 0.28); solid: each pixel the pen darkens goes black, nothing else is sent (screen.rs, crisp.rs `solid_black`) |
+//! | Live ink flags | 1 | 5: the notes app's other flags for its pen's mode 9 requests |
 //! | Cleaning | a region clean: the area the gray updates refreshed since the last clean, one region update in mode 3 flags 0 (his to change), no flash | the firmware's whole-panel flash; or both |
 //! | Tone of grays | off | darker A, B or C: a curve on the 8-bit gray before the 4-bit cut, white and black fixed |
-//! | Ink | off | crisp, crisp + extrude, binary: the settled pen strokes darker and harder edged, ink pixels only (crisp.rs) |
+//! | Ink | off | crisp, crisp + extrude, binary: the settled pen strokes darker and harder edged, ink pixels only (crisp.rs); binary, no second pass: black from the solid live ink's own threshold, and the settle sends only what differs from the panel (screen.rs) |
 //!
 //! Why (2026-11-26): the system's notes app looks darker, sharper and needs no flash. It draws
 //! through the firmware's compositor and a pen daemon, which the port does not use; the firmware's
@@ -30,6 +31,18 @@
 //! pixel that is not transparent as black in mode 9, no gray rim at all (the firmware's display
 //! library, read on the Mac), while the port settles a stroke as the core's anti-aliased grays in
 //! mode 7. Ink (crisp.rs) is the test of that, on the port's side.
+//!
+//! What the 0.31 Lab taught (his tablet, 2026-11-26): "the crisp + extrude and binary are the
+//! closest, but I now think the way strokes are prerendered is the problem with the ink feel...
+//! the notes app feels "wet" because there's a smooth transition from off to on in the liquid
+//! pixels." The notes app's daemon draws each pixel its pen touches once, solid black, in mode 9,
+//! and never draws the stroke again. The port's live ink is dots (an ordered dither, sparse on the
+//! stroke's soft edges), and the settle draws the stroke a second time in mode 7: two visible
+//! changes per pixel. 0.32 has both halves of the notes app's way to try: live ink Solid (each
+//! pixel the pen darkens straight to black, the rest left as it is) and Ink "binary, no second
+//! pass" (the settle sends only the pixels whose settled value differs from what the panel shows,
+//! so a pen stroke drawn solid is not drawn again), and the flags the notes app also sends its
+//! pen's requests with (5, which looked blacker than 1 in one photo of probe 0.9's).
 //!
 //! What probe 0.9 saw on his tablet (2026-11-26, photos and its log), mode by mode, as the Lab's
 //! help text has it:
@@ -57,15 +70,18 @@
 
 /// The shell's numbers for the options (wire.rs LAB, GRIMOIRE_LAB), in their order: live ink, two
 /// that are not used any more (fast gray's mode and flags until 0.30: written 0, never read),
-/// cleaning, its mode, its flags, tone, ink.
-pub const NUMBERS: usize = 8;
-/// A shell of the 0.29 and 0.30 builds sends seven (no ink): taken, ink off.
+/// cleaning, its mode, its flags, tone, ink, live ink's flags.
+pub const NUMBERS: usize = 9;
+/// A shell of the 0.29 and 0.30 builds sends seven (no ink): taken, ink off, live ink flags 1.
 pub const NUMBERS_BEFORE_INK: usize = 7;
+/// A shell of the 0.31 builds sends eight (no live ink flags): taken, live ink flags 1.
+pub const NUMBERS_BEFORE_FLAGS: usize = 8;
 
 /// Live ink's options. 1 was fast gray until 0.30: an older shell's 1 is the default, with a note.
 pub const LIVE_FAST_BINARY: u8 = 0;
 pub const LIVE_FAST_GRAY_GONE: u8 = 1;
 pub const LIVE_SPLIT: u8 = 2;
+pub const LIVE_SOLID: u8 = 3;
 /// Cleaning's options.
 pub const CLEAN_FLASH: u8 = 0;
 pub const CLEAN_REGION: u8 = 1;
@@ -77,6 +93,19 @@ pub const INK_OFF: u8 = 0;
 pub const INK_CRISP: u8 = 1;
 pub const INK_CRISP_EXTRUDE: u8 = 2;
 pub const INK_BINARY: u8 = 3;
+pub const INK_BINARY_NO_SECOND: u8 = 4;
+
+/// Live ink's flags (its mode 9 requests): 1, as ever, or 5. The notes app's pen sends its strokes
+/// in mode 9 with flags 1, or 5 when a bit of its own call is set (the firmware's display library,
+/// read on the Mac); in probe 0.9's photo flags 5 looked blacker than 1 (one photo, weak), and the
+/// driver took it (one 57 ms wait in 20 updates, none for 1). No other value is taken.
+pub const LIVE_FLAGS_FIRST: u8 = 1;
+pub const LIVE_FLAGS_SEEN: [u8; 2] = [1, 5];
+
+/// Whether flags may go with live ink's requests (LIVE_FLAGS_SEEN).
+pub fn live_flags_allowed(flags: u8) -> bool {
+    LIVE_FLAGS_SEEN.contains(&flags)
+}
 
 /// The region clean's first values, from probe 0.9: 3 with flags 0 flashed only its own region and
 /// fully replaced the old picture, grays kept, a region clean like the Kindle's rect GC16 (14 did
@@ -85,8 +114,8 @@ pub const CLEAN_MODE_FIRST: u8 = 3;
 pub const CLEAN_FLAGS_FIRST: u8 = 0;
 
 /// The defaults as the shell's numbers (Lab.kt's DEFAULT reads them here): fast binary live ink,
-/// the region clean in mode 3 flags 0, no tone, no ink.
-pub const DEFAULT_NUMBERS: [u8; NUMBERS] = [0, 0, 0, 1, 3, 0, 0, 0];
+/// the region clean in mode 3 flags 0, no tone, no ink, live ink in flags 1.
+pub const DEFAULT_NUMBERS: [u8; NUMBERS] = [0, 0, 0, 1, 3, 0, 0, 0, 1];
 
 /// The darker tones' gammas on darkness: A, B and C.
 pub const GAMMAS: [f64; 3] = [1.25, 1.5, 1.8];
@@ -151,6 +180,10 @@ pub enum Live {
     FastBinary,
     /// The test builds 0.26 to 0.28: the core's rule left of the middle, the dots right of it.
     Split,
+    /// While the core's pen mode is on: each pixel the pen's frame darkens by SOLID_FROM or more
+    /// (crisp.rs) against what the panel shows goes black, and nothing else is sent, as the notes
+    /// app's pen daemon draws. Other fast updates (an erase stroke, the lasso) by the core's rule.
+    Solid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +215,10 @@ pub enum Ink {
     CrispExtrude,
     /// Black or paper, no rim at all.
     Binary,
+    /// Black from the solid live ink's own threshold (crisp.rs `solid`), else paper; and the
+    /// settle after the pen's ink sends only the pixels whose value differs from what the panel
+    /// shows (screen.rs), so a stroke Solid drew is not drawn again.
+    BinaryNoSecond,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,13 +227,15 @@ pub struct Lab {
     pub clean: Clean,
     pub tone: Tone,
     pub ink: Ink,
+    /// the flags of live ink's mode 9 requests (LIVE_FLAGS_SEEN)
+    pub live_flags: u8,
 }
 
 impl Default for Lab {
     /// The defaults (DEFAULT_NUMBERS): fast binary live ink, the region clean in mode 3 flags 0, no
-    /// tone, no ink.
+    /// tone, no ink, live ink in flags 1.
     fn default() -> Lab {
-        Lab { live: Live::FastBinary, clean: Clean::Region { mode: CLEAN_MODE_FIRST, flags: CLEAN_FLAGS_FIRST }, tone: Tone::Off, ink: Ink::Off }
+        Lab { live: Live::FastBinary, clean: Clean::Region { mode: CLEAN_MODE_FIRST, flags: CLEAN_FLAGS_FIRST }, tone: Tone::Off, ink: Ink::Off, live_flags: LIVE_FLAGS_FIRST }
     }
 }
 
@@ -212,6 +251,7 @@ impl Lab {
         let live = match n[0] {
             LIVE_FAST_BINARY => Live::FastBinary,
             LIVE_SPLIT => Live::Split,
+            LIVE_SOLID => Live::Solid,
             LIVE_FAST_GRAY_GONE => {
                 notes.push("display lab: live ink in gray is gone (the driver refused mode 12 with ENOMEM at every pen update in the 0.30 Lab): the default instead".to_string());
                 default.live
@@ -244,12 +284,19 @@ impl Lab {
             INK_CRISP => Ink::Crisp,
             INK_CRISP_EXTRUDE => Ink::CrispExtrude,
             INK_BINARY => Ink::Binary,
+            INK_BINARY_NO_SECOND => Ink::BinaryNoSecond,
             other => {
                 notes.push(format!("display lab: ink option {other} unknown: off instead"));
                 Ink::Off
             }
         };
-        (Lab { live, clean, tone, ink }, notes)
+        let live_flags = if live_flags_allowed(n[8]) {
+            n[8]
+        } else {
+            notes.push(format!("display lab: live ink flags {} refused (only 1 and 5, the notes app's pen's): flags {LIVE_FLAGS_FIRST} instead", n[8]));
+            LIVE_FLAGS_FIRST
+        };
+        (Lab { live, clean, tone, ink, live_flags }, notes)
     }
 
     /// As the shell's numbers (the tests' writer, and the round trip's other half). The cleaning's
@@ -258,6 +305,7 @@ impl Lab {
         let live = match self.live {
             Live::FastBinary => LIVE_FAST_BINARY,
             Live::Split => LIVE_SPLIT,
+            Live::Solid => LIVE_SOLID,
         };
         let (clean, clean_mode, clean_flags) = match self.clean {
             Clean::Flash => (CLEAN_FLASH, CLEAN_MODE_FIRST, CLEAN_FLAGS_FIRST),
@@ -273,8 +321,9 @@ impl Lab {
             Ink::Crisp => INK_CRISP,
             Ink::CrispExtrude => INK_CRISP_EXTRUDE,
             Ink::Binary => INK_BINARY,
+            Ink::BinaryNoSecond => INK_BINARY_NO_SECOND,
         };
-        [live, 0, 0, clean, clean_mode, clean_flags, tone, ink]
+        [live, 0, 0, clean, clean_mode, clean_flags, tone, ink, self.live_flags]
     }
 
     /// The log's line for the settings in force.
@@ -284,7 +333,9 @@ impl Lab {
         let live = match self.live {
             Live::FastBinary => "fast binary dithered",
             Live::Split => "split (Kindle rule left, dithered right)",
+            Live::Solid => "solid (each pixel the pen darkens goes black, the others are left as they are)",
         };
+        let flags = if self.live_flags == LIVE_FLAGS_FIRST { String::new() } else { format!(" in mode 9 flags {} (the notes app's other flags)", self.live_flags) };
         let clean = match self.clean {
             Clean::Flash => "firmware flash".to_string(),
             Clean::Region { mode, flags } => format!("region clean in mode {mode} flags {flags}, no flash"),
@@ -299,10 +350,11 @@ impl Lab {
             Ink::Crisp => "crisp (ink pixels only: black from level 5, the faint rim to paper)",
             Ink::CrispExtrude => "crisp + extrude (crisp, and 1 px more black into the stroke's edge)",
             Ink::Binary => "binary (ink pixels only: black from half dark, else paper)",
+            Ink::BinaryNoSecond => "binary, no second pass (ink pixels only: black from a 16th dark, else paper; the settle sends only what differs from the panel)",
         };
         format!(
-            "display lab: live ink {live}{}; cleaning {clean}{}; tone {tone}{}; ink {ink}{}",
-            mark(self.live == default.live),
+            "display lab: live ink {live}{flags}{}; cleaning {clean}{}; tone {tone}{}; ink {ink}{}",
+            mark(self.live == default.live && self.live_flags == default.live_flags),
             mark(self.clean == default.clean),
             mark(self.tone == default.tone),
             mark(self.ink == default.ink)
@@ -340,19 +392,20 @@ fn ok(notes: &mut Vec<String>, what: &str, mode: u8, flags: u8) -> bool {
     }
 }
 
-/// The numbers a LAB record or GRIMOIRE_LAB holds: eight, or an older shell's seven (ink off).
-/// None for any other count.
+/// The numbers a LAB record or GRIMOIRE_LAB holds: nine, an older shell's eight (live ink flags
+/// 1) or seven (ink off too). None for any other count.
 pub fn numbers_of(given: &[u8]) -> Option<[u8; NUMBERS]> {
-    if given.len() != NUMBERS && given.len() != NUMBERS_BEFORE_INK {
+    if ![NUMBERS, NUMBERS_BEFORE_FLAGS, NUMBERS_BEFORE_INK].contains(&given.len()) {
         return None;
     }
     let mut out = [INK_OFF; NUMBERS];
+    out[NUMBERS - 1] = LIVE_FLAGS_FIRST;
     out[..given.len()].copy_from_slice(given);
     Some(out)
 }
 
-/// GRIMOIRE_LAB: the eight numbers (or an older shell's seven), split by commas
-/// ("0,0,0,1,3,0,0,0" is the defaults). None for anything else.
+/// GRIMOIRE_LAB: the nine numbers (or an older shell's eight or seven), split by commas
+/// ("0,0,0,1,3,0,0,0,1" is the defaults). None for anything else.
 pub fn parse_numbers(text: &str) -> Option<[u8; NUMBERS]> {
     let mut given = Vec::with_capacity(NUMBERS);
     for part in text.split(',') {
@@ -402,9 +455,9 @@ mod tests {
     #[test]
     fn the_defaults_are_the_region_clean_the_dots_no_tone_and_no_ink() {
         let d = Lab::default();
-        assert_eq!(d, Lab { live: Live::FastBinary, clean: Clean::Region { mode: 3, flags: 0 }, tone: Tone::Off, ink: Ink::Off });
+        assert_eq!(d, Lab { live: Live::FastBinary, clean: Clean::Region { mode: 3, flags: 0 }, tone: Tone::Off, ink: Ink::Off, live_flags: 1 });
         assert_eq!(d.numbers(), DEFAULT_NUMBERS);
-        assert_eq!(DEFAULT_NUMBERS, [0, 0, 0, 1, 3, 0, 0, 0], "the Lab's defaults (Lab.kt reads this list)");
+        assert_eq!(DEFAULT_NUMBERS, [0, 0, 0, 1, 3, 0, 0, 0, 1], "the Lab's defaults (Lab.kt reads this list)");
         assert_eq!(Lab::from_numbers(d.numbers()), (d, Vec::new()));
         assert!(!d.says_flash(), "a region clean alone: no flash");
         assert_eq!(d.clean_mode(), Some((CLEAN_MODE_FIRST, CLEAN_FLAGS_FIRST)));
@@ -420,28 +473,36 @@ mod tests {
 
     #[test]
     fn every_option_comes_back_as_it_went() {
-        let lives = [Live::FastBinary, Live::Split];
+        let lives = [Live::FastBinary, Live::Split, Live::Solid];
         let cleans = [Clean::Flash, Clean::Region { mode: 3, flags: 0 }, Clean::Both { mode: 14, flags: 16 }];
         let tones = [Tone::Off, Tone::Darker(0), Tone::Darker(1), Tone::Darker(2)];
-        let inks = [Ink::Off, Ink::Crisp, Ink::CrispExtrude, Ink::Binary];
+        let inks = [Ink::Off, Ink::Crisp, Ink::CrispExtrude, Ink::Binary, Ink::BinaryNoSecond];
         for live in lives {
             for clean in cleans {
                 for tone in tones {
                     for ink in inks {
-                        let lab = Lab { live, clean, tone, ink };
-                        let (back, notes) = Lab::from_numbers(lab.numbers());
-                        assert_eq!((back, notes), (lab, Vec::new()));
-                        assert_eq!(&lab.numbers()[1..3], &[0, 0], "the numbers not used any more");
-                        let text = lab.numbers().iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
-                        assert_eq!(parse_numbers(&text), Some(lab.numbers()));
+                        for live_flags in LIVE_FLAGS_SEEN {
+                            let lab = Lab { live, clean, tone, ink, live_flags };
+                            let (back, notes) = Lab::from_numbers(lab.numbers());
+                            assert_eq!((back, notes), (lab, Vec::new()));
+                            assert_eq!(&lab.numbers()[1..3], &[0, 0], "the numbers not used any more");
+                            let text = lab.numbers().iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+                            assert_eq!(parse_numbers(&text), Some(lab.numbers()));
+                        }
                     }
                 }
             }
         }
         assert_eq!(
-            Lab { live: Live::Split, clean: Clean::Both { mode: 4, flags: 0 }, tone: Tone::Darker(2), ink: Ink::CrispExtrude }.line(),
+            Lab { live: Live::Split, clean: Clean::Both { mode: 4, flags: 0 }, tone: Tone::Darker(2), ink: Ink::CrispExtrude, live_flags: 1 }.line(),
             "display lab: live ink split (Kindle rule left, dithered right); cleaning region clean in mode 4 flags 0 and the firmware flash; tone darker C (gamma 1.8 on darkness); ink crisp + extrude (crisp, and 1 px more black into the stroke's edge)"
         );
+        assert_eq!(
+            Lab { live: Live::Solid, ink: Ink::BinaryNoSecond, live_flags: 5, ..Lab::default() }.line(),
+            "display lab: live ink solid (each pixel the pen darkens goes black, the others are left as they are) in mode 9 flags 5 (the notes app's other flags); cleaning region clean in mode 3 flags 0, no flash (default); tone off (default); ink binary, no second pass (ink pixels only: black from a 16th dark, else paper; the settle sends only what differs from the panel)"
+        );
+        // flags 5 alone: live ink is not the default any more
+        assert!(Lab { live_flags: 5, ..Lab::default() }.line().starts_with("display lab: live ink fast binary dithered in mode 9 flags 5 (the notes app's other flags); cleaning"));
         assert!(Lab { clean: Clean::Flash, ..Lab::default() }.says_flash());
         assert!(Lab { clean: Clean::Both { mode: 4, flags: 0 }, ..Lab::default() }.says_flash());
         assert_eq!(Lab { clean: Clean::Region { mode: 4, flags: 5 }, ..Lab::default() }.clean_mode(), Some((4, 5)));
@@ -452,12 +513,13 @@ mod tests {
     fn an_older_shells_live_ink_in_gray_is_the_default_and_its_mode_is_never_read() {
         // the 0.30 shell's numbers for fast gray in mode 12 flags 0 (seven: no ink)
         let (lab, notes) = Lab::from_numbers(numbers_of(&[1, 12, 0, 0, 3, 0, 2]).unwrap());
+        assert_eq!(lab.live_flags, LIVE_FLAGS_FIRST, "an older shell's: flags 1");
         assert_eq!(lab, Lab { clean: Clean::Flash, tone: Tone::Darker(1), ..Lab::default() }, "only the removed option changes");
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("live ink in gray is gone") && notes[0].ends_with("the default instead"), "{notes:?}");
         // whatever the two numbers hold, a mode that changes the driver's state included: never read
         for (a, b) in [(17u8, 2u8), (0, 255), (13, 9)] {
-            let (lab, notes) = Lab::from_numbers([LIVE_SPLIT, a, b, CLEAN_REGION, 3, 0, 0, INK_CRISP]);
+            let (lab, notes) = Lab::from_numbers([LIVE_SPLIT, a, b, CLEAN_REGION, 3, 0, 0, INK_CRISP, 1]);
             assert_eq!((lab.live, lab.ink, notes), (Live::Split, Ink::Crisp, Vec::<String>::new()));
         }
     }
@@ -469,20 +531,20 @@ mod tests {
         }
         for mode in 16..=21u8 {
             assert!(!mode_allowed(mode));
-            let (lab, notes) = Lab::from_numbers([LIVE_FAST_BINARY, 0, 0, CLEAN_REGION, mode, 0, 0, 0]);
+            let (lab, notes) = Lab::from_numbers([LIVE_FAST_BINARY, 0, 0, CLEAN_REGION, mode, 0, 0, 0, 1]);
             assert_eq!(lab, Lab::default(), "mode {mode}: the default instead");
             assert_eq!(notes.len(), 1, "{notes:?}");
             assert!(notes[0].contains(&format!("cleaning refused (mode {mode}: modes 16 to 21 change the driver's state)")), "{notes:?}");
-            let (lab, _) = Lab::from_numbers([LIVE_SPLIT, 0, 0, CLEAN_BOTH, mode, 0, 2, INK_BINARY]);
+            let (lab, _) = Lab::from_numbers([LIVE_SPLIT, 0, 0, CLEAN_BOTH, mode, 0, 2, INK_BINARY, 1]);
             assert_eq!(lab, Lab { live: Live::Split, tone: Tone::Darker(1), ink: Ink::Binary, ..Lab::default() });
         }
         // above the firmware's list
-        let (lab, notes) = Lab::from_numbers([LIVE_FAST_BINARY, 0, 0, CLEAN_REGION, 24, 0, 0, 0]);
+        let (lab, notes) = Lab::from_numbers([LIVE_FAST_BINARY, 0, 0, CLEAN_REGION, 24, 0, 0, 0, 1]);
         assert_eq!((lab.clean, notes.len()), (Lab::default().clean, 1));
         assert!(notes[0].contains("no mode of the firmware's list"));
         // options a shell of another build may send
-        let (lab, notes) = Lab::from_numbers([7, 8, 1, 9, 4, 0, 4, 9]);
-        assert_eq!((lab, notes.len()), (Lab::default(), 4));
+        let (lab, notes) = Lab::from_numbers([7, 8, 1, 9, 4, 0, 4, 9, 2]);
+        assert_eq!((lab, notes.len()), (Lab::default(), 5));
     }
 
     #[test]
@@ -491,7 +553,7 @@ mod tests {
         for mode in DRIVER_REFUSES {
             assert!(!mode_allowed(mode), "mode {mode}");
             assert_eq!(sendable(mode, 0), Err(format!("mode {mode}: the driver refuses modes 0, 22 and 23 (EINVAL in probe 0.9)")));
-            let (lab, notes) = Lab::from_numbers([LIVE_FAST_BINARY, 0, 0, CLEAN_BOTH, mode, 0, 1, 0]);
+            let (lab, notes) = Lab::from_numbers([LIVE_FAST_BINARY, 0, 0, CLEAN_BOTH, mode, 0, 1, 0, 1]);
             assert_eq!(lab, Lab { tone: Tone::Darker(0), ..Lab::default() }, "mode {mode}: the default instead");
             assert_eq!(notes.len(), 1, "{notes:?}");
             assert!(notes[0].starts_with("display lab: cleaning refused"), "{notes:?}");
@@ -503,7 +565,7 @@ mod tests {
     fn the_modes_that_blacken_or_blank_the_area_are_taken_with_a_warning() {
         for (mode, flags) in [(13u8, 0u8), (13, 1), (1, 0), (1, 9), (8, 9)] {
             assert!(caution(mode, flags).is_some(), "{mode}/{flags}");
-            let (lab, notes) = Lab::from_numbers([LIVE_FAST_BINARY, 0, 0, CLEAN_REGION, mode, flags, 0, 0]);
+            let (lab, notes) = Lab::from_numbers([LIVE_FAST_BINARY, 0, 0, CLEAN_REGION, mode, flags, 0, 0, 1]);
             assert_eq!(lab.clean, Clean::Region { mode, flags }, "kept: his pick");
             assert_eq!(notes.len(), 1, "{notes:?}");
             assert!(notes[0].starts_with(&format!("display lab: cleaning in mode {mode} flags {flags}: probe 0.9 saw mode {mode}")), "{notes:?}");
@@ -516,7 +578,7 @@ mod tests {
             assert!(sendable(mode, flags).is_ok(), "{mode}/{flags}");
         }
         // the flash sends no mode of his: no warning, whatever its fields hold
-        assert!(Lab::from_numbers([LIVE_FAST_BINARY, 0, 0, CLEAN_FLASH, 13, 9, 0, 0]).1.is_empty());
+        assert!(Lab::from_numbers([LIVE_FAST_BINARY, 0, 0, CLEAN_FLASH, 13, 9, 0, 0, 1]).1.is_empty());
     }
 
     #[test]
@@ -526,7 +588,7 @@ mod tests {
             assert_eq!(sendable(8, flags).is_ok(), flags_allowed(flags));
         }
         for flags in [2u8, 3, 4, 8, 17, 32, 64, 128, 255] {
-            let (lab, notes) = Lab::from_numbers([LIVE_FAST_BINARY, 0, 0, CLEAN_BOTH, 4, flags, 1, 0]);
+            let (lab, notes) = Lab::from_numbers([LIVE_FAST_BINARY, 0, 0, CLEAN_BOTH, 4, flags, 1, 0, 1]);
             assert_eq!(lab, Lab { tone: Tone::Darker(0), ..Lab::default() }, "flags {flags}: the default instead");
             assert_eq!(notes.len(), 1, "{notes:?}");
             assert!(notes[0].contains(&format!("cleaning refused (flags {flags}: the firmware only ever sends flags 0, 1, 5, 9 and 16)")), "{notes:?}");
@@ -534,23 +596,45 @@ mod tests {
         // a refused mode is said before the flags
         assert_eq!(sendable(17, 2), Err("mode 17: modes 16 to 21 change the driver's state".to_string()));
         for flags in FLAGS_SEEN {
-            let (lab, notes) = Lab::from_numbers([LIVE_FAST_BINARY, 0, 0, CLEAN_REGION, 4, flags, 0, 0]);
+            let (lab, notes) = Lab::from_numbers([LIVE_FAST_BINARY, 0, 0, CLEAN_REGION, 4, flags, 0, 0, 1]);
             assert!(notes.is_empty(), "{notes:?}");
             assert_eq!(lab.clean, Clean::Region { mode: 4, flags });
         }
     }
 
     #[test]
-    fn the_environments_numbers_are_eight_or_an_older_shells_seven() {
-        assert_eq!(parse_numbers("0,0,0,1,3,0,0,2"), Some([0, 0, 0, 1, 3, 0, 0, 2]));
-        assert_eq!(parse_numbers(" 2, 9 ,5,2,3,16,3 , 3"), Some([2, 9, 5, 2, 3, 16, 3, 3]));
-        assert_eq!(parse_numbers("0,12,0,0,3,0,0"), Some([0, 12, 0, 0, 3, 0, 0, INK_OFF]), "a 0.30 shell's seven: ink off");
-        for bad in ["", "0,8,1,0,4,0", "0,8,1,0,4,0,0,0,0", "0,8,1,0,4,0,0,x", "0,8,1,0,4,0,0,256", "0;8;1;0;4;0;0;0", "-1,8,1,0,4,0,0,0"] {
+    fn the_environments_numbers_are_nine_or_an_older_shells_eight_or_seven() {
+        assert_eq!(parse_numbers("0,0,0,1,3,0,0,0,1"), Some(DEFAULT_NUMBERS));
+        assert_eq!(parse_numbers("3,0,0,1,3,0,0,4,5"), Some([3, 0, 0, 1, 3, 0, 0, 4, 5]));
+        assert_eq!(parse_numbers(" 2, 9 ,5,2,3,16,3 , 3, 5"), Some([2, 9, 5, 2, 3, 16, 3, 3, 5]));
+        assert_eq!(parse_numbers("0,0,0,1,3,0,0,2"), Some([0, 0, 0, 1, 3, 0, 0, 2, LIVE_FLAGS_FIRST]), "a 0.31 shell's eight: flags 1");
+        assert_eq!(parse_numbers("0,12,0,0,3,0,0"), Some([0, 12, 0, 0, 3, 0, 0, INK_OFF, LIVE_FLAGS_FIRST]), "a 0.30 shell's seven: ink off, flags 1");
+        for bad in ["", "0,8,1,0,4,0", "0,8,1,0,4,0,0,0,1,0", "0,8,1,0,4,0,0,0,x", "0,8,1,0,4,0,0,256", "0;8;1;0;4;0;0;0;1", "-1,8,1,0,4,0,0,0,1"] {
             assert_eq!(parse_numbers(bad), None, "{bad:?}");
         }
-        assert_eq!(numbers_of(&[1, 2, 3, 4, 5, 6, 7, 8]), Some([1, 2, 3, 4, 5, 6, 7, 8]));
+        assert_eq!(numbers_of(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), Some([1, 2, 3, 4, 5, 6, 7, 8, 9]));
+        assert_eq!(numbers_of(&[1, 2, 3, 4, 5, 6, 7, 8]), Some([1, 2, 3, 4, 5, 6, 7, 8, LIVE_FLAGS_FIRST]));
         assert_eq!(numbers_of(&[1, 2, 3, 4, 5, 6]), None);
-        assert_eq!(numbers_of(&[0; 9]), None);
+        assert_eq!(numbers_of(&[0; 10]), None);
+    }
+
+    #[test]
+    fn live_inks_flags_are_1_or_the_notes_apps_5_and_nothing_else() {
+        assert_eq!(LIVE_FLAGS_SEEN, [1, 5]);
+        for flags in 0..=255u8 {
+            assert_eq!(live_flags_allowed(flags), flags == 1 || flags == 5, "flags {flags}");
+            let (lab, notes) = Lab::from_numbers([LIVE_SOLID, 0, 0, CLEAN_REGION, 3, 0, 0, INK_BINARY_NO_SECOND, flags]);
+            assert_eq!((lab.live, lab.ink), (Live::Solid, Ink::BinaryNoSecond), "flags {flags}: the rest is kept");
+            if live_flags_allowed(flags) {
+                assert_eq!((lab.live_flags, notes.len()), (flags, 0));
+            } else {
+                assert_eq!(lab.live_flags, LIVE_FLAGS_FIRST, "flags {flags}: 1 instead");
+                assert_eq!(notes.len(), 1, "{notes:?}");
+                assert!(notes[0].starts_with(&format!("display lab: live ink flags {flags} refused (only 1 and 5")), "{notes:?}");
+            }
+        }
+        // (both are flags the firmware sends: the region clean's list has them too)
+        assert!(LIVE_FLAGS_SEEN.iter().all(|f| flags_allowed(*f)));
     }
 
     #[test]

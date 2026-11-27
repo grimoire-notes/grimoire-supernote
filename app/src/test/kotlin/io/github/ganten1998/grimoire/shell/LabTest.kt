@@ -73,12 +73,13 @@ class LabTest {
     @Test
     fun theDefaultsAreTheRegionCleanTheDotsNoToneAndNoInk() {
         val d = Lab.DEFAULT
-        assertEquals(listOf(Lab.LIVE_FAST_BINARY, 0, 0, Lab.CLEAN_REGION, 3, 0, Lab.TONE_OFF, Lab.INK_OFF), d.toList())
+        assertEquals(listOf(Lab.LIVE_FAST_BINARY, 0, 0, Lab.CLEAN_REGION, 3, 0, Lab.TONE_OFF, Lab.INK_OFF, 1), d.toList())
         assertEquals(Lab.COUNT, d.size)
+        assertEquals(9, Lab.COUNT)
         assertTrue(Lab.modeAllowed(d[Lab.CLEAN_MODE]))
         assertTrue(Lab.flagsAllowed(d[Lab.CLEAN_FLAGS]))
         assertNull(Lab.caution(d[Lab.CLEAN_MODE], d[Lab.CLEAN_FLAGS]))
-        assertEquals("0,0,0,1,3,0,0,0", Lab.envText(d))
+        assertEquals("0,0,0,1,3,0,0,0,1", Lab.envText(d))
         assertEquals("live ink fast binary (default); cleaning region clean in mode 3, flags 0 (default); tone off (default); ink off (default)", Lab.describe(d))
         // the region clean in another mode is not the default
         d[Lab.CLEAN_MODE] = 14
@@ -93,28 +94,63 @@ class LabTest {
     @Test
     fun eachInkHasItsWords() {
         val words = (0 until Lab.INKS).map { ink -> Lab.describe(Lab.DEFAULT.also { it[Lab.INK] = ink }).substringAfter("; ink ") }
-        assertEquals(listOf("off (default)", "crisp", "crisp + extrude", "binary"), words)
+        assertEquals(listOf("off (default)", "crisp", "crisp + extrude", "binary", "binary, no second pass"), words)
+    }
+
+    @Test
+    fun eachLiveInkHasItsWordsAndItsFlagsShowWhenNotTheDefault() {
+        fun live(n: IntArray) = Lab.describe(n).substringAfter("live ink ").substringBefore(";")
+        assertEquals(listOf("fast binary (default)", "split", "solid"),
+            Lab.LIVES.map { way -> live(Lab.DEFAULT.also { it[Lab.LIVE] = way }) })
+        val notesWay = Lab.DEFAULT.also { it[Lab.LIVE] = Lab.LIVE_SOLID; it[Lab.LIVE_FLAGS] = 5; it[Lab.INK] = Lab.INK_BINARY_NO_SECOND }
+        assertEquals("live ink solid, flags 5; cleaning region clean in mode 3, flags 0 (default); tone off (default); ink binary, no second pass", Lab.describe(notesWay))
+        assertEquals("3,0,0,1,3,0,0,4,5", Lab.envText(notesWay))
+        // flags 5 on the default live ink: not the default any more, and not the same display
+        val five = Lab.DEFAULT.also { it[Lab.LIVE_FLAGS] = 5 }
+        assertEquals("fast binary, flags 5", live(five))
+        assertFalse(Lab.sameDisplay(five, Lab.DEFAULT))
+    }
+
+    @Test
+    fun liveInksFlagsAreOneOrTheNotesAppsFive() {
+        for (flags in -300..300) assertEquals("flags $flags", flags == 1 || flags == 5, Lab.liveFlagsAllowed(flags))
+        assertEquals(listOf(1, 5), Lab.LIVE_FLAGS_SEEN.toList())
+        // both are flags the firmware sends (the region clean's list has them)
+        for (flags in Lab.LIVE_FLAGS_SEEN) assertTrue(Lab.flagsAllowed(flags))
+        assertTrue(Lab.LIVE_FLAGS_WHY.contains("1 or 5"))
+        // the Lab's words: Solid is for every tool, so try it with a pen
+        assertTrue(Lab.SOLID_NOTE.contains("pen") && Lab.SOLID_NOTE.contains("not pencil"))
+        for (line in listOf(Lab.SOLID_NOTE, Lab.LIVE_FLAGS_WHY)) assertFalse(line, line.contains(0x2014.toChar()))
     }
 
     /** What an older build kept is in force as far as the platform takes it; its removed option is the default. */
     @Test
     fun settingsKeptByOlderBuildsMapToTheDefaultsWhereTheyNamedARemovedOption() {
         // a 0.30 build's: fast gray in mode 12, the flash, darker B (seven numbers, no ink)
-        val kept030 = intArrayOf(Lab.LIVE_FAST_GRAY_GONE, 12, 0, Lab.CLEAN_FLASH, 3, 0, 2, 0)
+        // (load() reads the live ink flags a build before 0.32 did not keep as their default, 1)
+        val kept030 = intArrayOf(Lab.LIVE_FAST_GRAY_GONE, 12, 0, Lab.CLEAN_FLASH, 3, 0, 2, 0, 1)
         val n = Lab.fromKept(kept030, 3, sameBoot = true)
-        assertEquals(listOf(Lab.LIVE_FAST_BINARY, 0, 0, Lab.CLEAN_FLASH, 3, 0, 2, Lab.INK_OFF), n.toList())
+        assertEquals(listOf(Lab.LIVE_FAST_BINARY, 0, 0, Lab.CLEAN_FLASH, 3, 0, 2, Lab.INK_OFF, 1), n.toList())
         // its split and its region clean in mode 14 stay
-        val split = Lab.fromKept(intArrayOf(Lab.LIVE_SPLIT, 12, 0, Lab.CLEAN_REGION, 14, 16, 1, 0), 3, sameBoot = true)
-        assertEquals(listOf(Lab.LIVE_SPLIT, 0, 0, Lab.CLEAN_REGION, 14, 16, 1, 0), split.toList())
+        val split = Lab.fromKept(intArrayOf(Lab.LIVE_SPLIT, 12, 0, Lab.CLEAN_REGION, 14, 16, 1, 0, 1), 3, sameBoot = true)
+        assertEquals(listOf(Lab.LIVE_SPLIT, 0, 0, Lab.CLEAN_REGION, 14, 16, 1, 0, 1), split.toList())
         // a 0.29 build's, or any from another boot: the defaults
-        assertEquals(Lab.DEFAULT.toList(), Lab.fromKept(intArrayOf(2, 8, 1, 2, 4, 0, 3, 0), 0, sameBoot = true).toList())
-        assertEquals(Lab.DEFAULT.toList(), Lab.fromKept(intArrayOf(2, 0, 0, 2, 4, 0, 3, 2), 4, sameBoot = false).toList())
-        // this build's own, kept as they are
-        val own = intArrayOf(Lab.LIVE_SPLIT, 0, 0, Lab.CLEAN_BOTH, 14, 0, 3, Lab.INK_CRISP_EXTRUDE)
-        assertEquals(own.toList(), Lab.fromKept(own, 4, sameBoot = true).toList())
+        assertEquals(Lab.DEFAULT.toList(), Lab.fromKept(intArrayOf(2, 8, 1, 2, 4, 0, 3, 0, 1), 0, sameBoot = true).toList())
+        assertEquals(Lab.DEFAULT.toList(), Lab.fromKept(intArrayOf(2, 0, 0, 2, 4, 0, 3, 2, 5), 5, sameBoot = false).toList())
+        // a 0.31 build's (eight numbers, no live ink flags): kept, flags 1
+        val kept031 = intArrayOf(Lab.LIVE_SPLIT, 0, 0, Lab.CLEAN_BOTH, 14, 0, 3, Lab.INK_CRISP_EXTRUDE)
+        assertEquals(kept031.toList() + 1, Lab.fromKept(kept031, 4, sameBoot = true).toList())
+        // this build's own, kept as they are, Solid, no second pass and flags 5 included
+        val own = intArrayOf(Lab.LIVE_SOLID, 0, 0, Lab.CLEAN_REGION, 3, 0, 0, Lab.INK_BINARY_NO_SECOND, 5)
+        assertEquals(own.toList(), Lab.fromKept(own, 5, sameBoot = true).toList())
         // numbers the platform would not take: the default for each
-        val bad = Lab.fromKept(intArrayOf(9, 7, 7, 5, 17, 2, 9, 4), 4, sameBoot = true)
+        val bad = Lab.fromKept(intArrayOf(9, 7, 7, 5, 17, 2, 9, 5, 7), 5, sameBoot = true)
         assertEquals(Lab.DEFAULT.toList(), bad.toList())
+        for (flags in listOf(0, 2, 9, 16)) {
+            val m = Lab.fromKept(intArrayOf(Lab.LIVE_SOLID, 0, 0, Lab.CLEAN_REGION, 3, 0, 0, 0, flags), 5, sameBoot = true)
+            assertEquals("flags $flags", 1, m[Lab.LIVE_FLAGS])
+            assertEquals(Lab.LIVE_SOLID, m[Lab.LIVE])
+        }
     }
 
     @Test
@@ -144,15 +180,18 @@ class LabTest {
             .split(",").map { it.trim().toInt() }
         assertEquals(Lab.DRIVER_REFUSES.toList(), list("DRIVER_REFUSES"))
         assertEquals(Lab.FLAGS_SEEN.toList(), list("FLAGS_SEEN"))
+        assertEquals(Lab.LIVE_FLAGS_SEEN.toList(), list("LIVE_FLAGS_SEEN"))
         assertEquals(Lab.DEFAULT.toList(), list("DEFAULT_NUMBERS"))
         fun constOf(name: String) = Regex("""pub const $name: \w+ = (\d+);""").find(rs)!!.groupValues[1].toInt()
         assertEquals(Lab.COUNT, constOf("NUMBERS"))
         assertEquals(Lab.DEFAULT[Lab.CLEAN_MODE], constOf("CLEAN_MODE_FIRST"))
         assertEquals(Lab.DEFAULT[Lab.CLEAN_FLAGS], constOf("CLEAN_FLAGS_FIRST"))
+        assertEquals(Lab.DEFAULT[Lab.LIVE_FLAGS], constOf("LIVE_FLAGS_FIRST"))
         for ((kt, name) in listOf(Lab.LIVE_FAST_BINARY to "LIVE_FAST_BINARY", Lab.LIVE_FAST_GRAY_GONE to "LIVE_FAST_GRAY_GONE",
-                Lab.LIVE_SPLIT to "LIVE_SPLIT", Lab.CLEAN_FLASH to "CLEAN_FLASH", Lab.CLEAN_REGION to "CLEAN_REGION",
+                Lab.LIVE_SPLIT to "LIVE_SPLIT", Lab.LIVE_SOLID to "LIVE_SOLID", Lab.CLEAN_FLASH to "CLEAN_FLASH", Lab.CLEAN_REGION to "CLEAN_REGION",
                 Lab.CLEAN_BOTH to "CLEAN_BOTH", Lab.TONE_OFF to "TONE_OFF", Lab.INK_OFF to "INK_OFF", Lab.INK_CRISP to "INK_CRISP",
-                Lab.INK_CRISP_EXTRUDE to "INK_CRISP_EXTRUDE", Lab.INK_BINARY to "INK_BINARY")) {
+                Lab.INK_CRISP_EXTRUDE to "INK_CRISP_EXTRUDE", Lab.INK_BINARY to "INK_BINARY",
+                Lab.INK_BINARY_NO_SECOND to "INK_BINARY_NO_SECOND")) {
             assertEquals(name, kt, constOf(name))
         }
     }
