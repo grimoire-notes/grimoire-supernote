@@ -9,10 +9,10 @@
 //! | GRIMOIRE_LOCKS | a folder for the core's lock files, on a file system that has file locks (the core reads it) |
 //! | GRIMOIRE_STATE | a folder of the core's own outside the shared storage, for what the font check finds of each font (the core reads it and makes the folder) |
 //! | GRIMOIRE_STORAGE | the top of the shared storage (/storage/emulated/0), set only when the data root is under it: the one root of Files' places and picks (the core reads it) |
-//! | GRIMOIRE_PLACE_DOCUMENTS | the documents folder's name under GRIMOIRE_STORAGE ("Document"), for Files' Documents place (read only by a core change in progress) |
-//! | GRIMOIRE_PLACE_DOWNLOADS | the downloads folder's name under GRIMOIRE_STORAGE ("Download"), for Files' Downloads place (read only by a core change in progress) |
-//! | GRIMOIRE_PLACE_FONTS | empty: this system has no fonts folder of its own for Files to offer (read only by a core change in progress) |
-//! | GRIMOIRE_STORAGE_SYSTEM | the system's own folders at the top of GRIMOIRE_STORAGE ("Android"; more than one split by "/"), kept out of Files' lists as the core's own system folders are (read only by a core change in progress) |
+//! | GRIMOIRE_PLACE_DOCUMENTS | the documents folder's name under GRIMOIRE_STORAGE ("Document"), for Files' Documents place (the core reads it) |
+//! | GRIMOIRE_PLACE_DOWNLOADS | the downloads folder's name under GRIMOIRE_STORAGE ("Download"), for Files' Downloads place (the core reads it) |
+//! | GRIMOIRE_PLACE_FONTS | empty: this system has no fonts folder of its own for Files to offer (the core reads it) |
+//! | GRIMOIRE_STORAGE_SYSTEM | the system's own folders at the top of GRIMOIRE_STORAGE ("Android"; more than one split by "/"), kept out of Files' lists as the core's own system folders are (the core reads it) |
 //! | GRIMOIRE_FONT_GLYPH_US | the CPU time one glyph's draw may take in the font check, in microseconds (the core reads it). When it is unset, or no figure the core takes (1 to 999999999), this program sets the core's own figure (sandbox.rs, s1::FONT_GLYPH_CPU_MS, the Kindle's) and logs a value it replaced, so the shell need only set it to override that |
 //! | GRIMOIRE_PANEL | the app's rectangle of the panel: "x,y,width,height" in the driver's pixels |
 //! | GRIMOIRE_DPI | the panel's dots per inch (300 when absent) |

@@ -659,7 +659,7 @@ impl Platform for Tablet {
     }
     // The system joins networks, pairs keyboards and controllers and installs apps here, KOReader is
     // not this app's host, and the pen and the fingers arrive as screen pixels: Settings has no
-    // row or button for any of the five.
+    // row or button for any of the five (and for sleep, below).
     fn sys_services(&self) -> Services {
         // The system owns sleep: it turns the screen off on its own clock and shows its own picture
         // while away, and Grimoire cannot ask it to sleep, so Grimoire's sleep screen and its timer
