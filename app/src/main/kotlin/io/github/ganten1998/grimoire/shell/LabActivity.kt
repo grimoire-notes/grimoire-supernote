@@ -60,8 +60,7 @@ class LabActivity : Activity() {
         box.addView(text(
             "Display tests for this tablet. Live ink is how a stroke shows while the pen draws it. Cleaning is " +
                 "what wipes the pale ghosts that gray updates leave behind. Tone darkens the grays (white and " +
-                "black stay). Ink is how a pen stroke settles when you pause: the core's soft gray edges, or " +
-                "darker and harder, like the notes app's pens. Nothing changes until you tap Done (or Back): " +
+                "black stay). ${Lab.INK_EDGES_NOTE} Nothing changes until you tap Done (or Back): " +
                 "then Grimoire uses your choice as soon as it is back, without a restart. The first choice of " +
                 "each is the default: \"Restore the defaults\" puts them all back at once. A reboot does too. " +
                 "For the region clean, driver modes 0, 22 and 23 are refused (the driver refuses them), and so " +
@@ -71,11 +70,11 @@ class LabActivity : Activity() {
 
         box.addView(text("Live ink", 22f, bold = true), gap(48))
         box.addView(choices(Lab.LIVE, listOf(
-            Lab.LIVE_FAST_BINARY to "Fast binary, dithered (default)",
-            Lab.LIVE_SPLIT to "Split: left half the Kindle's rule (only changed pixels), right half dithered",
-            Lab.LIVE_SOLID to "Solid: each pixel the pen darkens goes straight to black, the rest is left as it is, " +
-                "like the notes app's pens (pair it with Ink: Binary, no second pass)")))
-        box.addView(text(Lab.SOLID_NOTE, 17f), gap(8))
+            Lab.LIVE_RULE to "By the rule (default): only the pixels the pen changed move, toward what the screen " +
+                "shows; the paper, the rulings and earlier ink stay as they are, and Solid strokes go black at once",
+            Lab.LIVE_FAST_BINARY to "Dots: the pen's whole rect in black and white dots (fast binary, dithered; " +
+                "the default until 0.32)",
+            Lab.LIVE_SPLIT to "Split: left half by the rule, right half dots")))
         box.addView(liveFlags())
 
         box.addView(text("Cleaning", 22f, bold = true), gap(48))
@@ -92,24 +91,6 @@ class LabActivity : Activity() {
             1 to "Darker A: mild (gamma 1.25 on darkness)",
             2 to "Darker B: medium (gamma 1.5)",
             3 to "Darker C: strong (gamma 1.8)")))
-
-        box.addView(text("Ink", 22f, bold = true), gap(48))
-        box.addView(text(
-            "How a pen stroke settles, on its own pixels only: the paper, the rulings and pencil stay as they " +
-                "are (pencil is told apart by its paper grain), and erasing gives the paper back. Only what you " +
-                "write after the page was drawn whole settles crisp: the strokes already on a page you open, " +
-                "turn to or zoom show soft as before. Changing between the choices other than Off redraws " +
-                "the strokes already crisp in the new style, so the same words can be compared; Off, then on " +
-                "again, starts soft. A small mark (a dot) before any word was judged stays soft.", 17f), gap(8))
-        box.addView(choices(Lab.INK, listOf(
-            Lab.INK_OFF to "Off (default): the core's grays, soft anti-aliased edges",
-            Lab.INK_CRISP to "Crisp: the stroke's body black (from level 5 darkness), its faint outer edge back to paper",
-            Lab.INK_CRISP_EXTRUDE to "Crisp + extrude: crisp, and one pixel more black into the stroke's own edge " +
-                "(the one to try for wet black)",
-            Lab.INK_BINARY to "Binary ink: black from half dark, else paper, no gray edge at all",
-            Lab.INK_BINARY_NO_SECOND to "Binary, no second pass: black from the faintest visible edge (as Solid), " +
-                "else paper; at the pause only what differs from the screen is sent, so a stroke drawn with " +
-                "Solid is never drawn again")))
 
         box.addView(text("What probe 0.9 saw, mode by mode", 22f, bold = true), gap(48))
         box.addView(text(Lab.FAST_GRAY_GONE, 16f), gap(8))

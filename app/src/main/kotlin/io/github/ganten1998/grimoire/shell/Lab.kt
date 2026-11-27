@@ -17,45 +17,43 @@ import kotlin.math.abs
  * undoes whatever the Lab chose, also when Grimoire is the first app opened after it.
  */
 object Lab {
+    /** The pen's rect in black and white dots (fast binary): the default until 0.32. */
     const val LIVE_FAST_BINARY = 0
     /** Live ink in gray until 0.30: gone (the driver refused it with ENOMEM at every pen update). */
     const val LIVE_FAST_GRAY_GONE = 1
     const val LIVE_SPLIT = 2
-    /** Each pixel the pen darkens straight to black, nothing else drawn: the notes app's way (0.32). */
-    const val LIVE_SOLID = 3
+    /**
+     * By the core's rule across the whole width: only the pixels the pen changed move, toward what
+     * the panel shows (the default since 0.33). It was live ink Solid in 0.32, whose own threshold
+     * is gone: the core's Ink edges setting draws the solid pens black itself now.
+     */
+    const val LIVE_RULE = 3
     const val CLEAN_FLASH = 0
     const val CLEAN_REGION = 1
     const val CLEAN_BOTH = 2
     const val TONE_OFF = 0
     const val TONES = 4
-    const val INK_OFF = 0
-    const val INK_CRISP = 1
-    const val INK_CRISP_EXTRUDE = 2
-    const val INK_BINARY = 3
-    /** Binary at live ink Solid's own threshold; the settle sends only what differs from the panel (0.32). */
-    const val INK_BINARY_NO_SECOND = 4
-    const val INKS = 5
 
     /**
      * Where each number is: live ink, two not used any more (live ink in gray's mode and flags
-     * until 0.30: always 0), cleaning, its mode, its flags, tone, ink, live ink's flags.
+     * until 0.30: always 0), cleaning, its mode, its flags, tone, one not used any more (the Ink of
+     * 0.31 and 0.32, retired in 0.33: always 0), live ink's flags.
      */
     const val LIVE = 0
     const val CLEAN = 3
     const val CLEAN_MODE = 4
     const val CLEAN_FLAGS = 5
     const val TONE = 6
-    const val INK = 7
     const val LIVE_FLAGS = 8
     const val COUNT = 9
-    /** The two numbers not used any more. */
-    val UNUSED = intArrayOf(1, 2)
+    /** The numbers not used any more. */
+    val UNUSED = intArrayOf(1, 2, 7)
 
-    /** The four options (the others are the cleaning's mode and flags). */
-    val OPTIONS = intArrayOf(LIVE, CLEAN, TONE, INK)
+    /** The three options (the others are the cleaning's mode and flags, and live ink's flags). */
+    val OPTIONS = intArrayOf(LIVE, CLEAN, TONE)
 
-    /** The live ink options there are, in the Lab's order. */
-    val LIVES = intArrayOf(LIVE_FAST_BINARY, LIVE_SPLIT, LIVE_SOLID)
+    /** The live ink options there are, in the Lab's order (the default first). */
+    val LIVES = intArrayOf(LIVE_RULE, LIVE_FAST_BINARY, LIVE_SPLIT)
 
     /**
      * Live ink's flags (its mode 9 requests): 1, as ever, or 5, which the notes app's pen also
@@ -68,28 +66,30 @@ object Lab {
     /** Why live ink's flags are refused, in the Lab's words. */
     const val LIVE_FLAGS_WHY = "live ink takes flags 1 or 5 only (5 is the notes app's other flags for its pen)"
 
-    /** The Lab's words on live ink Solid: it holds for every tool, since the tablet's side cannot tell them apart. */
-    const val SOLID_NOTE =
-        "Solid holds for every tool alike: this side of Grimoire cannot tell a pen from a pencil. Try it with a " +
-            "pen (ballpoint, fineliner, fountain pen), not pencil or the highlighter: those go black while you " +
-            "draw and turn gray when the stroke settles."
+    /** Where the pens' look is set now, in the Lab's words (the core's own setting since 0.33). */
+    const val INK_EDGES_NOTE =
+        "Ink edges (Smooth or Solid) is Grimoire's own setting now: Settings > Pen > Ink edges."
 
     /**
-     * The defaults (the platform's DEFAULT_NUMBERS): fast binary live ink; a region clean in mode
+     * The defaults (the platform's DEFAULT_NUMBERS): live ink by the rule; a region clean in mode
      * 3 with flags 0 (in probe 0.9 it flashed only its own region and fully replaced the old
-     * picture, grays kept; in the 0.30 Lab it left no ghosts, as the flash leaves none); no tone; no ink.
+     * picture, grays kept; in the 0.30 Lab it left no ghosts, as the flash leaves none); no tone.
      */
-    val DEFAULT: IntArray get() = intArrayOf(LIVE_FAST_BINARY, 0, 0, CLEAN_REGION, 3, 0, TONE_OFF, INK_OFF, 1)
+    val DEFAULT: IntArray get() = intArrayOf(LIVE_RULE, 0, 0, CLEAN_REGION, 3, 0, TONE_OFF, 0, 1)
 
-    /** (live ink's flags are kept as "live_ink_flags": "live_flags" was live ink in gray's until 0.30) */
+    /**
+     * (live ink's flags are kept as "live_ink_flags": "live_flags" was live ink in gray's until 0.30;
+     * "ink" is the retired Ink's, removed at the next save)
+     */
     private val KEYS = arrayOf("live", "live_mode", "live_flags", "clean", "clean_mode", "clean_flags", "tone", "ink", "live_ink_flags")
     private const val BOOT_COUNT = "boot_count"
     /**
      * Which build the kept numbers were saved by: what a 0.29 build kept (below SAVED_BY_030; its
      * first values were 8, 1 and 4, 0, and it took modes 0, 22 and 23) gives way to the defaults; a
      * 0.30 build's (SAVED_BY_030) are kept, but for its live ink in gray, which is the default live
-     * ink now, and the ink it did not have, which is off; a 0.31 build's (4) are kept, with live
-     * ink's flags it did not have at 1.
+     * ink now; a 0.31 build's (4) are kept, with live ink's flags it did not have at 1; a 0.32
+     * build's (5) are kept, its live ink Solid as the rule (the same number). The Ink (0.31 and
+     * 0.32) is not read from any: it is a number not used any more.
      */
     private const val SAVED_BY = "defaults"
     private const val SAVED_BY_NOW = 5
@@ -206,7 +206,7 @@ object Lab {
      * The numbers kept (`kept`, by the build `savedBy` names, in this boot or not) as the ones in
      * force: the defaults for a 0.29 build's, and for any kept in another boot; else as kept, but
      * the default for any number the platform would not take, live ink in gray included (an older
-     * build's), and 0 for the two numbers not used any more.
+     * build's), and 0 for the numbers not used any more (the retired Ink's included).
      */
     fun fromKept(kept: IntArray, savedBy: Int, sameBoot: Boolean): IntArray {
         val d = DEFAULT
@@ -216,7 +216,6 @@ object Lab {
         if (n[LIVE] !in LIVES) n[LIVE] = d[LIVE]
         if (n[CLEAN] !in 0..2) n[CLEAN] = d[CLEAN]
         if (n[TONE] !in 0 until TONES) n[TONE] = d[TONE]
-        if (n[INK] !in 0 until INKS) n[INK] = d[INK]
         if (!liveFlagsAllowed(n[LIVE_FLAGS])) n[LIVE_FLAGS] = d[LIVE_FLAGS]
         if (!modeAllowed(n[CLEAN_MODE])) n[CLEAN_MODE] = d[CLEAN_MODE]
         if (!flagsAllowed(n[CLEAN_FLAGS])) n[CLEAN_FLAGS] = d[CLEAN_FLAGS]
@@ -245,9 +244,9 @@ object Lab {
             (at != CLEAN || (n[CLEAN_MODE] == d[CLEAN_MODE] && n[CLEAN_FLAGS] == d[CLEAN_FLAGS])) &&
             (at != LIVE || n[LIVE_FLAGS] == d[LIVE_FLAGS])) " (default)" else ""
         val way = when (n[LIVE]) {
+            LIVE_FAST_BINARY -> "dots"
             LIVE_SPLIT -> "split"
-            LIVE_SOLID -> "solid"
-            else -> "fast binary"
+            else -> "by the rule"
         }
         val live = if (n[LIVE_FLAGS] != d[LIVE_FLAGS]) "$way, flags ${n[LIVE_FLAGS]}" else way
         val clean = when (n[CLEAN]) {
@@ -256,11 +255,7 @@ object Lab {
             else -> "firmware flash"
         }
         val tone = when (n[TONE]) { 1 -> "darker A"; 2 -> "darker B"; 3 -> "darker C"; else -> "off" }
-        val ink = when (n[INK]) {
-            INK_CRISP -> "crisp"; INK_CRISP_EXTRUDE -> "crisp + extrude"; INK_BINARY -> "binary"
-            INK_BINARY_NO_SECOND -> "binary, no second pass"; else -> "off"
-        }
-        return "live ink $live${mark(LIVE)}; cleaning $clean${mark(CLEAN)}; tone $tone${mark(TONE)}; ink $ink${mark(INK)}"
+        return "live ink $live${mark(LIVE)}; cleaning $clean${mark(CLEAN)}; tone $tone${mark(TONE)}"
     }
 
     /** GRIMOIRE_LAB: the numbers split by commas. */

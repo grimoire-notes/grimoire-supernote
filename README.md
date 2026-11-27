@@ -55,20 +55,22 @@ for the screen, so the shell can repaint Grimoire's picture whenever the system 
 the driver (an unknown firmware) the program draws into that file only and the shell shows it.
 
 "Grimoire Lab" (`LabActivity`, Grimoire's icon in negative, a task of its own) holds the display
-lab: how live ink goes (the dots, the split, or solid: each pixel the pen darkens straight to
-black and nothing else drawn, as the system's notes app does) and the flags of the pen's requests
-(1, or the notes app's 5; erasing, the lasso and the keyboard keep 1), how ghosts are cleaned (a region update in a driver mode of the owner's, the
-firmware's flash, or both), a tone curve on the grays, and how a pen stroke settles (Ink: the
-core's grays, or crisp, crisp + extrude, or binary on the ink's own pixels, pencil kept gray; or
-binary with no second pass, where the settle sends only the pixels that differ from what the panel
-shows, so a stroke drawn solid is not drawn again: `crates/platform/src/crisp.rs`). The tablet's launcher shows one icon
+lab: how live ink goes (by the core's rule, the default: only the pixels the pen changed move,
+toward what the panel shows, so the paper, the rulings and earlier ink stay as they are and a
+Solid stroke goes black as it is drawn; the dots; or the split) and the flags of the pen's
+requests (1, or the notes app's 5; erasing, the lasso and the keyboard keep 1), how ghosts are
+cleaned (a region update in a driver mode of the owner's, the firmware's flash, or both), and a
+tone curve on the grays. How the pens' strokes are drawn is Grimoire's own Ink edges setting since
+2.3 (Settings > Pen > Ink edges: Smooth, or Solid: black and hard edged); the Lab's Ink
+(`crisp.rs`) and live ink Solid's own threshold, the port's tries at that in 0.31 and 0.32, were
+retired in 0.33, and live ink Solid without its threshold is the rule. The tablet's launcher shows one icon
 per package, so its icon is a tiny app of its own (`lablauncher/`, `io.github.ganten1998.grimoire.lab`)
 with no screen: it opens Grimoire's `LabActivity` by name (exported, no intent filter) and is gone,
 or says by a toast that Grimoire is not installed. The Lab's Done (or Back) keeps the choice and
 tells the program at its start (`GRIMOIRE_LAB`) and at every resume (the wire's `LAB` record), so it
-applies without a restart; its Restore and any reboot put the defaults back: the dots in flags 1, a
-region clean in mode 3 flags 0 (no ghosts in the 0.30 Lab, as the flash leaves none), no tone, no
-ink.
+applies without a restart; its Restore and any reboot put the defaults back: live ink by the rule
+in flags 1, a region clean in mode 3 flags 0 (no ghosts in the 0.30 Lab, as the flash leaves none),
+no tone.
 `crates/platform/src/lab.rs` has what each does and what probe 0.9 saw per mode. Only driver modes
 1 to 15 are sent: never 16 to 21 (they change the driver's state), nor 0, 22 and 23 (the driver
 refuses them); 13 and 1, and 8 with flags 9, go with a warning while the region clean is picked

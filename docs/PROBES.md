@@ -132,3 +132,13 @@ Lifecycle and storage
   `SCREEN_ON`. The app is not destroyed.
 - Plain file calls in `Document/` need all-files access (EPERM on open without it). With it, the
   temp-fsync-rename save works.
+
+## The display lab
+
+Probe 0.9's sweep of the driver's modes (2026-11-26) is in `crates/platform/src/lab.rs`, mode by
+mode, beside what each Grimoire Lab build taught; the Lab (`LabActivity`) switches live ink, its
+flags, the cleaning and a tone on the grays without a new build. Its Ink option (crisp, crisp +
+extrude, binary, binary with no second pass) and the port's own Solid threshold for live ink were
+retired in 0.33, because the core's Ink edges setting (Settings > Pen > Ink edges, Smooth or Solid,
+2.3) does it: the solid pens drawn black and hard edged, on every platform. Live ink Solid without
+its threshold is the core's rule across the whole width, the Lab's default since then.

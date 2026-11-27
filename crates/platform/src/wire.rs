@@ -330,9 +330,9 @@ mod tests {
         assert_eq!(parse(&short), Some((Record::Other(PEN), 6)));
         let short = [LAB as u8, 0, 6, 0, 1, 8, 1, 2, 4, 0];
         assert_eq!(parse(&short), Some((Record::Other(LAB), 10)));
-        // a LAB from a 0.29 or 0.30 shell: its seven numbers, ink off
+        // a LAB from a 0.29 or 0.30 shell: its seven numbers, no ink number (0)
         let older = [LAB as u8, 0, 7, 0, 1, 12, 0, 1, 3, 0, 2];
-        assert_eq!(parse(&older), Some((Record::Lab([1, 12, 0, 1, 3, 0, 2, crate::lab::INK_OFF, crate::lab::LIVE_FLAGS_FIRST]), 11)));
+        assert_eq!(parse(&older), Some((Record::Lab([1, 12, 0, 1, 3, 0, 2, 0, crate::lab::LIVE_FLAGS_FIRST]), 11)));
         // a LAB from a 0.31 shell: its eight numbers, live ink flags 1
         let lab4 = [LAB as u8, 0, 8, 0, 0, 0, 0, 1, 3, 0, 0, 3];
         assert_eq!(parse(&lab4), Some((Record::Lab([0, 0, 0, 1, 3, 0, 0, 3, crate::lab::LIVE_FLAGS_FIRST]), 12)));
@@ -343,12 +343,13 @@ mod tests {
 
     #[test]
     fn the_lab_record_is_what_the_shells_writer_puts() {
-        // Wire.kt's lab(): kind 9, length 9, the nine numbers in the Lab's order
+        // Wire.kt's lab(): kind 9, length 9, the nine numbers in the Lab's order (the retired Ink's,
+        // the eighth, written 0)
         let mut bytes = Vec::new();
-        encode(&Record::Lab([2, 0, 0, 2, 4, 0, 3, 2, 1]), &mut bytes);
-        assert_eq!(bytes, [9, 0, 9, 0, 2, 0, 0, 2, 4, 0, 3, 2, 1]);
-        let (lab, notes) = crate::lab::Lab::from_numbers([2, 0, 0, 2, 4, 0, 3, 2, 1]);
+        encode(&Record::Lab([2, 0, 0, 2, 4, 0, 3, 0, 1]), &mut bytes);
+        assert_eq!(bytes, [9, 0, 9, 0, 2, 0, 0, 2, 4, 0, 3, 0, 1]);
+        let (lab, notes) = crate::lab::Lab::from_numbers([2, 0, 0, 2, 4, 0, 3, 0, 1]);
         assert!(notes.is_empty());
-        assert_eq!(lab.line(), "display lab: live ink split (Kindle rule left, dithered right); cleaning region clean in mode 4 flags 0 and the firmware flash; tone darker C (gamma 1.8 on darkness); ink crisp + extrude (crisp, and 1 px more black into the stroke's edge)");
+        assert_eq!(lab.line(), "display lab: live ink split (Kindle rule left, dithered right); cleaning region clean in mode 4 flags 0 and the firmware flash; tone darker C (gamma 1.8 on darkness)");
     }
 }
