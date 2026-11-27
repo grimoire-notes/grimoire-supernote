@@ -1,24 +1,28 @@
-//! A failed fetch as curl reports it: its exit code and one line "curl: (N) reason". The core shows
-//! "(curl exited N): <that line>" after its own words, reads 28 as "did not answer in time" and
-//! 127 as "no curl" (never used here), so the codes are curl's own:
+//! A failed fetch or request as curl reports it: its exit code and one line "curl: (N) reason". For
+//! a widget package the core shows "(curl exited N): <that line>" after its own words, reads 28 as
+//! "did not answer in time" and 127 as "no curl" (never used here); for an app's request the line
+//! is the request's error text, and 63 is "The answer is too large.". So the codes are curl's own:
 //!
 //! | code | when |
 //! |---|---|
-//! | 1 | the address or a redirect is not https |
-//! | 2 | an argument list that is not the core's |
+//! | 1 | the address or a redirect is not one the list allows (https; for an app, http or https); for an app, an answer that is not HTTP/1 |
+//! | 2 | an argument list that is not one of the core's two |
 //! | 3 | an address or a redirect that is not a URL |
 //! | 6 | the host does not resolve |
 //! | 7 | no connection (refused, unreachable, not allowed) |
-//! | 8 | an answer that is not HTTP |
-//! | 18 | the body ended before its length |
-//! | 22 | an HTTP answer of 400 or more (-f) |
-//! | 23 | stdout refused the body |
+//! | 8 | an answer that is not HTTP (widget); for an app, a header line without a colon or a Content-Length that is not a number |
+//! | 18 | the body ended before its length, or before its last chunk |
+//! | 22 | an HTTP answer of 400 or more (-f, the widget list only: for an app such an answer is the answer) |
+//! | 23 | stdout (widget) or the answer's file (app) refused the body |
+//! | 26 | an app's upload file could not be read |
 //! | 28 | a timeout |
 //! | 35 | the TLS handshake failed |
 //! | 47 | more redirects than --max-redirs |
 //! | 52 | the server closed before answering |
-//! | 56 | any other failure while receiving |
+//! | 55 | an app's request could not be sent whole |
+//! | 56 | any other failure while receiving, a malformed chunk, an app's header lines cut short |
 //! | 60 | the server's certificate was refused |
+//! | 63 | an app's answer is larger than --max-filesize |
 
 use std::fmt;
 use std::io;
@@ -58,12 +62,14 @@ fn ms(d: Duration) -> u128 {
     d.as_millis()
 }
 
-/// A timeout, in curl's words for the phase it happened in.
-fn timed_out(t: Timeout, to: &Target, received: u64) -> Fail {
-    let reason = match t {
-        Timeout::Resolve => format!("Resolving timed out after {} milliseconds", ms(to.elapsed)),
-        Timeout::Connect => format!("Failed to connect to {} port {} after {} ms: Timeout was reached", to.host, to.port, ms(to.elapsed)),
-        _ => format!("Operation timed out after {} milliseconds with {} bytes received", ms(to.elapsed), received),
+/// A timeout, in curl's words for the phase it happened in. `received` bytes of the body had come,
+/// of `length` when the answer said its length.
+pub(crate) fn timed_out(t: Timeout, to: &Target, received: u64, length: Option<u64>) -> Fail {
+    let reason = match (t, length) {
+        (Timeout::Resolve, _) => format!("Resolving timed out after {} milliseconds", ms(to.elapsed)),
+        (Timeout::Connect, _) => format!("Failed to connect to {} port {} after {} ms: Timeout was reached", to.host, to.port, ms(to.elapsed)),
+        (_, Some(n)) => format!("Operation timed out after {} milliseconds with {} out of {} bytes received", ms(to.elapsed), received, n),
+        (_, None) => format!("Operation timed out after {} milliseconds with {} bytes received", ms(to.elapsed), received),
     };
     Fail::new(28, reason)
 }
@@ -107,7 +113,7 @@ fn is_lookup_failure(e: &io::Error) -> bool {
 /// first), connecting, the TLS handshake, sending the request, reading the head.
 pub fn before_answer(e: ureq::Error, to: &Target) -> Fail {
     match e {
-        ureq::Error::Timeout(t) => timed_out(t, to, 0),
+        ureq::Error::Timeout(t) => timed_out(t, to, 0, None),
         ureq::Error::HostNotFound => Fail::new(6, format!("Could not resolve host: {}", to.host)),
         ureq::Error::Io(io) => before_answer_io(&io, to),
         ureq::Error::Rustls(e) => tls(&e, to.host),
@@ -119,7 +125,8 @@ pub fn before_answer(e: ureq::Error, to: &Target) -> Fail {
     }
 }
 
-fn before_answer_io(e: &io::Error, to: &Target) -> Fail {
+/// The same for a failure the transport handed through io (an app's request has only these).
+pub(crate) fn before_answer_io(e: &io::Error, to: &Target) -> Fail {
     if let Some(t) = rustls_inside(e) {
         return tls(t, to.host);
     }
@@ -132,7 +139,7 @@ fn before_answer_io(e: &io::Error, to: &Target) -> Fail {
         K::ConnectionRefused | K::HostUnreachable | K::NetworkUnreachable | K::NetworkDown | K::AddrNotAvailable | K::PermissionDenied => {
             Fail::new(7, format!("Failed to connect to {} port {} after {} ms: {}", to.host, to.port, ms(to.elapsed), e))
         }
-        K::TimedOut | K::WouldBlock => timed_out(Timeout::Global, to, 0),
+        K::TimedOut | K::WouldBlock => timed_out(Timeout::Global, to, 0, None),
         // rustls says a bare UnexpectedEof when the peer closes in the handshake; ureq says
         // "Peer disconnected" when it closes before the answer's head
         K::UnexpectedEof if e.get_ref().is_none() => Fail::new(35, "TLS connect error: the server closed the connection in the handshake"),
@@ -146,13 +153,13 @@ fn before_answer_io(e: &io::Error, to: &Target) -> Fail {
 pub fn in_body(e: io::Error, to: &Target, received: u64, length: Option<u64>) -> Fail {
     // (the body reader hands ureq's own errors through io; take them back out)
     match ureq::Error::from(e) {
-        ureq::Error::Timeout(t) => timed_out(t, to, received),
+        ureq::Error::Timeout(t) => timed_out(t, to, received, length),
         ureq::Error::Io(io) => match io.kind() {
             io::ErrorKind::UnexpectedEof => match length {
                 Some(n) if n > received => Fail::new(18, format!("transfer closed with {} bytes remaining to read", n - received)),
                 _ => Fail::new(18, "transfer closed with outstanding read data remaining"),
             },
-            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => timed_out(Timeout::RecvBody, to, received),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => timed_out(Timeout::RecvBody, to, received, length),
             _ => match rustls_inside(&io) {
                 Some(t) => Fail::new(56, format!("Recv failure: {t}")),
                 None => Fail::new(56, format!("Recv failure: {io}")),
@@ -223,6 +230,10 @@ mod tests {
         let wrapped = ureq::Error::Timeout(Timeout::RecvBody).into_io();
         assert_eq!(in_body(wrapped, &to(), 10, None).code, 28);
         assert_eq!(in_body(io::Error::from(io::ErrorKind::TimedOut), &to(), 10, None).code, 28);
+        // curl's words: with the answer's length when it said one
+        let words = |length| in_body(io::Error::from(io::ErrorKind::TimedOut), &to(), 10, length).reason;
+        assert_eq!(words(Some(100)), "Operation timed out after 1234 milliseconds with 10 out of 100 bytes received");
+        assert_eq!(words(None), "Operation timed out after 1234 milliseconds with 10 bytes received");
     }
 
     #[test]

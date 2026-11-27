@@ -171,7 +171,8 @@ class Core(private val context: Context, private val listener: Listener) {
     }
 
     /**
-     * The program runs "curl" to fetch widget packages (a Kindle has curl; this tablet has none):
+     * The program runs "curl" to fetch widget packages and for apps' HTTP requests (a Kindle has
+     * curl; this tablet has none):
      * here that is the app's own fetcher, libgrimoire_fetch.so (crates/fetch), linked under that
      * name in filesDir/bin, which goes first on the program's PATH. The link is made again at every
      * start, since the library folder moves with each update of the app and the last one's link

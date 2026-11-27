@@ -18,7 +18,8 @@ out=app/src/main/jniLibs/arm64-v8a
 mkdir -p "$out"
 cp target/aarch64-linux-android/release/grimoire-tablet "$out/libgrimoire.so"
 ls -l "$out/libgrimoire.so"
-# The curl stand-in the core's widget fetcher runs (the tablet has no curl). The shell links
+# The curl stand-in the core runs for widget packages and apps' HTTP requests (the tablet has no
+# curl). The shell links
 # filesDir/bin/curl to it at every start and puts that folder first on the core's PATH.
 cp target/aarch64-linux-android/release/grimoire-fetch "$out/libgrimoire_fetch.so"
 ls -l "$out/libgrimoire_fetch.so"

@@ -19,7 +19,7 @@
 //! | GRIMOIRE_FIRMWARE | the firmware's build name |
 //! | GRIMOIRE_SCREEN_FILE | a file the shell maps too, for the screen |
 //! | GRIMOIRE_LAB | the display lab's nine numbers, split by commas ("3,0,0,1,3,0,0,0,1" is the defaults): live ink, two not used any more (0), cleaning, its mode, its flags, tone, one not used any more (0: the Ink, retired in 0.33, which the core's Ink edges does), live ink's flags (crates/platform/src/lab.rs); an older shell's eight are taken with live ink flags 1, and seven too. Absent: the defaults |
-//! | PATH | the shell's bin folder first, where its curl is the port's fetcher (libgrimoire_fetch.so): the core runs curl by name for widget packages |
+//! | PATH | the shell's bin folder first, where its curl is the port's fetcher (libgrimoire_fetch.so): the core runs curl by name for widget packages and for apps' HTTP requests, with an argument list of its own for each, which the fetcher takes both of |
 //!
 //! The shell's two pipes do not stay on 0 and 1 (`move_pipes`): the program takes them to numbers
 //! above 2 at its start, so the end of this process is the end of the shell's stdout, whatever
