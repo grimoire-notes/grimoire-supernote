@@ -13,13 +13,32 @@
 //! Why (2026-11-26): the system's notes app looks darker, sharper and needs no flash. It draws
 //! through the firmware's compositor, whose tone stage ("darker", "extrude", user gamma) and
 //! waveforms the port does not use; the firmware's own display library sends driver modes 4, 7, 8
-//! and 9 only. Which of the driver's other modes does what is unknown on this tablet (probe 0.7
-//! sent mode 2 and saw no difference), so the modes are his to pick, within the ones that are only a
-//! picture: 16 to 21 change the driver's state (A2 enter, reset, suspend, resume, power off, force
-//! full) and are refused here, in the Lab and before every request (screen.rs). Modes above 23 are
-//! in no list of the firmware's, and refused too. The flags are kept to the values the firmware's
-//! own library sends (FLAGS_SEEN: 0, 1, 5, 9 and 16): no other bit has been seen, and what one
-//! would do is unknown, so those are refused in the same three places.
+//! and 9 only. Which of the driver's other modes does what was unknown on this tablet, so the modes
+//! are his to pick, within the ones that are only a picture: 16 to 21 change the driver's state (A2
+//! enter, reset, suspend, resume, power off, force full) and are refused here, in the Lab and before
+//! every request (screen.rs). Modes above 23 are in no list of the firmware's, and refused too. The
+//! flags are kept to the values the firmware's own library sends (FLAGS_SEEN: 0, 1, 5, 9 and 16):
+//! no other bit has been seen, and what one would do is unknown, so those are refused in the same
+//! three places.
+//!
+//! What probe 0.9 saw on his tablet (2026-11-26, photos and its log), mode by mode, as the Lab's
+//! help text has it:
+//!
+//! | mode | probe 0.9 |
+//! |---|---|
+//! | 0, 22, 23 | refused by the driver (EINVAL): refused here too (`refused_why`) |
+//! | 1 | flashes the area to blank (a warning, `caution`) |
+//! | 2, 4, 5, 6, 10, 11 | like mode 7 under the probe's raw path |
+//! | 3, 14 | flash only their own region and replace the old picture fully, grays kept: a region clean, like the Kindle's rect GC16 (a second white cleaned the faint ghost); the first values for cleaning are 3 with flags 0 |
+//! | 7 | today's gray update: grays kept |
+//! | 8 | like 7 in sweep A; in sweep B (flags 0 and 1) black and white only, like 9 (erases cleanly); with flags 9 the area turns black (a warning) |
+//! | 9 | today's live ink, black and white |
+//! | 12 | like 7 in sweep A; grays kept in sweep B (flags 0 and 1): the first values for live ink in gray are 12 with flags 0 |
+//! | 13 | turns the area black (a warning) |
+//! | 15 | accepted, no visible change |
+//!
+//! Every ioctl returned in well under 1 ms (not the panel's draw time). KEEP (does a mode leave
+//! unchanged grays alone) was not run.
 //!
 //! The tone: the panel's 16 levels are the gray's upper four bits (fasteink, src >> 4), a straight
 //! line. The firmware's own redraw of the same picture came out darker (a mid gray dark, a ramp's
@@ -44,29 +63,48 @@ pub const CLEAN_BOTH: u8 = 2;
 /// The tone's options: off, then darker A, B and C.
 pub const TONE_OFF: u8 = 0;
 
-/// The experimental modes' first values, the driver modes inventory's best candidates: 8 with
-/// flags 1 is the firmware's own highlighter pen (which draws gray), 4 is what the firmware sends
-/// for its GL (a gray that may drive every pixel of its rect).
-pub const LIVE_MODE_FIRST: u8 = 8;
-pub const LIVE_FLAGS_FIRST: u8 = 1;
-pub const CLEAN_MODE_FIRST: u8 = 4;
+/// The experimental modes' first values, from probe 0.9: 12 with flags 0 kept the pen's grays in
+/// its gray-fast sweep (8 is black and white only on this firmware, 14 flashes its region); 3 with
+/// flags 0 flashed only its own region and fully replaced the old picture, grays kept, a region
+/// clean like the Kindle's rect GC16 (14 did the same).
+pub const LIVE_MODE_FIRST: u8 = 12;
+pub const LIVE_FLAGS_FIRST: u8 = 0;
+pub const CLEAN_MODE_FIRST: u8 = 3;
 pub const CLEAN_FLAGS_FIRST: u8 = 0;
 
 /// The darker tones' gammas on darkness: A, B and C.
 pub const GAMMAS: [f64; 3] = [1.25, 1.5, 1.8];
 
-/// Whether a driver mode may be sent from the lab: one the firmware lists as a picture (0 to 15,
-/// 22 and 23). Never 16 to 21, which change the driver's state.
+/// Whether a driver mode may be sent from the lab: 1 to 15. Never 16 to 21, which change the
+/// driver's state; nor 0, 22 and 23, which the driver refused in probe 0.9 (EINVAL); nor any mode
+/// above 23, in no list of the firmware's.
 pub fn mode_allowed(mode: u8) -> bool {
-    matches!(mode, 0..=15 | 22 | 23)
+    matches!(mode, 1..=15)
 }
+
+/// The modes the driver itself refused in probe 0.9 (EINVAL).
+pub const DRIVER_REFUSES: [u8; 3] = [0, 22, 23];
 
 /// Why a mode is refused, for the log.
 pub fn refused_why(mode: u8) -> &'static str {
     if (16..=21).contains(&mode) {
         "modes 16 to 21 change the driver's state"
+    } else if DRIVER_REFUSES.contains(&mode) {
+        "the driver refuses modes 0, 22 and 23 (EINVAL in probe 0.9)"
     } else {
         "no mode of the firmware's list"
+    }
+}
+
+/// A warning for a mode and flags the lab may send but probe 0.9 saw do harm to the picture (the
+/// area black or blank), for the log; None for the others. Sent anyway: the owner picked it, and
+/// Restore or a reboot undoes it.
+pub fn caution(mode: u8, flags: u8) -> Option<&'static str> {
+    match (mode, flags) {
+        (13, _) => Some("probe 0.9 saw mode 13 turn the area black"),
+        (1, _) => Some("probe 0.9 saw mode 1 flash the area to blank"),
+        (8, 9) => Some("probe 0.9 saw mode 8 with flags 9 turn the area black"),
+        _ => None,
     }
 }
 
@@ -136,7 +174,8 @@ impl Default for Lab {
 impl Lab {
     /// The shell's numbers as options. One it does not know, or a mode or flags refused
     /// (`sendable`), is that option's first instead, and said in the notes (the Lab refuses those
-    /// too: these are from a shell of another build, or a hand-made GRIMOIRE_LAB).
+    /// too: these are from a shell of another build, or a hand-made GRIMOIRE_LAB). A picked mode
+    /// that probe 0.9 saw blank or blacken the area is kept, with a warning in the notes (`caution`).
     pub fn from_numbers(n: [u8; NUMBERS]) -> (Lab, Vec<String>) {
         let mut notes = Vec::new();
         let live = match n[0] {
@@ -223,10 +262,16 @@ impl Lab {
     }
 }
 
-/// Whether an option's mode and flags may be sent (`sendable`); a refusal goes into the notes.
+/// Whether an option's mode and flags may be sent (`sendable`); a refusal goes into the notes, and
+/// so does a warning (`caution`) for one that is sent.
 fn ok(notes: &mut Vec<String>, what: &str, mode: u8, flags: u8) -> bool {
     match sendable(mode, flags) {
-        Ok(()) => true,
+        Ok(()) => {
+            if let Some(why) = caution(mode, flags) {
+                notes.push(format!("display lab: {what} in mode {mode} flags {flags}: {why} (sent: his pick)"));
+            }
+            true
+        }
         Err(why) => {
             notes.push(format!("display lab: {what} refused ({why}): today's {what} instead"));
             false
@@ -234,7 +279,7 @@ fn ok(notes: &mut Vec<String>, what: &str, mode: u8, flags: u8) -> bool {
     }
 }
 
-/// GRIMOIRE_LAB: the seven numbers, split by commas ("0,8,1,0,4,0,0"). None for anything else.
+/// GRIMOIRE_LAB: the seven numbers, split by commas ("0,12,0,0,3,0,0"). None for anything else.
 pub fn parse_numbers(text: &str) -> Option<[u8; NUMBERS]> {
     let mut out = [0u8; NUMBERS];
     let mut parts = text.split(',');
@@ -283,7 +328,7 @@ mod tests {
     fn todays_display_is_the_first_option_of_each() {
         let today = Lab::default();
         assert_eq!(today, Lab { live: Live::FastBinary, clean: Clean::Flash, tone: Tone::Off });
-        assert_eq!(today.numbers(), [0, 8, 1, 0, 4, 0, 0], "the Lab's first values");
+        assert_eq!(today.numbers(), [0, 12, 0, 0, 3, 0, 0], "the Lab's first values (probe 0.9)");
         assert_eq!(Lab::from_numbers(today.numbers()), (today, Vec::new()));
         assert!(today.says_flash() && today.clean_mode().is_none());
         assert_eq!(today.line(), "display lab: live ink fast binary dithered (today); cleaning firmware flash (today); tone off (today)");
@@ -295,8 +340,8 @@ mod tests {
 
     #[test]
     fn every_option_comes_back_as_it_went() {
-        let lives = [Live::FastBinary, Live::FastGray { mode: 8, flags: 1 }, Live::FastGray { mode: 23, flags: 9 }, Live::Split];
-        let cleans = [Clean::Flash, Clean::Region { mode: 4, flags: 0 }, Clean::Both { mode: 3, flags: 16 }];
+        let lives = [Live::FastBinary, Live::FastGray { mode: 12, flags: 0 }, Live::FastGray { mode: 15, flags: 9 }, Live::Split];
+        let cleans = [Clean::Flash, Clean::Region { mode: 3, flags: 0 }, Clean::Both { mode: 14, flags: 16 }];
         let tones = [Tone::Off, Tone::Darker(0), Tone::Darker(1), Tone::Darker(2)];
         for live in lives {
             for clean in cleans {
@@ -318,7 +363,7 @@ mod tests {
     #[test]
     fn modes_that_change_the_drivers_state_are_never_taken() {
         for mode in 0..=255u8 {
-            assert_eq!(mode_allowed(mode), mode <= 15 || mode == 22 || mode == 23, "mode {mode}");
+            assert_eq!(mode_allowed(mode), (1..=15).contains(&mode), "mode {mode}");
         }
         for mode in 16..=21u8 {
             assert!(!mode_allowed(mode));
@@ -336,6 +381,41 @@ mod tests {
         // options a shell of another build may send
         let (lab, notes) = Lab::from_numbers([7, 8, 1, 9, 4, 0, 4]);
         assert_eq!((lab, notes.len()), (Lab::default(), 3));
+    }
+
+    #[test]
+    fn the_modes_the_driver_refused_in_probe_09_are_never_taken() {
+        assert_eq!(DRIVER_REFUSES, [0, 22, 23]);
+        for mode in DRIVER_REFUSES {
+            assert!(!mode_allowed(mode), "mode {mode}");
+            assert_eq!(sendable(mode, 0), Err(format!("mode {mode}: the driver refuses modes 0, 22 and 23 (EINVAL in probe 0.9)")));
+            let (lab, notes) = Lab::from_numbers([LIVE_FAST_GRAY, mode, 0, CLEAN_BOTH, mode, 0, 1]);
+            assert_eq!(lab, Lab { tone: Tone::Darker(0), ..Lab::default() }, "mode {mode}: today's instead");
+            assert_eq!(notes.len(), 2, "{notes:?}");
+            assert!(notes[0].contains(&format!("live ink refused (mode {mode}: the driver refuses modes 0, 22 and 23")), "{notes:?}");
+            assert!(notes[1].starts_with("display lab: cleaning refused"), "{notes:?}");
+        }
+    }
+
+    #[test]
+    fn the_modes_that_blacken_or_blank_the_area_are_taken_with_a_warning() {
+        for (mode, flags) in [(13u8, 0u8), (13, 1), (1, 0), (1, 9), (8, 9)] {
+            assert!(caution(mode, flags).is_some(), "{mode}/{flags}");
+            let (lab, notes) = Lab::from_numbers([LIVE_FAST_GRAY, mode, flags, CLEAN_FLASH, 3, 0, 0]);
+            assert_eq!(lab.live, Live::FastGray { mode, flags }, "kept: his pick");
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].starts_with(&format!("display lab: live ink in mode {mode} flags {flags}: probe 0.9 saw mode {mode}")), "{notes:?}");
+            let (lab, notes) = Lab::from_numbers([LIVE_FAST_BINARY, 12, 0, CLEAN_REGION, mode, flags, 0]);
+            assert_eq!(lab.clean, Clean::Region { mode, flags });
+            assert!(notes[0].starts_with(&format!("display lab: cleaning in mode {mode} flags {flags}")), "{notes:?}");
+        }
+        assert!(caution(13, 0).unwrap().ends_with("turn the area black"));
+        assert!(caution(1, 0).unwrap().ends_with("flash the area to blank"));
+        // the first values and the others probe 0.9 saw draw a picture: no warning
+        for (mode, flags) in [(LIVE_MODE_FIRST, LIVE_FLAGS_FIRST), (CLEAN_MODE_FIRST, CLEAN_FLAGS_FIRST), (14, 0), (8, 0), (8, 1), (7, 0), (9, 1), (15, 0)] {
+            assert_eq!(caution(mode, flags), None, "{mode}/{flags}");
+            assert!(sendable(mode, flags).is_ok(), "{mode}/{flags}");
+        }
     }
 
     #[test]

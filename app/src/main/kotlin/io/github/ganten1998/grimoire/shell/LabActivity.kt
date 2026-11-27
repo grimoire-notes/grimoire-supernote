@@ -22,8 +22,11 @@ import android.widget.ScrollView
 import android.widget.TextView
 
 /**
- * "Grimoire Lab", the app's second launcher entry: the display lab's options (Lab.kt; the platform's
- * crates/platform/src/lab.rs does them) as plain controls, black on white for the panel. Nothing
+ * "Grimoire Lab": the display lab's options (Lab.kt; the platform's crates/platform/src/lab.rs does
+ * them) as plain controls, black on white for the panel. It is opened by its explicit name from
+ * the "Grimoire Lab" launcher app (lablauncher/, a package of its own, because the tablet's launcher
+ * shows one icon per package), so it is exported with no intent filter. Whoever opens it, it only
+ * shows the options: it reads nothing from the intent, and nothing applies until Done. Nothing
  * picked or typed here is in force until Done (or Back) keeps it, so a number half typed never is;
  * Restore keeps today's display at once. Grimoire takes what is kept when it is back in front (its
  * resume), with no restart. The Lab is a task of its own (the manifest), so Home and then
@@ -56,14 +59,16 @@ class LabActivity : Activity() {
                 "what wipes the pale ghosts that gray updates leave behind. Tone darkens the grays (white and " +
                 "black stay). Nothing changes until you tap Done (or Back): then Grimoire uses your choice as " +
                 "soon as it is back, without a restart. The first option of each is Grimoire as it was: " +
-                "\"Restore today's display\" puts all three back at once. A reboot does too. Driver modes 16 to " +
-                "21 change the driver's state and are refused, and so are flags other than 0, 1, 5, 9 and 16 " +
-                "(the only ones the firmware sends).", 17f), gap(24))
+                "\"Restore today's display\" puts all three back at once. A reboot does too. Driver modes 0, " +
+                "22 and 23 are refused (the driver refuses them), and so are 16 to 21 (they change the " +
+                "driver's state) and flags other than 0, 1, 5, 9 and 16 (the only ones the firmware sends). " +
+                "Modes 13 and 1 are taken with a warning: probe 0.9 saw them turn the area black and blank.", 17f), gap(24))
 
         box.addView(text("Live ink", 22f, bold = true), gap(48))
         box.addView(choices(Lab.LIVE, listOf(
             "Fast binary, dithered (today)",
-            "Fast gray in mode N, flags F (experimental): the pen's grays as they are, no dots",
+            "Fast gray in mode N, flags F (experimental): the pen's grays as they are, no dots. Mode 12 kept " +
+                "grays in probe 0.9; mode 8 is black and white only on this firmware, 14 flashes; expect trails",
             "Split: left half the Kindle's rule (only changed pixels), right half today (current test)")))
         box.addView(numbers("Fast gray:", Lab.LIVE_MODE, Lab.LIVE_FLAGS, "live ink"))
 
@@ -71,7 +76,8 @@ class LabActivity : Activity() {
         box.addView(choices(Lab.CLEAN, listOf(
             "Firmware flash (today): the whole panel",
             "Region clean in mode N, flags F (experimental): the refreshed area again as one driver update, " +
-                "no whole-panel flash",
+                "no whole-panel flash. Mode 3 flashed only its own region and replaced the old picture in " +
+                "probe 0.9, grays kept; 14 did the same",
             "Both: the region clean, then the firmware flash")))
         box.addView(numbers("Region clean:", Lab.CLEAN_MODE, Lab.CLEAN_FLAGS, "cleaning"))
 
@@ -81,6 +87,9 @@ class LabActivity : Activity() {
             "Darker A: mild (gamma 1.25 on darkness)",
             "Darker B: medium (gamma 1.5)",
             "Darker C: strong (gamma 1.8)")))
+
+        box.addView(text("What probe 0.9 saw, mode by mode", 22f, bold = true), gap(48))
+        box.addView(text(Lab.PROBE_09.joinToString("\n"), 16f), gap(8))
 
         status = text("", 17f)
         box.addView(status, gap(32))
@@ -191,7 +200,19 @@ class LabActivity : Activity() {
         val wrong = fields.mapNotNull { problem(it) }
         if (!Lab.sameDisplay(n, inForce)) lines.add("Done puts this in force instead: ${Lab.describe(n)}.")
         lines.addAll(wrong)
+        lines.addAll(cautions())
         status.text = lines.joinToString("\n")
+    }
+
+    /**
+     * A warning for each experimental option whose mode and flags (as the screen shows them) probe
+     * 0.9 saw blacken or blank the area. They do not stop Done: they are his to try.
+     */
+    private fun cautions(): List<String> = listOf(
+        Triple("live ink", Lab.LIVE_MODE, Lab.LIVE_FLAGS),
+        Triple("cleaning", Lab.CLEAN_MODE, Lab.CLEAN_FLAGS),
+    ).mapNotNull { (what, modeAt, flagsAt) ->
+        Lab.caution(n[modeAt], n[flagsAt])?.let { "Warning for $what: $it (allowed; Restore undoes it)." }
     }
 
     /** Today's display at once: the first option of each, kept now (the numbers typed stay). */

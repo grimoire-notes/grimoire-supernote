@@ -19,17 +19,18 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <!-- The display lab: a second launcher entry with Grimoire's display options (LabActivity),
-             its icon Grimoire's in negative. A task of its own, so Home and Grimoire's icon go to the
-             notebook, never to the Lab; its Done brings Grimoire's task forward (or starts it). -->
+        <!-- The display lab (LabActivity), opened by its explicit name from the "Grimoire Lab"
+             launcher app (lablauncher/, its own package: the tablet's launcher shows one icon per
+             package, so a second launcher entry here never showed there). Exported for that, with
+             no intent filter: on launchers that list every entry, a second one here would sit beside
+             the launcher app's as a duplicate "Grimoire Lab", and on one icon per package it would
+             leave the launcher to choose which of the two Grimoire's icon opens. Whoever opens it,
+             it only shows the options; nothing applies until its Done. A task of its own, so Home
+             and Grimoire's icon go to the notebook, never to the Lab; its Done brings Grimoire's
+             task forward (or starts it). -->
         <activity android:name=".LabActivity" android:exported="true"
             android:label="@string/lab_name" android:icon="@mipmap/ic_lab"
             android:taskAffinity="io.github.ganten1998.grimoire.lab"
-            android:screenOrientation="portrait" android:launchMode="singleTop">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
+            android:screenOrientation="portrait" android:launchMode="singleTop" />
     </application>
 </manifest>

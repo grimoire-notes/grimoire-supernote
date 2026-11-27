@@ -1,0 +1,21 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Grimoire must be visible to this app (Android 11's package visibility) for its LabActivity
+         to be started by name and for "is Grimoire here" to be answered. Nothing else is asked. -->
+    <queries>
+        <package android:name="io.github.ganten1998.grimoire" />
+    </queries>
+    <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false">
+        <!-- No screen (Theme.NoDisplay): it starts Grimoire's Lab and finishes in onCreate. No task
+             affinity, no history, not in recents, so the Lab gets its own task (Grimoire's
+             LabActivity names one) and this leaves nothing behind. -->
+        <activity android:name=".LaunchActivity" android:exported="true"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:taskAffinity="" android:noHistory="true" android:excludeFromRecents="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

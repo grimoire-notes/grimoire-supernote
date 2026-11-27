@@ -8,3 +8,5 @@ dependencyResolutionManagement {
 rootProject.name = 'grimoire-supernote'
 include ':probe'
 include ':app'
+// The "Grimoire Lab" launcher icon, a package of its own (lablauncher/build.gradle).
+include ':lablauncher'

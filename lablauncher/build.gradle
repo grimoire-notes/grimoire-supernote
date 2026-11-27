@@ -1,0 +1,25 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+// "Grimoire Lab" on the launcher: a package of its own, because the tablet's launcher shows one icon
+// per package, so the Lab cannot be a second entry of Grimoire's. It has no screen: it opens
+// Grimoire's own LabActivity by its explicit name and is gone. Signed like the app (the debug key).
+android {
+    namespace 'io.github.ganten1998.grimoire.lab'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'io.github.ganten1998.grimoire.lab'
+        // As the app: the tablet runs Android 11 (API 30).
+        minSdk 30
+        targetSdk 34
+        versionCode 1
+        versionName '0.1'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+    lint { abortOnError false; checkReleaseBuilds false }
+}

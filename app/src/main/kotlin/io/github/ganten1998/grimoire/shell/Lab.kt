@@ -40,24 +40,36 @@ object Lab {
     val OPTIONS = intArrayOf(LIVE, CLEAN, TONE)
 
     /**
-     * Today's display, and the experimental modes' first values: the driver modes inventory's best
-     * candidates (live ink in mode 8 with flags 1, the firmware's own highlighter pen, which draws
-     * gray; cleaning in mode 4 with flags 0, what the firmware sends for its GL).
+     * Today's display (the first option of each), and the experimental modes' first values, from
+     * probe 0.9: live ink in gray in mode 12 with flags 0 (it kept the pen's grays; 8 is black and
+     * white only on this firmware, 14 flashes); cleaning in mode 3 with flags 0 (it flashed only its
+     * own region and fully replaced the old picture, grays kept; 14 did the same).
      */
-    val TODAY: IntArray get() = intArrayOf(LIVE_FAST_BINARY, 8, 1, CLEAN_FLASH, 4, 0, TONE_OFF)
+    val TODAY: IntArray get() = intArrayOf(LIVE_FAST_BINARY, 12, 0, CLEAN_FLASH, 3, 0, TONE_OFF)
 
     private val KEYS = arrayOf("live", "live_mode", "live_flags", "clean", "clean_mode", "clean_flags", "tone")
     private const val BOOT_COUNT = "boot_count"
+    /**
+     * Which first values the kept numbers were saved under: whatever a 0.29 build kept (its first
+     * values were 8, 1 and 4, 0, and it took modes 0, 22 and 23) gives way to today's display and
+     * today's first values.
+     */
+    private const val DEFAULTS = "defaults"
+    private const val DEFAULTS_NOW = 3
     private const val BOOT_AT = "boot_at"
     /** Two readings of when this boot began differ by less than this within one boot (ms). */
     private const val BOOT_SLACK_MS = 10_000L
 
     /**
-     * A driver mode the lab may send: one the firmware lists as a picture, 0 to 15, 22 and 23.
-     * Never 16 to 21 (A2 enter, reset, suspend, resume, power off, force full), which change the
-     * driver's state; the platform refuses them again.
+     * A driver mode the lab may send: 1 to 15. Never 16 to 21 (A2 enter, reset, suspend, resume,
+     * power off, force full), which change the driver's state; nor 0, 22 and 23, which the driver
+     * refused in probe 0.9 (EINVAL); nor any above 23. The platform refuses them again
+     * (crates/platform/src/lab.rs, mode_allowed).
      */
-    fun modeAllowed(mode: Int): Boolean = mode in 0..15 || mode == 22 || mode == 23
+    fun modeAllowed(mode: Int): Boolean = mode in 1..15
+
+    /** The modes the driver itself refused in probe 0.9 (EINVAL). */
+    val DRIVER_REFUSES = intArrayOf(0, 22, 23)
 
     /**
      * Flags the lab may send: the ones the firmware's own display library sends (0, 1, 5, 9 and
@@ -68,9 +80,45 @@ object Lab {
     fun flagsAllowed(flags: Int): Boolean = flags in FLAGS_SEEN
 
     /** Why a mode is refused, in the Lab's words. */
-    fun refusedWhy(mode: Int): String =
-        if (mode in 16..21) "modes 16 to 21 change the driver's state (A2 enter, reset, suspend, resume, power off, force full)"
-        else "only 0 to 15, 22 and 23 are in the firmware's list"
+    fun refusedWhy(mode: Int): String = when {
+        mode in 16..21 -> "modes 16 to 21 change the driver's state (A2 enter, reset, suspend, resume, power off, force full)"
+        mode in DRIVER_REFUSES -> "the driver refuses modes 0, 22 and 23 (probe 0.9: refused, nothing drawn)"
+        else -> "only modes 1 to 15 draw a picture on this driver"
+    }
+
+    /**
+     * A warning for a mode and flags the Lab takes but probe 0.9 saw blacken or blank the area,
+     * null for the others: they are his to try, and Restore or a reboot undoes them.
+     */
+    fun caution(mode: Int, flags: Int): String? = when {
+        mode == 13 -> "probe 0.9 saw mode 13 turn the area black"
+        mode == 1 -> "probe 0.9 saw mode 1 flash the area to blank"
+        mode == 8 && flags == 9 -> "probe 0.9 saw mode 8 with flags 9 turn the area black"
+        else -> null
+    }
+
+    /** What probe 0.9 saw, one line per mode (16 to 21 as one), as the Lab's help text lists it. */
+    val PROBE_09 = listOf(
+        "0: refused by the driver (EINVAL); refused here",
+        "1: flashes the area to blank (warned)",
+        "2: like mode 7 (sweep A)",
+        "3: flashes only its own region and fully replaces the old picture, grays kept: the region clean to try first (a second white cleans the faint ghost)",
+        "4: like mode 7 (sweep A)",
+        "5: like mode 7 (sweep A)",
+        "6: like mode 7 (sweep A)",
+        "7: today's gray update: grays kept",
+        "8: sweep A like 7; sweep B black and white only, like 9 (flags 0, 1); flags 9 turns the area black (warned)",
+        "9: today's live ink, black and white dots",
+        "10: like mode 7 (sweep A)",
+        "11: like mode 7 (sweep A)",
+        "12: sweep A like 7; grays kept in sweep B (flags 0, 1): the fast gray to try",
+        "13: turns the area black (warned)",
+        "14: flashes only its own region, grays kept: a region clean like 3",
+        "15: accepted, no visible change",
+        "16 to 21: change the driver's state; refused here",
+        "22: refused by the driver (EINVAL); refused here",
+        "23: refused by the driver (EINVAL); refused here",
+    )
 
     /** Why flags are refused, in the Lab's words. */
     const val FLAGS_WHY = "the firmware only ever sends flags 0, 1, 5, 9 and 16"
@@ -86,8 +134,8 @@ object Lab {
 
     /**
      * The numbers in force: as kept, but the options today's when they were kept in another boot
-     * (the system's boot count differs, or when the boot began does), and today's for any number
-     * the platform would not take.
+     * (the system's boot count differs, or when the boot began does), all today's when a 0.29
+     * build kept them (DEFAULTS), and today's for any number the platform would not take.
      */
     fun load(context: Context): IntArray {
         val today = TODAY
@@ -99,7 +147,7 @@ object Lab {
             val sameCount = count < 0 || keptCount < 0 || count == keptCount
             val sameAt = abs(p.getLong(BOOT_AT, Long.MIN_VALUE / 2) - bootAt()) < BOOT_SLACK_MS
             if (!sameCount || !sameAt) for (at in OPTIONS) kept[at] = today[at]
-            kept
+            if (p.getInt(DEFAULTS, 0) < DEFAULTS_NOW) today else kept
         } catch (_: Throwable) { return today }
         if (n[LIVE] !in 0..2) n[LIVE] = today[LIVE]
         if (n[CLEAN] !in 0..2) n[CLEAN] = today[CLEAN]
@@ -116,6 +164,7 @@ object Lab {
             for (i in KEYS.indices) e.putInt(KEYS[i], n[i])
             e.putInt(BOOT_COUNT, bootCount(context))
             e.putLong(BOOT_AT, bootAt())
+            e.putInt(DEFAULTS, DEFAULTS_NOW)
             e.commit()
         } catch (_: Throwable) { }
     }

@@ -53,14 +53,20 @@ standard output (`@ready`, `@damage`, `@refresh`) and logs on its standard error
 for the screen, so the shell can repaint Grimoire's picture whenever the system redraws. Without
 the driver (an unknown firmware) the program draws into that file only and the shell shows it.
 
-A second launcher entry, "Grimoire Lab" (`LabActivity`, Grimoire's icon in negative, a task of its
-own), holds the display lab: how live ink goes (today's dots, the split, or grays in a driver mode of
-the owner's), how ghosts are cleaned (the firmware's flash, a region update in a driver mode of his,
-or both) and a tone curve on the grays. Its Done (or Back) keeps the choice and tells the program
-at its start (`GRIMOIRE_LAB`) and at every resume (the wire's `LAB` record), so it applies without a
+"Grimoire Lab" (`LabActivity`, Grimoire's icon in negative, a task of its own) holds the display
+lab: how live ink goes (today's dots, the split, or grays in a driver mode of the owner's), how
+ghosts are cleaned (the firmware's flash, a region update in a driver mode of his, or both) and a
+tone curve on the grays. The tablet's launcher shows one icon per package, so its icon is a tiny app
+of its own (`lablauncher/`, `io.github.ganten1998.grimoire.lab`) with no screen: it opens
+Grimoire's `LabActivity` by name (exported, no intent filter) and is gone, or says by a toast that
+Grimoire is not installed. The Lab's Done (or Back) keeps the choice and tells the program at its
+start (`GRIMOIRE_LAB`) and at every resume (the wire's `LAB` record), so it applies without a
 restart; the first option of each is the port as it was, which its Restore and any reboot put back.
-`crates/platform/src/lab.rs` has what each does; driver modes 16 to 21 are never sent, nor flags
-other than the firmware's own (0, 1, 5, 9, 16).
+`crates/platform/src/lab.rs` has what each does and what probe 0.9 saw per mode. Only driver modes
+1 to 15 are sent: never 16 to 21 (they change the driver's state), nor 0, 22 and 23 (the driver
+refuses them); 13 and 1 go with a warning (probe 0.9 saw them blacken and blank the area). Flags are
+the firmware's own only (0, 1, 5, 9, 16). The experimental options start at probe 0.9's best: a
+region clean in mode 3 flags 0, live ink in gray in mode 12 flags 0.
 
 ## Building
 
@@ -71,6 +77,8 @@ export JAVA_HOME=/opt/homebrew/opt/openjdk@21
 export ANDROID_HOME=/opt/homebrew/share/android-commandlinetools
 tools/build-native.sh                   # the Rust programs, into the apps' jniLibs (needs rustc 1.97.1, cargo-ndk)
 ./gradlew :app:assembleDebug            # app/build/outputs/apk/debug/app-debug.apk (Grimoire)
+./gradlew :lablauncher:assembleDebug    # lablauncher/build/outputs/apk/debug/lablauncher-debug.apk (the Grimoire Lab icon)
+./gradlew :app:testDebugUnitTest        # the display lab's refusal lists against the platform's
 ./gradlew :probe:assembleDebug          # probe/build/outputs/apk/debug/probe-debug.apk
 cargo test -p grimoire-platform         # the platform's host tests (wire format, pen and touch)
 cargo test -p grimoire-fetch            # the curl stand-in's host tests (argument list, exit codes, a local https server)

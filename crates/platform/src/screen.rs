@@ -14,8 +14,8 @@
 //! its first option of each being the above: live ink as dots, by the core's rule left of the
 //! middle (split), or as the pen's grays in a driver mode of the owner's (fast gray); the flash, or a
 //! region update of the refreshed area in a mode of his (`region_clean`), or both; and a tone curve
-//! on the grays a gray update stages (`Lut`). Modes that change the driver's state are never sent
-//! (`lab_update`).
+//! on the grays a gray update stages (`Lut`). Modes that change the driver's state, and the ones
+//! the driver refused in probe 0.9 (0, 22, 23), are never sent (`lab_update`).
 //!
 //! An update is sent whatever its own session sent before, wherever the other session or the
 //! system may have drawn since (notes 2 and 6). What the panel taught (the owner's tablet,
@@ -388,8 +388,8 @@ pub(crate) enum Cleaned {
 }
 
 /// A region update of the panel's planes in a mode and flags the display lab may have picked:
-/// never one of the modes that change the driver's state, nor flags the firmware never sends,
-/// whoever asks (lab.rs, `sendable`).
+/// never one of the modes that change the driver's state or that the driver refused (0, 22, 23),
+/// nor flags the firmware never sends, whoever asks (lab.rs, `sendable`).
 #[allow(clippy::too_many_arguments)]
 fn lab_update(planes: &mut Planes, left: i32, top: i32, right: i32, bottom: i32, index: i32, mode: u8, flags: u8) -> Result<bool, String> {
     if let Err(why) = lab::sendable(mode, flags) {
@@ -3595,7 +3595,8 @@ pub(crate) mod tests {
         let path = share(&mut s, "forbidden");
         let c = numbered(w, h);
         s.present(&c, Rect { x: 0, y: 0, w, h }, RefreshMode::Ui, false);
-        for mode in 16..=21u8 {
+        // the modes that change the driver's state, and the ones it refused in probe 0.9
+        for mode in [16u8, 17, 18, 19, 20, 21, 0, 22, 23] {
             // (past the lab's own check, as a mistake would be)
             s.lab = Lab { live: Live::FastGray { mode, flags: 1 }, clean: lab::Clean::Region { mode, flags: 0 }, tone: lab::Tone::Off };
             let grays = took(gray).len();
@@ -3604,7 +3605,7 @@ pub(crate) mod tests {
             assert_eq!(s.region_clean(), Cleaned::Refused, "mode {mode}");
             assert!(lab_update(s.planes.as_mut().unwrap(), 0, 0, 4, 4, 0, mode, 0).is_err());
         }
-        assert!(took(planes).iter().all(|u| !(16..=21).contains(&u.4)), "{:?}", took(planes));
+        assert!(took(planes).iter().all(|u| !(16..=21).contains(&u.4) && !lab::DRIVER_REFUSES.contains(&u.4)), "{:?}", took(planes));
         // flags the firmware never sends do not reach it either, in an allowed mode
         let before = took(planes).len();
         for flags in [2u8, 3, 4, 8, 32, 128, 255] {
