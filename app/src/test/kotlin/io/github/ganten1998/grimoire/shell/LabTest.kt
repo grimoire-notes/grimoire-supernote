@@ -46,6 +46,35 @@ class LabTest {
         }
     }
 
+    /** As the platform's `ok`: a warning only for an option in use, whatever the other's fields hold. */
+    @Test
+    fun aWarningIsOnlyForAnOptionInUse() {
+        val n = Lab.TODAY
+        n[Lab.LIVE_MODE] = 13
+        n[Lab.CLEAN_MODE] = 1
+        val live = "live ink" to Lab.caution(13, 0)!!
+        val clean = "cleaning" to Lab.caution(1, 0)!!
+        assertEquals("today's: neither in use", emptyList<Pair<String, String>>(), Lab.cautions(n))
+        n[Lab.LIVE] = Lab.LIVE_SPLIT
+        assertEquals("the split sends no mode of his", emptyList<Pair<String, String>>(), Lab.cautions(n))
+        n[Lab.LIVE] = Lab.LIVE_FAST_GRAY
+        assertEquals(listOf(live), Lab.cautions(n))
+        n[Lab.CLEAN] = Lab.CLEAN_REGION
+        assertEquals(listOf(live, clean), Lab.cautions(n))
+        n[Lab.CLEAN] = Lab.CLEAN_BOTH
+        assertEquals(listOf(live, clean), Lab.cautions(n))
+        n[Lab.LIVE] = Lab.LIVE_FAST_BINARY
+        assertEquals(listOf(clean), Lab.cautions(n))
+        n[Lab.CLEAN] = Lab.CLEAN_FLASH
+        assertEquals(emptyList<Pair<String, String>>(), Lab.cautions(n))
+        // in use, with a mode probe 0.9 saw draw a picture: no warning
+        n[Lab.LIVE] = Lab.LIVE_FAST_GRAY; n[Lab.LIVE_MODE] = 12
+        n[Lab.CLEAN] = Lab.CLEAN_REGION; n[Lab.CLEAN_MODE] = 3
+        assertEquals(emptyList<Pair<String, String>>(), Lab.cautions(n))
+        n[Lab.CLEAN_MODE] = 8; n[Lab.CLEAN_FLAGS] = 9
+        assertEquals(listOf("cleaning" to Lab.caution(8, 9)!!), Lab.cautions(n))
+    }
+
     @Test
     fun todayIsTheFirstOptionOfEachWithProbe09sFirstValues() {
         val t = Lab.TODAY

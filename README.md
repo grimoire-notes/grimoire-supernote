@@ -64,9 +64,10 @@ start (`GRIMOIRE_LAB`) and at every resume (the wire's `LAB` record), so it appl
 restart; the first option of each is the port as it was, which its Restore and any reboot put back.
 `crates/platform/src/lab.rs` has what each does and what probe 0.9 saw per mode. Only driver modes
 1 to 15 are sent: never 16 to 21 (they change the driver's state), nor 0, 22 and 23 (the driver
-refuses them); 13 and 1 go with a warning (probe 0.9 saw them blacken and blank the area). Flags are
-the firmware's own only (0, 1, 5, 9, 16). The experimental options start at probe 0.9's best: a
-region clean in mode 3 flags 0, live ink in gray in mode 12 flags 0.
+refuses them); 13 and 1, and 8 with flags 9, go with a warning while their option is picked (probe
+0.9 saw 13 and 8 with flags 9 blacken the area, and 1 blank it). Flags are the firmware's own only
+(0, 1, 5, 9, 16). The experimental options start at probe 0.9's best: a region clean in mode 3
+flags 0, live ink in gray in mode 12 flags 0.
 
 ## Building
 

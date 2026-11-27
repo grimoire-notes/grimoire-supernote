@@ -97,6 +97,17 @@ object Lab {
         else -> null
     }
 
+    /**
+     * The warnings (`caution`) for the experimental options in use in `n`, as what and why: live ink
+     * while it is fast gray, cleaning while it is a region clean (alone or with the flash). None for
+     * an option not in use, whatever its mode and flags fields hold: nothing is sent in them, and the
+     * platform warns the same way (crates/platform/src/lab.rs, `ok`).
+     */
+    fun cautions(n: IntArray): List<Pair<String, String>> = listOfNotNull(
+        if (n[LIVE] == LIVE_FAST_GRAY) caution(n[LIVE_MODE], n[LIVE_FLAGS])?.let { "live ink" to it } else null,
+        if (n[CLEAN] == CLEAN_REGION || n[CLEAN] == CLEAN_BOTH) caution(n[CLEAN_MODE], n[CLEAN_FLAGS])?.let { "cleaning" to it } else null,
+    )
+
     /** What probe 0.9 saw, one line per mode (16 to 21 as one), as the Lab's help text lists it. */
     val PROBE_09 = listOf(
         "0: refused by the driver (EINVAL); refused here",

@@ -62,7 +62,8 @@ class LabActivity : Activity() {
                 "\"Restore today's display\" puts all three back at once. A reboot does too. Driver modes 0, " +
                 "22 and 23 are refused (the driver refuses them), and so are 16 to 21 (they change the " +
                 "driver's state) and flags other than 0, 1, 5, 9 and 16 (the only ones the firmware sends). " +
-                "Modes 13 and 1 are taken with a warning: probe 0.9 saw them turn the area black and blank.", 17f), gap(24))
+                "Modes 13 and 1, and mode 8 with flags 9, are taken with a warning while their option is " +
+                "picked: probe 0.9 saw 13 and 8 with flags 9 turn the area black, and 1 flash it to blank.", 17f), gap(24))
 
         box.addView(text("Live ink", 22f, bold = true), gap(48))
         box.addView(choices(Lab.LIVE, listOf(
@@ -205,15 +206,12 @@ class LabActivity : Activity() {
     }
 
     /**
-     * A warning for each experimental option whose mode and flags (as the screen shows them) probe
-     * 0.9 saw blacken or blank the area. They do not stop Done: they are his to try.
+     * A warning for each experimental option picked on the screen whose mode and flags (as the
+     * screen shows them) probe 0.9 saw blacken or blank the area; none for an option not picked
+     * (Lab.cautions). They do not stop Done: they are his to try.
      */
-    private fun cautions(): List<String> = listOf(
-        Triple("live ink", Lab.LIVE_MODE, Lab.LIVE_FLAGS),
-        Triple("cleaning", Lab.CLEAN_MODE, Lab.CLEAN_FLAGS),
-    ).mapNotNull { (what, modeAt, flagsAt) ->
-        Lab.caution(n[modeAt], n[flagsAt])?.let { "Warning for $what: $it (allowed; Restore undoes it)." }
-    }
+    private fun cautions(): List<String> =
+        Lab.cautions(n).map { (what, why) -> "Warning for $what: $why (allowed; Restore undoes it)." }
 
     /** Today's display at once: the first option of each, kept now (the numbers typed stay). */
     private fun restore() {
@@ -235,7 +233,10 @@ class LabActivity : Activity() {
         // Grimoire's own task forward, its resume taking what was kept; or Grimoire started, when it
         // is not running (its start takes it too).
         try { startActivity(Intent(this, ShellActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Throwable) { }
-        finishAndRemoveTask()
+        // Its own task gone with it (the launcher app's way in); but opened inside another app's
+        // task (it is exported, and a start without a new task puts it there), only the Lab goes,
+        // never that app's whole task.
+        if (isTaskRoot) finishAndRemoveTask() else finish()
     }
 
     private companion object {
