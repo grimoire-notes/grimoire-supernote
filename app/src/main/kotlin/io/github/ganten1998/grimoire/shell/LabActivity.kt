@@ -192,7 +192,8 @@ class LabActivity : Activity() {
         setPadding(16, 8, 0, 0)
         addView(text("Live ink: driver flags", 18f))
         addView(field(Lab.LIVE_FLAGS, mode = false, "live ink", live = true))
-        addView(text("1 (default) or 5: 5 is the notes app's other flags for its pen", 16f),
+        addView(text("1 (default) or 5: 5 is the notes app's other flags for its pen. Only the pen's ink takes " +
+            "them: erasing, the lasso and the keyboard keep 1", 16f),
             LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = 24 })
     }
 

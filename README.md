@@ -55,8 +55,8 @@ the driver (an unknown firmware) the program draws into that file only and the s
 
 "Grimoire Lab" (`LabActivity`, Grimoire's icon in negative, a task of its own) holds the display
 lab: how live ink goes (the dots, the split, or solid: each pixel the pen darkens straight to
-black and nothing else drawn, as the system's notes app does) and the flags of its requests (1, or
-the notes app's 5), how ghosts are cleaned (a region update in a driver mode of the owner's, the
+black and nothing else drawn, as the system's notes app does) and the flags of the pen's requests
+(1, or the notes app's 5; erasing, the lasso and the keyboard keep 1), how ghosts are cleaned (a region update in a driver mode of the owner's, the
 firmware's flash, or both), a tone curve on the grays, and how a pen stroke settles (Ink: the
 core's grays, or crisp, crisp + extrude, or binary on the ink's own pixels, pencil kept gray; or
 binary with no second pass, where the settle sends only the pixels that differ from what the panel

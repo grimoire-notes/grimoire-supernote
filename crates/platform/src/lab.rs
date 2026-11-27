@@ -98,7 +98,9 @@ pub const INK_BINARY_NO_SECOND: u8 = 4;
 /// Live ink's flags (its mode 9 requests): 1, as ever, or 5. The notes app's pen sends its strokes
 /// in mode 9 with flags 1, or 5 when a bit of its own call is set (the firmware's display library,
 /// read on the Mac); in probe 0.9's photo flags 5 looked blacker than 1 (one photo, weak), and the
-/// driver took it (one 57 ms wait in 20 updates, none for 1). No other value is taken.
+/// driver took it (one 57 ms wait in 20 updates, none for 1). No other value is taken. Only the
+/// pen's own updates take them (its pen mode on, and the stroke's last frame); an erase stroke,
+/// the lasso and the keyboard's strips keep flags 1 (screen.rs).
 pub const LIVE_FLAGS_FIRST: u8 = 1;
 pub const LIVE_FLAGS_SEEN: [u8; 2] = [1, 5];
 
@@ -182,7 +184,9 @@ pub enum Live {
     Split,
     /// While the core's pen mode is on: each pixel the pen's frame darkens by SOLID_FROM or more
     /// (crisp.rs) against what the panel shows goes black, and nothing else is sent, as the notes
-    /// app's pen daemon draws. Other fast updates (an erase stroke, the lasso) by the core's rule.
+    /// app's pen daemon draws; a pixel the frame makes lighter (a shape's hold preview, the pen
+    /// moving on from it) goes toward paper by the core's rule, never darker. Other fast updates
+    /// (an erase stroke, the lasso) by the core's rule.
     Solid,
 }
 
