@@ -291,6 +291,7 @@ dependencies = [
  "rustls-pki-types",
  "ureq",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]

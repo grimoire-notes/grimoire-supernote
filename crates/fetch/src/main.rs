@@ -1,25 +1,42 @@
-//! The stand-in for `curl` that Grimoire's widget package manager runs on the tablet, which has
-//! no curl. The core's `WidgetFetch` forks, points stdout and stderr at two pipes, closes every
-//! other descriptor from 3 up and execvp's "curl" with one fixed list:
+//! The stand-in for `curl` that Grimoire runs on the tablet, which has no curl. The core runs
+//! "curl" by name, found on PATH, with one of two lists, and this program takes exactly those two
+//! and nothing else (exit 2), and answers as curl does with each.
+//!
+//! A widget package's files: the core's `WidgetFetch` (widgetpkg.rs) forks, points stdout and
+//! stderr at two pipes, closes every other descriptor from 3 up and execvp's "curl" with
 //!
 //! ```text
 //! curl -q -fsSL -g --proto =https --proto-redir =https --max-redirs N URL
 //! ```
 //!
-//! This program takes exactly that list and nothing else, and answers as curl does with it:
-//!
 //! - the body on stdout, streamed as it comes, with no limit of its own (the core keeps the limit);
 //! - https only, for the address and for every redirect (exit 1);
 //! - 301, 302, 303, 307 and 308 followed by hand as GET, at most N of them (one more: exit 47);
-//! - an answer of 400 or more: nothing on stdout, exit 22;
-//! - any other failure: curl's exit code (6 DNS, 7 connect, 35 TLS, 60 certificate, 18 short
-//!   body, 56 receive, 23 write, 28 timeout, and a few more, see `fail.rs`) and exactly one line
-//!   "curl: (N) reason" on stderr, which the core shows after its own words.
+//! - an answer of 400 or more: nothing on stdout, exit 22 (fetch.rs).
+//!
+//! An app's HTTP request (`network:http`): the core's `http_start` (apphost.rs) starts "curl" with
+//! stdin on /dev/null and stdout and stderr on files of its own, and the list of `http_args`:
+//!
+//! ```text
+//! curl -q -sS -g --proto =http,https --proto-redir =http,https -L --max-redirs N --max-time T
+//!      (--head | --max-filesize B -X METHOD) -o FILE -w %{http_code} -A AGENT
+//!      [-H LINE]... [--data-binary @FILE] URL
+//! ```
+//!
+//! - http or https, the method or --head, the header lines and the upload, every 3xx with a
+//!   Location followed, the answer (or with --head its header lines) to the -o file, an answer of
+//!   400 or more as any other, and the last status code on stdout (app.rs);
+//! - an answer over --max-filesize: exit 63; past --max-time: exit 28.
+//!
+//! Any failure: curl's exit code (6 DNS, 7 connect, 35 TLS, 60 certificate, 18 short body, 56
+//! receive, 23 write, 28 timeout, and a few more, see `fail.rs`) and exactly one line "curl: (N)
+//! reason" on stderr, which the core shows after its own words or as the request's error.
 //!
 //! It never exits 126 or 127 (the core reads 127 as "no curl"), and it never reads its standard
 //! input: on the tablet the core's fd 0 is the shell's stream of pen and touch records, which this
-//! program inherits.
+//! program inherits from a widget fetch.
 
+mod app;
 mod args;
 mod fail;
 mod fetch;
@@ -65,7 +82,15 @@ fn main() {
     // stdout unbuffered: every piece of the body reaches the core as it arrives.
     // SAFETY: fd 1 is this process's stdout, open for its whole life; ManuallyDrop never closes it.
     let mut out = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(1) });
-    let result = args::parse(&args).and_then(|a| fetch::run(&a, roots::load(), &mut *out));
+    let (status, result) = match args::parse(&args) {
+        Err(f) => (None, Err(f)),
+        Ok(args::Asked::Package(a)) => (None, fetch::run(&a, roots::load(), &mut *out)),
+        Ok(args::Asked::App(r)) => app::run(&r, roots::load()),
+    };
+    // (an app's request: -w %{http_code}, after the request, whatever its outcome)
+    if let Some(status) = status {
+        let _ = write!(out, "{status:03}");
+    }
     let code = match result {
         Ok(()) => 0,
         Err(f) => {

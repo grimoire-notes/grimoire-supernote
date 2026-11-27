@@ -1,7 +1,7 @@
 //! One fetch: the address, each redirect by hand, then the body to stdout.
 
 use std::io::{self, Read, Write};
-use std::net::ToSocketAddrs;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -33,9 +33,12 @@ fn malformed() -> Fail {
     Fail::new(3, "URL rejected: Malformed input to a URL function")
 }
 
-/// An address the list allows: https, with a host. The fragment is never sent.
-fn https_only(mut url: Url, note: &str) -> Result<Url, Fail> {
-    if url.scheme() != "https" {
+/// The schemes the widget list allows (`--proto =https`, `--proto-redir =https`).
+const HTTPS: [&str; 1] = ["https"];
+
+/// An address a list allows: one of `schemes`, with a host. The fragment is never sent.
+pub(crate) fn allowed(mut url: Url, schemes: &[&str], note: &str) -> Result<Url, Fail> {
+    if !schemes.contains(&url.scheme()) {
         return Err(Fail::new(1, format!("Protocol \"{}\" disabled{note}", url.scheme())));
     }
     if url.host_str().is_none_or(str::is_empty) {
@@ -45,20 +48,53 @@ fn https_only(mut url: Url, note: &str) -> Result<Url, Fail> {
     Ok(url)
 }
 
-/// The address the core asked for (`--proto =https`).
-fn start_address(text: &str) -> Result<Url, Fail> {
+/// The address the core asked for (`--proto`, `schemes`).
+pub(crate) fn start_address(text: &str, schemes: &[&str]) -> Result<Url, Fail> {
     match Url::parse(text) {
-        Ok(url) => https_only(url, ""),
-        // (no scheme: curl guesses http, which the list does not allow)
-        Err(url::ParseError::RelativeUrlWithoutBase) => Err(Fail::new(1, "Protocol \"http\" disabled")),
+        Ok(url) => allowed(url, schemes, ""),
+        // (no scheme: curl guesses http)
+        Err(url::ParseError::RelativeUrlWithoutBase) => {
+            if !schemes.contains(&"http") {
+                return Err(Fail::new(1, "Protocol \"http\" disabled"));
+            }
+            Url::parse(&format!("http://{text}")).map_err(|_| malformed()).and_then(|url| allowed(url, schemes, ""))
+        }
         Err(_) => Err(malformed()),
     }
 }
 
-/// Where a redirect goes: its Location against the address that sent it (`--proto-redir =https`).
-fn redirect_address(from: &Url, location: &str) -> Result<Url, Fail> {
+/// Where a redirect goes: its Location against the address that sent it (`--proto-redir`,
+/// `schemes`).
+pub(crate) fn redirect_address(from: &Url, location: &str, schemes: &[&str]) -> Result<Url, Fail> {
     let to = from.join(location.trim()).map_err(|_| malformed())?;
-    https_only(to, " (in redirect)")
+    allowed(to, schemes, " (in redirect)")
+}
+
+/// The addresses of a host name, looked up on a thread of its own so a lookup that hangs is cut
+/// after `timeout` (none: no limit) with curl's 28, and a name with no address is curl's 6.
+/// `started` is when the exchange started, for the words of a timeout.
+pub(crate) fn lookup(name: &str, port: u16, timeout: Option<Duration>, started: Instant) -> Result<Vec<SocketAddr>, Fail> {
+    let find = move |name: &str| (name, port).to_socket_addrs().map(Iterator::collect).unwrap_or_else(|_| Vec::new());
+    let (tx, rx) = mpsc::channel();
+    let owned = name.to_string();
+    let found: Vec<SocketAddr> = match std::thread::Builder::new().name("resolve".into()).spawn(move || {
+        let _ = tx.send(find(&owned));
+    }) {
+        Ok(_) => match timeout.map_or_else(|| rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected), |t| rx.recv_timeout(t)) {
+            Ok(found) => found,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(Fail::new(28, format!("Resolving timed out after {} milliseconds", started.elapsed().as_millis())));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+        },
+        // (no thread for it: resolve here, with only the core's own timeout)
+        Err(_) => find(name),
+    };
+    if found.is_empty() {
+        Err(Fail::new(6, format!("Could not resolve host: {name}")))
+    } else {
+        Ok(found)
+    }
 }
 
 /// Resolves the host before the exchange, so a name that does not resolve is told apart from a
@@ -68,27 +104,7 @@ fn resolve(url: &Url, started: Instant) -> Result<(), Fail> {
     // (an address with an IP in it has nothing to resolve)
     let Some(Host::Domain(name)) = url.host() else { return Ok(()) };
     let port = url.port_or_known_default().unwrap_or(443);
-    let lookup = move |name: &str| (name, port).to_socket_addrs().map(|mut a| a.next().is_some()).unwrap_or(false);
-    let (tx, rx) = mpsc::channel();
-    let owned = name.to_string();
-    let found = match std::thread::Builder::new().name("resolve".into()).spawn(move || {
-        let _ = tx.send(lookup(&owned));
-    }) {
-        Ok(_) => match rx.recv_timeout(RESOLVE_TIMEOUT) {
-            Ok(found) => found,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(Fail::new(28, format!("Resolving timed out after {} milliseconds", started.elapsed().as_millis())));
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => false,
-        },
-        // (no thread for it: resolve here, with only the core's own timeout)
-        Err(_) => lookup(name),
-    };
-    if found {
-        Ok(())
-    } else {
-        Err(Fail::new(6, format!("Could not resolve host: {name}")))
-    }
+    lookup(name, port, Some(RESOLVE_TIMEOUT), started).map(|_| ())
 }
 
 fn agent(roots: RootCerts) -> Agent {
@@ -141,7 +157,7 @@ fn copy_body(mut body: impl Read, out: &mut dyn Write, failed: impl Fn(u64, io::
 /// The fetch the list asks for. Ok once the whole body is on `out`.
 pub fn run(args: &Args, roots: RootCerts, out: &mut dyn Write) -> Result<(), Fail> {
     let agent = agent(roots);
-    let mut url = start_address(&args.url)?;
+    let mut url = start_address(&args.url, &HTTPS)?;
     let mut followed = 0u32;
     loop {
         let host = url.host_str().unwrap_or_default().to_string();
@@ -157,7 +173,7 @@ pub fn run(args: &Args, roots: RootCerts, out: &mut dyn Write) -> Result<(), Fai
                 if followed >= args.max_redirs {
                     return Err(Fail::new(47, format!("Maximum ({}) redirects followed", args.max_redirs)));
                 }
-                url = redirect_address(&url, &String::from_utf8_lossy(location.as_bytes()))?;
+                url = redirect_address(&url, &String::from_utf8_lossy(location.as_bytes()), &HTTPS)?;
                 followed += 1;
                 continue;
             }
@@ -399,7 +415,7 @@ mod tests {
     #[test]
     fn redirect_addresses_resolve_as_a_browser_would() {
         let base = Url::parse("https://github.com/a/b/archive/v1.tar.gz").unwrap();
-        let to = |loc: &str| redirect_address(&base, loc).map(|u| u.to_string());
+        let to = |loc: &str| redirect_address(&base, loc, &HTTPS).map(|u| u.to_string());
         assert_eq!(to("https://codeload.github.com/a/b/tar.gz/v1"), Ok("https://codeload.github.com/a/b/tar.gz/v1".into()));
         assert_eq!(to("/c"), Ok("https://github.com/c".into()));
         assert_eq!(to("v2.tar.gz"), Ok("https://github.com/a/b/archive/v2.tar.gz".into()));

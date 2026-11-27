@@ -17,7 +17,7 @@ repo does not mention it, and nothing from here goes there.
 | `crates/platform/` | The tablet's platform: the core's `platform::Platform` implemented with the e-ink presenter (`screen.rs`) and the shell's input stream (`pens.rs`, `wire.rs`). |
 | `crates/fasteink-sys/` | The vendored e-ink core compiled and bound for Rust. |
 | `crates/inkchild/` | The probe's child program (pipe-fed ink, with timings). |
-| `crates/fetch/` | The `curl` stand-in the core's widget fetcher runs (the tablet has no curl): the core's argument list only, https only, curl's exit codes and error line, stdin never read. Packaged as `libgrimoire_fetch.so`; the shell links `filesDir/bin/curl` to it. |
+| `crates/fetch/` | The `curl` stand-in the core runs (the tablet has no curl): the core's two argument lists only, its widget fetcher's (https only, the body on stdout) and its app requests' (http and https, the answer in a file, the status code on stdout), curl's exit codes and error line, stdin never read. Packaged as `libgrimoire_fetch.so`; the shell links `filesDir/bin/curl` to it. |
 | `probe/` | The Phase 0 probe app. Every action past reading waits for a tap. See `docs/PROBES.md`. |
 | `third_party/fasteink/` | The vendored MIT e-ink region-update core (plain C), unchanged. See `VENDORED.md` there. |
 | `core` | A submodule: the public Grimoire repo, at the commit this builds against (below). |
@@ -41,9 +41,10 @@ A change the port needs in the core is made in the public repo, by its rules (an
 pull request), in words that name no platform. Then the submodule moves to the commit that has it.
 
 Each time the submodule moves, run `cargo test -p grimoire-fetch` as well as the platform's tests.
-One of its tests reads the core's `widgetpkg.rs` and fails if the core no longer runs `curl` with
-the argument list `crates/fetch` takes, which on the tablet would end every widget fetch with
-"curl exited 2".
+Two of its tests read the core's source and fail if the core no longer runs `curl` with the
+argument lists `crates/fetch` takes: `widgetpkg.rs`'s for widget packages, and `apphost.rs`'s
+`http_args` for apps' HTTP requests (`network:http`). On the tablet a changed list would end every
+widget fetch with "curl exited 2", or every app request with a "curl: (2)" error.
 
 ## How it runs
 
@@ -89,7 +90,7 @@ tools/build-native.sh                   # the Rust programs, into the apps' jniL
 ./gradlew :app:testDebugUnitTest        # the display lab's refusal lists and defaults against the platform's
 ./gradlew :probe:assembleDebug          # probe/build/outputs/apk/debug/probe-debug.apk
 cargo test -p grimoire-platform         # the platform's host tests (wire format, pen and touch)
-cargo test -p grimoire-fetch            # the curl stand-in's host tests (argument list, exit codes, a local https server)
+cargo test -p grimoire-fetch            # the curl stand-in's host tests (both argument lists, exit codes, local http and https servers)
 third_party/fasteink/scripts/test_core.sh   # the e-ink core's desktop checks, no device
 ```
 

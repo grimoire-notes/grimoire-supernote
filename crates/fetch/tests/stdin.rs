@@ -12,6 +12,15 @@ fn core_list(url: &str) -> Vec<String> {
     ["-q", "-fsSL", "-g", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5", url].map(String::from).to_vec()
 }
 
+/// The core's app list (apphost.rs http_args) for a GET of an address, its answer to `out`.
+fn app_list(url: &str, out: &str) -> Vec<String> {
+    let mut list: Vec<String> = ["-q", "-sS", "-g", "--proto", "=http,https", "--proto-redir", "=http,https", "-L", "--max-redirs", "5", "--max-time", "30"]
+        .map(String::from)
+        .to_vec();
+    list.extend(["--max-filesize", "8388608", "-X", "GET", "-o", out, "-w", "%{http_code}", "-A", "Grimoire-App/2.3", url].map(String::from));
+    list
+}
+
 fn status_flags(fd: RawFd) -> libc::c_int {
     // SAFETY: F_GETFL on a descriptor this test owns.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -26,9 +35,9 @@ fn closed_port() -> u16 {
 }
 
 /// Runs the fetcher with `args` and a non-blocking pipe holding `SIZE` bytes as its stdin, as the
-/// core's child has it on the tablet. Then checks that it exited with `code` and one curl line, and
-/// that the pipe still holds every byte with its flags unchanged.
-fn leaves_stdin_alone(args: &[String], code: i32) {
+/// core's child has it on the tablet. Then checks that it exited with `code`, `stdout` and one curl
+/// line, and that the pipe still holds every byte with its flags unchanged.
+fn leaves_stdin_alone(args: &[String], code: i32, stdout: &[u8]) {
     const SIZE: usize = 8000; // (under every pipe buffer, so the write never blocks)
     let record: Vec<u8> = (0..SIZE).map(|i| (i % 253) as u8).collect();
     let (reader, mut writer) = io::pipe().unwrap();
@@ -45,7 +54,7 @@ fn leaves_stdin_alone(args: &[String], code: i32) {
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(code), "{args:?}: {stderr}");
-    assert!(out.stdout.is_empty(), "{args:?}");
+    assert_eq!(out.stdout, stdout, "{args:?}");
     assert!(stderr.starts_with(&format!("curl: ({code}) ")) && stderr.lines().count() == 1, "{args:?}: {stderr:?}");
     assert_eq!(status_flags(kept.as_raw_fd()), before, "{args:?}: the pipe's status flags changed");
     let mut left = vec![0u8; SIZE + 1];
@@ -66,13 +75,17 @@ fn leaves_stdin_alone(args: &[String], code: i32) {
 
 #[test]
 fn the_pipe_on_stdin_is_left_whole_when_the_arguments_are_refused() {
-    leaves_stdin_alone(&["-fsSL".to_string(), "https://example.org/".to_string()], 2);
+    leaves_stdin_alone(&["-fsSL".to_string(), "https://example.org/".to_string()], 2, b"");
 }
 
 #[test]
 fn the_pipe_on_stdin_is_left_whole_when_the_fetch_fails() {
     // (a connection refused on this machine: the whole start, the roots and the agent, then 7)
-    leaves_stdin_alone(&core_list(&format!("https://127.0.0.1:{}/x", closed_port())), 7);
+    leaves_stdin_alone(&core_list(&format!("https://127.0.0.1:{}/x", closed_port())), 7, b"");
     // (.invalid never resolves, RFC 6761: the lookup thread, then 6)
-    leaves_stdin_alone(&core_list("https://no-such-host.invalid/x"), 6);
+    leaves_stdin_alone(&core_list("https://no-such-host.invalid/x"), 6, b"");
+    // (an app's request: its status code, none, on stdout; its file is never made)
+    let out = std::env::temp_dir().join(format!("grimoire-fetch-stdin-{}", std::process::id()));
+    leaves_stdin_alone(&app_list(&format!("http://127.0.0.1:{}/x", closed_port()), out.to_str().unwrap()), 7, b"000");
+    assert!(!out.exists());
 }
