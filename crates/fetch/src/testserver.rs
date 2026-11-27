@@ -74,14 +74,18 @@ fn exchange(stream: &mut (impl Read + Write), port: u16, answer: &dyn Fn(u16, &s
     true
 }
 
-fn start(tls: bool, answer: impl Fn(u16, &str) -> Vec<u8> + Send + Sync + 'static) -> Server {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+/// The server side of the test certificate for localhost.
+pub fn tls_config() -> Arc<ServerConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let certs = vec![CertificateDer::from_pem_slice(LOCALHOST_CERT.as_bytes()).unwrap()];
     let key = PrivateKeyDer::from_pem_slice(LOCALHOST_KEY.as_bytes()).unwrap();
-    let config = ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(certs, key).unwrap();
-    let config = Arc::new(config);
+    Arc::new(ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(certs, key).unwrap())
+}
+
+fn start(tls: bool, answer: impl Fn(u16, &str) -> Vec<u8> + Send + Sync + 'static) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = tls_config();
     let answer = Arc::new(answer);
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();

@@ -9,20 +9,26 @@
 //! - the method (`-X`) on every request, redirects too, as curl's -X goes; the upload
 //!   (`--data-binary @file`, read whole first, 26 when it cannot be) on the first request and
 //!   after a 307 or 308, not after a 301, 302 or 303;
-//! - the header lines in curl's order: Host, User-Agent (`-A`'s), `Accept: */*`, the request's
-//!   own lines as given, then with an upload Content-Length and `Content-Type:
-//!   application/x-www-form-urlencoded`. A line of the request with one of those names takes its
-//!   place, and one with no value takes it away. A Host line goes to the first host only, and
-//!   Authorization and Cookie lines to the first host, port and scheme only;
+//! - the header lines in curl's order: Host, `Authorization: Basic` for a user or password in the
+//!   address, User-Agent (`-A`'s), `Accept: */*`, the request's own lines as given, then with an
+//!   upload Content-Length and `Content-Type: application/x-www-form-urlencoded`. A line of the
+//!   request with one of those names takes its place, and one with no value takes it away. A Host
+//!   line goes to the first host only, and Authorization and Cookie lines, the address's
+//!   credentials too, to the first host, port and scheme only (the credentials are dropped for good
+//!   by a redirect to another port or scheme). A request's own `Transfer-Encoding: chunked` sends
+//!   the upload as chunks, and the last chunk alone when there is no upload;
 //! - every 3xx answer with a Location is followed (`-L`), at most `--max-redirs` of them (one more
 //!   is 47);
 //! - the last answer's body to the `-o` file, which is made when its first byte comes, or empty
 //!   for an answer that has none. An answer of 400 or more is an answer like any other. With
 //!   `--head` the file has the header lines of every answer that came, informational ones too, as
 //!   they came;
-//! - `--max-filesize`: an answer whose length is more is 63 before anything is written; one that
-//!   grows past it is written up to it, then 63;
-//! - `--max-time`: the whole request, redirects too, takes at most that long (28);
+//! - `--max-filesize`: an answer whose stated length is more is 63 before anything is written, a
+//!   redirect too; one that grows past it is written up to it, then 63;
+//! - `--max-time`: the whole request, redirects too, takes at most that long (28), each system
+//!   call on the socket held to the time left, the TLS handshake's too;
+//! - the status line as curl 8 takes it: HTTP/1.0 or 1.1 (or 2, 3) and a code of 100 or more, else
+//!   1;
 //! - on stdout the status code of the last answer, three digits, 000 when none came, after a
 //!   failure too; nothing when the upload cannot be read (curl then starts no request).
 //!
@@ -77,54 +83,59 @@ impl Clock {
     }
 }
 
-enum Stream {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
-}
-
-/// One connection, whose every read and write ends by the request's time limit.
-struct Wire<'c> {
-    stream: Stream,
+/// A connection's socket, whose every system call ends by the request's time limit: one read or
+/// write of the TLS stream, and one step of its handshake, can make many reads of the socket, and
+/// a server that sends a byte now and then must not hold any of them past the limit.
+struct Sock<'c> {
+    tcp: TcpStream,
     clock: &'c Clock,
 }
 
-impl Wire<'_> {
-    /// Gives the socket the time left for its next read or write.
-    fn hold(&self) -> io::Result<()> {
-        let left = self.clock.left()?;
-        let tcp = match &self.stream {
-            Stream::Plain(s) => s,
-            Stream::Tls(s) => &s.sock,
-        };
-        tcp.set_read_timeout(left)?;
-        tcp.set_write_timeout(left)
+impl Read for Sock<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.tcp.set_read_timeout(self.clock.left()?)?;
+        self.tcp.read(buf)
     }
+}
+
+impl Write for Sock<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tcp.set_write_timeout(self.clock.left()?)?;
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+/// One connection, plain or TLS, over a socket held to the request's time limit.
+enum Wire<'c> {
+    Plain(Sock<'c>),
+    Tls(Box<StreamOwned<ClientConnection, Sock<'c>>>),
 }
 
 impl Read for Wire<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.hold()?;
-        match &mut self.stream {
-            Stream::Plain(s) => s.read(buf),
-            Stream::Tls(s) => s.read(buf),
+        match self {
+            Wire::Plain(s) => s.read(buf),
+            Wire::Tls(s) => s.read(buf),
         }
     }
 }
 
 impl Write for Wire<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.hold()?;
-        match &mut self.stream {
-            Stream::Plain(s) => s.write(buf),
-            Stream::Tls(s) => s.write(buf),
+        match self {
+            Wire::Plain(s) => s.write(buf),
+            Wire::Tls(s) => s.write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.hold()?;
-        match &mut self.stream {
-            Stream::Plain(s) => s.flush(),
-            Stream::Tls(s) => s.flush(),
+        match self {
+            Wire::Plain(s) => s.flush(),
+            Wire::Tls(s) => s.flush(),
         }
     }
 }
@@ -229,8 +240,9 @@ fn connect<'c>(url: &Url, clock: &'c Clock, tls: &mut Tls) -> Result<Wire<'c>, F
     };
     // (as curl: a request goes out whole, not held for more)
     let _ = tcp.set_nodelay(true);
+    let sock = Sock { tcp, clock };
     if url.scheme() != "https" {
-        return Ok(Wire { stream: Stream::Plain(tcp), clock });
+        return Ok(Wire::Plain(sock));
     }
     let name = match url.host() {
         Some(Host::Ipv4(ip)) => ServerName::IpAddress(IpAddr::V4(ip).into()),
@@ -238,19 +250,63 @@ fn connect<'c>(url: &Url, clock: &'c Clock, tls: &mut Tls) -> Result<Wire<'c>, F
         _ => ServerName::try_from(host.to_string()).map_err(|_| Fail::new(35, format!("TLS connect error: {host} is not a name a certificate can have")))?,
     };
     let conn = ClientConnection::new(tls.config()?, name).map_err(|e| Fail::new(35, format!("TLS connect error: {e}")))?;
-    let mut stream = StreamOwned::new(conn, tcp);
+    let mut stream = StreamOwned::new(conn, sock);
     // (the handshake before anything is sent, so that its failure is told as one: 35, 60)
     while stream.conn.is_handshaking() {
-        let left = clock.left().map_err(|e| connect_failed(&e, &to()))?;
-        stream.sock.set_read_timeout(left).and_then(|()| stream.sock.set_write_timeout(left)).map_err(|e| connect_failed(&e, &to()))?;
         stream.conn.complete_io(&mut stream.sock).map_err(|e| connect_failed(&e, &to()))?;
     }
-    Ok(Wire { stream: Stream::Tls(Box::new(stream)), clock })
+    Ok(Wire::Tls(Box::new(stream)))
+}
+
+/// `text` with each %XX as the byte it stands for, as curl decodes an address's user and password;
+/// a % with no two hex digits after it stays as it is.
+fn percent_decoded(text: &str) -> Vec<u8> {
+    let b = text.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |at: usize| b.get(at).and_then(|&c| (c as char).to_digit(16));
+        match (b[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(hi), Some(lo)) => {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+            }
+            (c, _, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// `bytes` in base64 (RFC 4648's alphabet, with its padding).
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for three in bytes.chunks(3) {
+        let n = three.iter().enumerate().fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= three.len() { ABC[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// The Basic credentials of an address with a user or a password in it (`user:password@`), as
+/// curl takes them from the address: both percent-decoded, `user:password` in base64.
+fn basic_of(url: &Url) -> Option<String> {
+    if url.username().is_empty() && url.password().is_none() {
+        return None;
+    }
+    let pair = [percent_decoded(url.username()), b":".to_vec(), percent_decoded(url.password().unwrap_or(""))].concat();
+    Some(base64(&pair))
 }
 
 /// The request's bytes for `url`: its line, its header lines in curl's order and by curl's rules
-/// (the module's doc), and the upload. `first` is the address the core asked for.
-fn request_bytes(req: &Request, url: &Url, first: &Url, upload: Option<&[u8]>) -> Vec<u8> {
+/// (the module's doc), and the upload. `first` is the address the core asked for, `basic` the
+/// credentials of the address (`basic_of`) that curl still holds for this request.
+fn request_bytes(req: &Request, url: &Url, first: &Url, basic: Option<&str>, upload: Option<&[u8]>) -> Vec<u8> {
     // each of the request's lines: its name, its value without the white space around it, the line
     let lines: Vec<(&str, &str, &str)> = req.headers.iter().filter_map(|l| l.split_once(':').map(|(name, value)| (name, value.trim(), l.as_str()))).collect();
     let given = |name: &str| lines.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(name));
@@ -269,6 +325,11 @@ fn request_bytes(req: &Request, url: &Url, first: &Url, upload: Option<&[u8]>) -
             None => put(&format!("Host: {}", url.host_str().unwrap_or_default())),
         },
     }
+    // (the address's credentials, to the first host, port and scheme only, as an Authorization
+    // line of the request's own goes; such a line, even an empty one, takes their place)
+    if let Some(basic) = basic.filter(|_| same_place && given("Authorization").is_none()) {
+        put(&format!("Authorization: Basic {basic}"));
+    }
     if given("User-Agent").is_none() {
         put(&format!("User-Agent: {}", req.agent));
     }
@@ -282,12 +343,16 @@ fn request_bytes(req: &Request, url: &Url, first: &Url, upload: Option<&[u8]>) -
         }
         put(line);
     }
+    // (a request's own Transfer-Encoding: chunked has curl send the upload as chunks, and with no
+    // upload the last chunk alone, as the head promises a body)
+    let chunked = given("Transfer-Encoding").is_some_and(|(_, value, _)| value.to_ascii_lowercase().contains("chunked"));
     let Some(upload) = upload else {
         head.push_str("\r\n");
+        if chunked {
+            head.push_str("0\r\n\r\n");
+        }
         return head.into_bytes();
     };
-    // (a request's own Transfer-Encoding: chunked has curl send the upload as chunks)
-    let chunked = given("Transfer-Encoding").is_some_and(|(_, value, _)| value.to_ascii_lowercase().contains("chunked"));
     if !chunked && given("Content-Length").is_none() {
         put(&format!("Content-Length: {}", upload.len()));
     }
@@ -324,18 +389,26 @@ fn count(text: &str) -> Option<u64> {
     (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())).then(|| text.parse().ok()).flatten()
 }
 
-/// The status code of a status line: "HTTP/", a version (1.1, 1.0, 2), a space, three digits, and
-/// a space or nothing after them.
-fn status_code(line: &str) -> Option<u16> {
-    let (version, rest) = line.strip_prefix("HTTP/")?.split_once(' ')?;
-    let version_ok = match version.as_bytes() {
-        [d] => d.is_ascii_digit(),
-        [a, b'.', b] => a.is_ascii_digit() && b.is_ascii_digit(),
-        _ => false,
+/// The status code of a status line as curl 8 reads one: "HTTP/", a version (1.0 or 1.1, or 2 or
+/// 3), a space or a tab, three digits, and white space or nothing after them. Err for a line curl
+/// refuses, in its words.
+fn status_code(line: &str) -> Result<u16, Fail> {
+    let subversion = || Fail::new(1, "Unsupported HTTP/1 subversion in response");
+    let version = line.strip_prefix("HTTP/").unwrap_or(line).as_bytes();
+    let rest = match version {
+        [b'1', b'.', b'0' | b'1', b' ' | b'\t', rest @ ..] => rest,
+        [b'1', ..] => return Err(subversion()),
+        [b'2' | b'3', b' ' | b'\t', rest @ ..] => rest,
+        // (curl reads no status line in these, and no answer here)
+        [b'2' | b'3', ..] => return Err(subversion()),
+        _ => return Err(Fail::new(1, "Unsupported HTTP version in response")),
     };
-    let digits = rest.get(..3)?;
-    let ends = rest.len() == 3 || rest.as_bytes()[3] == b' ';
-    (version_ok && ends && digits.bytes().all(|b| b.is_ascii_digit())).then(|| digits.parse().ok()).flatten()
+    match rest {
+        [a, b, c, after @ ..] if [a, b, c].iter().all(|d| d.is_ascii_digit()) && after.first().is_none_or(u8::is_ascii_whitespace) => {
+            Ok([a, b, c].iter().fold(0, |n, &&d| n * 10 + u16::from(d - b'0')))
+        }
+        _ => Err(subversion()),
+    }
 }
 
 /// Where the head at the start of `buf` ends, after its empty line, once it has come whole.
@@ -356,8 +429,12 @@ fn head_end(buf: &[u8]) -> Option<usize> {
 fn parse_head(raw: Vec<u8>, status: &mut u16) -> Result<Head, Fail> {
     let text = String::from_utf8_lossy(&raw).into_owned();
     let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
-    let code = status_code(lines.next().unwrap_or_default()).ok_or_else(|| Fail::new(1, "Unsupported HTTP/1 subversion in response"))?;
+    let code = status_code(lines.next().unwrap_or_default())?;
     *status = code;
+    // (curl's -w has such a code, and then refuses the answer)
+    if code < 100 {
+        return Err(Fail::new(1, "Unsupported response code in HTTP response"));
+    }
     let mut head = Head { raw: Vec::new(), code, length: None, encoded: false, chunked: false, location: None };
     for line in lines.take_while(|l| !l.is_empty()) {
         // (a line folded onto the one before it: part of a value, which nothing here reads)
@@ -533,14 +610,21 @@ fn chunk_size(line: &[u8]) -> Result<u64, Fail> {
     Ok(line[..digits].iter().fold(0u64, |n, &b| n << 4 | u64::from((b as char).to_digit(16).unwrap_or(0))))
 }
 
+/// An answer whose stated length is more than `--max-filesize`: 63 before anything of it is
+/// written, the answer to follow to another address too, as curl checks every answer's length.
+fn stated_too_large(body: &Body, out: &Output) -> Result<(), Fail> {
+    match body {
+        Body::Length(n) if out.most.is_some_and(|most| *n > most) => Err(Fail::new(63, "Maximum file size exceeded")),
+        _ => Ok(()),
+    }
+}
+
 /// The last answer's body, to `out`.
 fn read_body<'t>(r: &mut Reader, body: Body, out: &mut Output, to: &dyn Fn() -> Target<'t>) -> Result<(), Fail> {
+    stated_too_large(&body, out)?;
     match body {
         Body::None => Ok(()),
         Body::Length(n) => {
-            if out.most.is_some_and(|most| n > most) {
-                return Err(Fail::new(63, "Maximum file size exceeded"));
-            }
             copy_exactly(r, n, out, &|received, e| fail::in_body(e, &to(), received, Some(n)))
         }
         Body::Chunked => {
@@ -594,13 +678,16 @@ fn exchange(req: &Request, mut upload: Option<Vec<u8>>, roots: RootCerts, code: 
     let mut tls = Tls { roots, config: None };
     let mut out = Output { path: &req.out, file: None, written: 0, most: req.max_filesize };
     let mut url = first.clone();
+    // The address's credentials, as curl holds them: dropped by a redirect to another port or
+    // scheme, and those of a redirect's own address in their place.
+    let mut basic = basic_of(&first);
     let mut followed = 0u32;
     loop {
         let host = url.host_str().unwrap_or_default().to_string();
         let port = url.port_or_known_default().unwrap_or(80);
         let to = || Target { host: &host, port, elapsed: clock.started.elapsed() };
         let mut r = Reader { wire: connect(&url, &clock, &mut tls)?, buf: Vec::new() };
-        let request = request_bytes(req, &url, &first, upload.as_deref());
+        let request = request_bytes(req, &url, &first, basic.as_deref(), upload.as_deref());
         r.wire.write_all(&request).and_then(|()| r.wire.flush()).map_err(|e| send_failed(&e, &to()))?;
         let mut budget = HEADS_MAX;
         let head = loop {
@@ -613,10 +700,16 @@ fn exchange(req: &Request, mut upload: Option<Vec<u8>>, roots: RootCerts, code: 
             }
         };
         if let Some(location) = head.location.as_deref().filter(|_| (300..400).contains(&head.code)) {
+            stated_too_large(&body_of(&head), &out)?;
             if followed >= req.max_redirs {
                 return Err(Fail::new(47, format!("Maximum ({}) redirects followed", req.max_redirs)));
             }
-            url = fetch::redirect_address(&url, location, &WEB)?;
+            let next = fetch::redirect_address(&url, location, &WEB)?;
+            if next.port_or_known_default() != url.port_or_known_default() || next.scheme() != url.scheme() {
+                basic = None;
+            }
+            basic = basic_of(&next).or(basic);
+            url = next;
             if matches!(head.code, 301..=303) {
                 upload = None;
             }
@@ -808,6 +901,9 @@ mod tests {
             "/grows" => answer("200 OK", &[], &a(101)),
             "/chunks" => answer("200 OK", &["Transfer-Encoding: chunked"], &[&b"65\r\n"[..], &a(101), b"\r\n0\r\n\r\n"].concat()),
             "/exactly" => sized("200 OK", &a(100)),
+            // (a redirect with a body over the limit: refused, not followed)
+            "/moved" => answer("302 Found", &["Location: /exactly", "Content-Length: 101"], &a(101)),
+            "/moved-chunks" => answer("302 Found", &["Location: /exactly", "Transfer-Encoding: chunked"], &[&b"65\r\n"[..], &a(101), b"\r\n0\r\n\r\n"].concat()),
             _ => answer("200 OK", &[], &a(100)),
         });
         let at = |path: &str| {
@@ -821,6 +917,11 @@ mod tests {
         assert_eq!(at("/chunks"), grown);
         assert_eq!(at("/exactly"), ok(&a(100)));
         assert_eq!(at("/exactly-grows"), ok(&a(100)));
+        assert_eq!(at("/moved"), (Some(302), Err(Fail::new(63, "Maximum file size exceeded")), None));
+        // (no length stated: followed, as curl)
+        assert_eq!(at("/moved-chunks"), ok(&a(100)));
+        let firsts: Vec<String> = server.requests().iter().map(|r| r.lines().next().unwrap_or("").to_string()).collect();
+        assert_eq!(firsts[5..], ["GET /moved HTTP/1.1", "GET /moved-chunks HTTP/1.1", "GET /exactly HTTP/1.1"]);
     }
 
     #[test]
@@ -903,6 +1004,12 @@ mod tests {
             "/lf" => b"HTTP/1.1 200 OK\nContent-Length: 2\n\nok".to_vec(),
             "/info" => [&answer("103 Early Hints", &["Link: </a>"], b"")[..], &sized("200 OK", b"ok")].concat(),
             "/lengths" => answer("200 OK", &["Content-Length: 3", "Content-Length: 4"], b"xyzw"),
+            "/http12" => b"HTTP/1.2 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            "/http1" => b"HTTP/1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            "/http4" => b"HTTP/4 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            "/http2" => b"HTTP/2 200\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            "/code99" => b"HTTP/1.1 099 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            "/tab" => b"HTTP/1.0\t200\tOK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
             _ => sized("404 Not Found", path.as_bytes()),
         });
         let at = |path: &str| ask(&request("GET", &format!("http://127.0.0.1:{}{path}", server.port), &[], &dir));
@@ -922,13 +1029,20 @@ mod tests {
         assert_eq!(at("/lf"), ok(b"ok"));
         assert_eq!(at("/info"), ok(b"ok"));
         assert_eq!(at("/lengths"), ok(b"xyzw"));
+        // the status line: HTTP/1.0 or 1.1, 2 or 3, and a code of 100 or more
+        assert_eq!(at("/http12"), failed(0, 1, "Unsupported HTTP/1 subversion in response"));
+        assert_eq!(at("/http1"), failed(0, 1, "Unsupported HTTP/1 subversion in response"));
+        assert_eq!(at("/http4"), failed(0, 1, "Unsupported HTTP version in response"));
+        assert_eq!(at("/code99"), failed(99, 1, "Unsupported response code in HTTP response"));
+        assert_eq!(at("/http2"), ok(b"ok"));
+        assert_eq!(at("/tab"), ok(b"ok"));
     }
 
     #[test]
     fn the_request_lines_follow_curls_rules() {
         let first = Url::parse("http://a.example/x").unwrap();
         let mut req = request("PUT", first.as_str(), &["Accept:", "User-Agent:", "Host: b.example", "Authorization: Bearer t", "Cookie: c=1", "X-A: 1", "X-B:"], "/d");
-        let sent = |req: &Request, url: &str, upload: Option<&[u8]>| String::from_utf8(request_bytes(req, &Url::parse(url).unwrap(), &first, upload)).unwrap();
+        let sent = |req: &Request, url: &str, upload: Option<&[u8]>| String::from_utf8(request_bytes(req, &Url::parse(url).unwrap(), &first, None, upload)).unwrap();
         // a line with no value takes curl's line of that name away; Host takes curl's place
         assert_eq!(sent(&req, "http://a.example/x", None), "PUT /x HTTP/1.1\r\nHost: b.example\r\nAuthorization: Bearer t\r\nCookie: c=1\r\nX-A: 1\r\n\r\n");
         // another host: curl's Host, and no Authorization or Cookie
@@ -948,5 +1062,122 @@ mod tests {
             sent(&req, "http://a.example:8080/x", Some(b"hello")),
             "PUT /x HTTP/1.1\r\nHost: a.example:8080\r\nUser-Agent: Grimoire-App/2.3\r\nAccept: */*\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
         );
+        // and with no upload (a GET, or a POST whose upload a 302 dropped) the last chunk alone
+        assert_eq!(sent(&req, "http://a.example/x", None), "PUT /x HTTP/1.1\r\nHost: a.example\r\nUser-Agent: Grimoire-App/2.3\r\nAccept: */*\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    }
+
+    #[test]
+    fn the_addresss_user_and_password_go_as_basic_to_the_first_place_only() {
+        // percent-decoded, then base64 (curl: u:p is dTpw, u alone dTo=)
+        assert_eq!(basic_of(&Url::parse("http://u:p@a.example/").unwrap()).as_deref(), Some("dTpw"));
+        assert_eq!(basic_of(&Url::parse("http://u@a.example/").unwrap()).as_deref(), Some("dTo="));
+        assert_eq!(basic_of(&Url::parse("https://us%65r:p%40ss%3a@a.example/").unwrap()).as_deref(), Some(base64(b"user:p@ss:").as_str()));
+        assert_eq!(basic_of(&Url::parse("http://a.example/").unwrap()), None);
+        assert_eq!([base64(b""), base64(b"f"), base64(b"fo"), base64(b"foo"), base64(b"foob")], ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg=="]);
+        assert_eq!(percent_decoded("a%2"), b"a%2");
+        let first = Url::parse("http://u:p@a.example/x").unwrap();
+        let mut req = request("GET", first.as_str(), &["X-A: 1"], "/d");
+        let sent = |req: &Request, url: &str| String::from_utf8(request_bytes(req, &Url::parse(url).unwrap(), &first, Some("dTpw"), None)).unwrap();
+        // after Host, before User-Agent; never in the request line or the Host line
+        assert_eq!(sent(&req, "http://u:p@a.example/x"), "GET /x HTTP/1.1\r\nHost: a.example\r\nAuthorization: Basic dTpw\r\nUser-Agent: Grimoire-App/2.3\r\nAccept: */*\r\nX-A: 1\r\n\r\n");
+        // another host, port or scheme: none
+        for other in ["http://b.example/x", "http://a.example:81/x", "https://a.example/x"] {
+            assert!(!sent(&req, other).contains("Authorization"), "{other}");
+        }
+        // the request's own Authorization line, even an empty one, takes their place
+        req.headers = vec!["Authorization: Bearer t".into()];
+        assert_eq!(sent(&req, "http://a.example/x"), "GET /x HTTP/1.1\r\nHost: a.example\r\nUser-Agent: Grimoire-App/2.3\r\nAccept: */*\r\nAuthorization: Bearer t\r\n\r\n");
+        req.headers = vec!["Authorization:".into()];
+        assert_eq!(sent(&req, "http://a.example/x"), "GET /x HTTP/1.1\r\nHost: a.example\r\nUser-Agent: Grimoire-App/2.3\r\nAccept: */*\r\n\r\n");
+    }
+
+    #[test]
+    fn credentials_in_the_address_go_to_its_server_and_its_redirects_there_but_not_to_another_host() {
+        let dir = scratch("basic");
+        // (another port of the same host: its /back sends to the first server's /auth)
+        let first_port = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let back_to = first_port.clone();
+        let elsewhere = serve_plain_at(move |_, path| match path {
+            "/back" => answer("302 Found", &[&format!("Location: http://127.0.0.1:{}/auth", back_to.load(std::sync::atomic::Ordering::SeqCst)), "Content-Length: 0"], b""),
+            _ => sized("200 OK", b"elsewhere"),
+        });
+        let elsewhere_port = elsewhere.port;
+        let server = serve_plain_at(move |port, path| match path {
+            "/here" => answer("302 Found", &["Location: /auth", "Content-Length: 0"], b""),
+            "/same" => answer("302 Found", &[&format!("Location: http://127.0.0.1:{port}/auth"), "Content-Length: 0"], b""),
+            "/away" => answer("302 Found", &[&format!("Location: http://localhost:{elsewhere_port}/auth"), "Content-Length: 0"], b""),
+            "/and-back" => answer("302 Found", &[&format!("Location: http://127.0.0.1:{elsewhere_port}/back"), "Content-Length: 0"], b""),
+            "/other-user" => answer("302 Found", &[&format!("Location: http://v:w@127.0.0.1:{port}/auth"), "Content-Length: 0"], b""),
+            _ => sized("200 OK", b"ok"),
+        });
+        let port = server.port;
+        first_port.store(port, std::sync::atomic::Ordering::SeqCst);
+        let at = |url: String| ask(&request("GET", &url, &[], &dir));
+        assert_eq!(at(format!("http://u:p@127.0.0.1:{port}/auth")), ok(b"ok"));
+        assert_eq!(at(format!("http://u@127.0.0.1:{port}/auth")), ok(b"ok"));
+        assert_eq!(at(format!("http://u:p@127.0.0.1:{port}/here")), ok(b"ok"));
+        assert_eq!(at(format!("http://u:p@127.0.0.1:{port}/same")), ok(b"ok"));
+        assert_eq!(at(format!("http://u:p@127.0.0.1:{port}/away")), ok(b"elsewhere"));
+        // a redirect to another port drops them, so none come back with the next one (curl's
+        // "Clear auth, redirects to port"), and a redirect's own take their place
+        assert_eq!(at(format!("http://u:p@127.0.0.1:{port}/and-back")), ok(b"ok"));
+        assert_eq!(at(format!("http://u:p@127.0.0.1:{port}/other-user")), ok(b"ok"));
+        let auth: Vec<Option<String>> = server.requests().iter().map(|r| r.lines().find_map(|l| l.strip_prefix("Authorization: ")).map(str::to_string)).collect();
+        let basic = |b: &str| Some(format!("Basic {b}"));
+        assert_eq!(auth, [basic("dTpw"), basic("dTo="), basic("dTpw"), basic("dTpw"), basic("dTpw"), basic("dTpw"), basic("dTpw"), basic("dTpw"), None, basic("dTpw"), basic("djp3")]);
+        let requests = elsewhere.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|r| !r.contains("Authorization")), "{requests:?}");
+    }
+
+    /// A server that answers the first bytes it reads with the start of a TLS record of 16384
+    /// bytes, then sends one more byte of it every 50 ms for 5 s: in the handshake (`tls` false:
+    /// plain TCP, the record a handshake one), or after it (`tls` true: the test certificate's
+    /// handshake, the request read, then an application data record).
+    fn drips(tls: bool) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let (mut tcp, kind) = if tls {
+                let conn = rustls::ServerConnection::new(crate::testserver::tls_config()).unwrap();
+                let mut s = StreamOwned::new(conn, tcp);
+                let mut got = Vec::new();
+                let mut byte = [0u8; 1];
+                while !got.ends_with(b"\r\n\r\n") && s.read(&mut byte).unwrap_or(0) == 1 {
+                    got.push(byte[0]);
+                }
+                (s.sock, 0x17)
+            } else {
+                let mut hello = [0u8; 4096];
+                let _ = tcp.read(&mut hello);
+                (tcp, 0x16)
+            };
+            if tcp.write_all(&[kind, 0x03, 0x03, 0x40, 0x00]).is_err() {
+                return;
+            }
+            for _ in 0..100 {
+                std::thread::sleep(Duration::from_millis(50));
+                if tcp.write_all(&[0]).is_err() {
+                    return;
+                }
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn a_server_that_drips_a_tls_record_is_cut_at_max_time() {
+        let dir = scratch("drips");
+        for (tls, words) in [(false, " ms: Timeout was reached"), (true, " milliseconds with 0 bytes received")] {
+            let mut req = request("GET", &format!("https://localhost:{}/", drips(tls)), &[], &dir);
+            req.max_time = Duration::from_millis(300);
+            let started = Instant::now();
+            let (status, result, got) = ask(&req);
+            let f = result.unwrap_err();
+            assert_eq!((status, f.code, got), (Some(0), 28, None), "{f}");
+            assert!(f.reason.ends_with(words), "{f}");
+            assert!(started.elapsed() >= Duration::from_millis(300) && started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        }
     }
 }
