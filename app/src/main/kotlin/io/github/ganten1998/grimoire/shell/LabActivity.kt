@@ -91,7 +91,9 @@ class LabActivity : Activity() {
             "How a pen stroke settles, on its own pixels only: the paper, the rulings and pencil stay as they " +
                 "are (pencil is told apart by its paper grain), and erasing gives the paper back. Only what you " +
                 "write after the page was drawn whole settles crisp: the strokes already on a page you open, " +
-                "turn to or zoom show soft as before.", 17f), gap(8))
+                "turn to or zoom show soft as before. Changing between Crisp, Crisp + extrude and Binary " +
+                "redraws the strokes already crisp in the new style, so the same words can be compared; " +
+                "Off, then on again, starts soft.", 17f), gap(8))
         box.addView(choices(Lab.INK, listOf(
             Lab.INK_OFF to "Off (default): the core's grays, soft anti-aliased edges",
             Lab.INK_CRISP to "Crisp: the stroke's body black (from level 5 darkness), its faint outer edge back to paper",

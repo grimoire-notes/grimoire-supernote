@@ -120,10 +120,15 @@
 //! stroke still being drawn.
 //!
 //! Crisp ink (the display lab's Ink, crisp.rs): while it is on, the pen's updates write down which
-//! panel pixels live ink changed (`ink_rows`, with the pen mode on or in the frame just after it),
-//! and every gray update (the settle, any Ui, a repaint, a region clean, one owed) hands its area
-//! to the records, which find the new ink there, judge it (pencil stays gray), and give the gray
-//! each ink pixel the gate took is shown at (`crisp_area`). That gray goes into the gray session's
+//! panel pixels live ink changed (`ink_rows`, with the pen mode on or in the frame just after it;
+//! `touch_changed` for the pen's frame in another kind of update: a stroke's last frame merged
+//! into a Ui pending at the lift, within TAIL_REACH of its earlier frames, and a large fast frame
+//! while the pen is down, a shape snapped under it), and every gray update (the settle, any Ui, a
+//! repaint, a region clean, one owed) hands its area to the records, which find the new ink there
+//! (and take the touches outside it with it), judge it (pencil stays gray), and give the gray each
+//! ink pixel the gate took is shown at (`crisp_area`). A large fast frame off the pen (a pinch's,
+//! a pan's), a turn or an inversion loses the records until the next whole gray picture, which the
+//! log says (`crisp_lose`). That gray goes into the gray session's
 //! pixels or the plane, toned, and into the record of the panel (`Shadow::image`); the record of
 //! the core's grays (`Shadow::sent`) and the shared screen keep the core's own, so a repaint or a
 //! region clean shows the ink crisp again from them, and the shell's own layer (what a system
@@ -382,11 +387,12 @@ pub(crate) struct Screen {
     /// region cleans asked for so far
     cleans: u32,
     /// the display lab's Ink (crisp.rs): the records, empty while it is off or cannot be had here;
-    /// how many of their gray updates and fresh starts the log has, and whether it heard that the
-    /// records cannot be kept here
+    /// how many of their gray updates, fresh starts and losses the log has, and whether it heard
+    /// that the records cannot be kept here
     crisp: Records,
     crisp_told: u32,
     crisp_afresh_told: u32,
+    crisp_lost_told: u32,
     crisp_none_told: bool,
     /// the core's pen mode was on until just now: the next present is still the stroke's (the core
     /// flushes a stroke's last frame after the lift that turns the pen mode off)
@@ -400,9 +406,15 @@ enum Onto {
     Plane,
 }
 
-/// How many of the crisp records' gray updates with new ink, and of their starts and fresh starts, the log has.
+/// How many of the crisp records' gray updates with new ink, of their starts and fresh starts, and
+/// of their losses, the log has.
 const CRISP_TOLD: u32 = 40;
 const CRISP_AFRESH_TOLD: u32 = 20;
+const CRISP_LOST_TOLD: u32 = 20;
+/// How far (panel pixels) a stroke's last frame may reach past the rect of its earlier ones, when
+/// it goes out in a gray update (`present`): 64 is 5.4 mm, a frame's worth of pen at well over
+/// handwriting's speed. Changes farther away in that update (the toolbar's) are not the pen's.
+const TAIL_REACH: i32 = 64;
 
 /// What became of a region clean (`region_clean`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -708,7 +720,7 @@ impl Screen {
             self.rot = rot;
             // (the core's picture lands elsewhere on the panel now: the crisp records start again
             // at its next whole picture)
-            self.crisp.lose();
+            self.crisp_lose("a turn");
             let (w, h) = self.logical();
             qlog_str(&format!("display: turned {rot} quarters, the logical screen is {w}x{h}"));
             if self.turns_told < TURNS_TOLD {
@@ -757,7 +769,7 @@ impl Screen {
         // not trusted across a change of it)
         if on != self.invert {
             self.shadow.forget("inversion");
-            self.crisp.lose();
+            self.crisp_lose("inversion");
         }
         self.invert = on;
     }
@@ -1174,13 +1186,13 @@ impl Screen {
     /// `settle`), and every ink pixel of the area the gate took is staged as the rule shows it,
     /// toned like any gray, into the gray session's pixels or the plane (`onto`), and the record of
     /// the panel says it was told that. Nothing while Ink is off. Answers how many pixels were
-    /// staged so.
-    fn crisp_area(&mut self, area: Rect, onto: Onto) -> u32 {
+    /// staged so, and how long the records and the staging took (microseconds).
+    fn crisp_area(&mut self, area: Rect, onto: Onto) -> (u32, u128) {
         if !self.crisp_on() || rect_is_empty(area) {
-            return 0;
+            return (0, 0);
         }
-        let settled = self.crisp.settle(area, &self.shadow.sent);
-        self.crisp_note(area, settled);
+        let began = std::time::Instant::now();
+        let settled = self.crisp.settle(area, &self.shadow.sent, self.lab.ink);
         let (ink, w, invert, x0, y0) = (self.lab.ink, self.w as usize, self.invert, self.x as usize, self.y as usize);
         let (crisp, lut, image) = (&self.crisp, &self.lut, &mut self.shadow.image);
         let mut plane = match onto {
@@ -1205,18 +1217,20 @@ impl Screen {
                 staged += 1;
             }
         }
-        staged
+        let us = began.elapsed().as_micros();
+        self.crisp_note(area, settled, us);
+        (staged, us)
     }
 
     /// What became of a gray update in the crisp records, into the log: the first CRISP_TOLD with
-    /// new ink (judged: crisp, or left gray and why), and the first CRISP_AFRESH_TOLD starts and
-    /// fresh starts.
-    fn crisp_note(&mut self, area: Rect, settled: Settled) {
+    /// new ink (judged: crisp, or left gray and why, and what the records and the staging took),
+    /// and the first CRISP_AFRESH_TOLD starts and fresh starts.
+    fn crisp_note(&mut self, area: Rect, settled: Settled, us: u128) {
         match settled {
             Settled::Judged(v) if self.crisp_told < CRISP_TOLD => {
                 self.crisp_told += 1;
                 qlog_str(&format!(
-                    "display lab: ink #{}: a gray update of {}x{} at ({},{}) with {} new ink pixels, the darkest tenth at {} or darker, {} tooth holes of {} half dark: {}",
+                    "display lab: ink #{}: a gray update of {}x{} at ({},{}) with {} new ink pixels, the darkest tenth at {} or darker, {} tooth holes of {} half dark: {}; the records took {} us",
                     self.crisp_told,
                     area.w,
                     area.h,
@@ -1226,10 +1240,8 @@ impl Screen {
                     v.p10,
                     v.holes,
                     v.half_dark,
-                    match v.left_why() {
-                        None => "crisp".to_string(),
-                        Some(why) => format!("left gray ({why})"),
-                    }
+                    v.said(),
+                    us
                 ));
             }
             Settled::Afresh { changed, ink } if self.crisp_afresh_told < CRISP_AFRESH_TOLD => {
@@ -1244,6 +1256,46 @@ impl Screen {
             }
             _ => {}
         }
+    }
+
+    /// The core's picture moved under the crisp records (`why`: a turn, an inversion, a large fast
+    /// frame off the pen): they are lost until the next whole gray picture. The first
+    /// CRISP_LOST_TOLD losses go into the log (a loss of records already lost says nothing).
+    fn crisp_lose(&mut self, why: &str) {
+        if self.crisp.lose() && self.crisp_lost_told < CRISP_LOST_TOLD {
+            self.crisp_lost_told += 1;
+            qlog_str(&format!(
+                "display lab: ink: the records are lost ({why}), #{}: nothing settles crisp until the next whole gray picture (a page turn, the core's Full)",
+                self.crisp_lost_told
+            ));
+        }
+    }
+
+    /// The pen's frame in an update that is not the pen's own kind (`present`: a large fast frame
+    /// while the pen is down, a stroke's last frame merged into a gray update): every panel pixel
+    /// of r inside `within` whose core gray in `screen` differs from the record's is written down
+    /// in the crisp records as touched, and the record of the core's grays takes the new one there
+    /// (a large fast frame does not write it, and the records read the pen's grays from it).
+    fn touch_changed(&mut self, screen: &Canvas, r: Rect, within: Rect) {
+        let r = rect_intersect(r, within);
+        if rect_is_empty(r) || self.shadow.sent.len() != self.w as usize * self.h as usize {
+            return;
+        }
+        let (pw, ph, stride, rot, w) = (self.w, self.h, screen.stride as isize, self.rot, self.w as usize);
+        let (sent, crisp) = (&mut self.shadow.sent, &mut self.crisp);
+        for row in r.y..r.y + r.h {
+            let (mut from, step) = walk(rot, pw, ph, stride, r.x, row);
+            let at = row as usize * w + r.x as usize;
+            for (i, was) in sent[at..at + r.w as usize].iter_mut().enumerate() {
+                let core = screen.px[from as usize];
+                if *was != core {
+                    crisp.touch(at + i);
+                    *was = core;
+                }
+                from += step;
+            }
+        }
+        crisp.touched_in(r);
     }
 
     /// A firmware flash went out (lib.rs, `clean_due`): the whole panel was driven again, so a
@@ -1302,9 +1354,8 @@ impl Screen {
             staged = true;
         }
         // (the display lab's Ink: the ink's grays as the rule shows them, again, from the records)
-        if staged {
-            self.crisp_area(area, Onto::Plane);
-        }
+        let ink_us = if staged { self.crisp_area(area, Onto::Plane).1 } else { 0 };
+        let ink_took = if self.crisp_on() && staged { format!(", the ink's grays {} ms", ink_us / 1000) } else { String::new() };
         let planes = self.planes.as_mut().unwrap();
         let began = std::time::Instant::now();
         let (l, t, r, b) = (area.x + self.x, area.y + self.y, area.x + area.w + self.x, area.y + area.h + self.y);
@@ -1330,7 +1381,7 @@ impl Screen {
                 if staged && area == whole {
                     self.shadow.learn();
                 }
-                told(format!("sent{} (the driver's call took {ms} ms)", if staged { ", from the shared screen" } else { ", the plane as it stood" }));
+                told(format!("sent{} (the driver's call took {ms} ms{ink_took})", if staged { ", from the shared screen" } else { ", the plane as it stood" }));
                 Cleaned::Sent(area)
             }
             Ok(false) => {
@@ -1679,6 +1730,8 @@ impl Screen {
         // (the pen's live ink: while the core's pen mode is on, and in the present that follows its
         // end, which carries the stroke's last frame)
         let pen_live = self.pen_mode || std::mem::take(&mut self.pen_tail);
+        // (and the pen is down: a large fast frame now is a shape snapped under it, not a pinch's)
+        let pen_down = self.pen_mode;
         let (lw, lh) = self.logical();
         if !self.open || screen.w != lw || screen.h != lh || screen.px.len() < screen.stride as usize * screen.h as usize {
             return Word::None;
@@ -1720,6 +1773,14 @@ impl Screen {
         let ink = fast && !direct && self.ink_by_rule();
         let put_back = self.warm_covered(r);
         if !direct && !ink {
+            if !fast && pen_live && self.crisp_on() && self.crisp.takes_touches() {
+                // (the display lab's Ink: the stroke's frame went with a gray update, the core's one
+                // rect at its strongest mode: the last frame merged into a Ui that was pending at
+                // the lift, the toolbar's undo button on a page's first stroke. Its changes near the
+                // stroke's earlier frames are the pen's; the rest of the update is not.)
+                let near = rect_inflate(self.crisp.touch_box(), TAIL_REACH);
+                self.touch_changed(screen, r, near);
+            }
             self.stage(screen, r, fast);
             if !fast {
                 // (the display lab's Ink: the ink's grays as the rule shows them)
@@ -1738,9 +1799,17 @@ impl Screen {
             // the next whole gray picture (as on the core's own devices, which dither such frames
             // whole too).
             self.gray_stale = rect_union(self.gray_stale, r);
+            if pen_down && self.crisp_on() && self.crisp.takes_touches() {
+                // (the display lab's Ink: with the pen down it is the pen's, a shape snapped under
+                // it, whose region was an eighth of the panel or more: its changes are the pen's,
+                // judged with the stroke at its settle)
+                let whole = Rect { x: 0, y: 0, w: self.w, h: self.h };
+                self.touch_changed(screen, r, whole);
+            } else {
+                // (the core's picture moves under the crisp records: a pinch's, a pan's)
+                self.crisp_lose("a large fast frame");
+            }
             self.shadow.forget("a large fast frame");
-            // (the core's picture moves under the crisp records: a pinch's, a pan's)
-            self.crisp.lose();
             let (pw, ph, stride, invert, rot) = (self.w, self.h, screen.stride as isize, self.invert, self.rot);
             let (x0, y0, w) = (self.x as usize, self.y as usize, self.w as usize);
             let planes = self.planes.as_mut().unwrap();
@@ -1783,6 +1852,9 @@ impl Screen {
             let made = std::time::Instant::now();
             let touch = pen_live && self.crisp_on() && self.crisp.takes_touches();
             let (written, ruled) = self.ink_rows(screen, r, touch);
+            if touch {
+                self.crisp.touched_in(r);
+            }
             if put_back {
                 // (the keep-awake's two pixels were put back in the record: into the plane as such,
                 // whether or not the core's gray there changed)
@@ -3688,6 +3760,14 @@ pub(crate) mod tests {
     /// frames (what the core's settle refreshes).
     #[allow(clippy::too_many_arguments)]
     fn write(s: &mut Screen, c: &mut Canvas, tool: ToolKind, seed: u32, x0: f32, x1: f32, y: f32, ink: bool) -> Rect {
+        write_with(s, c, tool, seed, x0, x1, y, ink, None)
+    }
+
+    /// `write`, its last frame merged into a Ui update with `tail_with` (logical), which something
+    /// else (the toolbar) darkens to 40 at the same moment: the core's one rect at its strongest
+    /// mode, when a Ui was pending at the lift.
+    #[allow(clippy::too_many_arguments)]
+    fn write_with(s: &mut Screen, c: &mut Canvas, tool: ToolKind, seed: u32, x0: f32, x1: f32, y: f32, ink: bool, tail_with: Option<Rect>) -> Rect {
         let mut params = ToolParams::default();
         tool_params_default(tool, &mut params);
         let mut stroke = stroke_new(tool, &params, seed);
@@ -3719,7 +3799,19 @@ pub(crate) mod tests {
             }
             if (i % 2 == 1 || last) && !rect_is_empty(frame) {
                 let r = rect_intersect(frame, logical);
-                s.present(c, r, RefreshMode::Fast, false);
+                match tail_with.filter(|_| last) {
+                    Some(t) => {
+                        for ly in t.y..t.y + t.h {
+                            for lx in t.x..t.x + t.w {
+                                c.px[(ly * c.stride + lx) as usize] = 40;
+                            }
+                        }
+                        s.present(c, rect_union(r, t), RefreshMode::Ui, false);
+                    }
+                    None => {
+                        s.present(c, r, RefreshMode::Fast, false);
+                    }
+                }
                 all = rect_union(all, r);
                 frame = RECT_EMPTY;
             }
@@ -3729,14 +3821,15 @@ pub(crate) mod tests {
     }
 
     /// The record of the panel says what it was told, and the core's grays: at every panel pixel
-    /// the plane holds the 4-bit cut of `image` (no tone here), and `sent` is the core's gray.
+    /// the plane holds the 4-bit cut of `image` toned (the tone keeps a dot's black and white),
+    /// and `sent` is the core's gray.
     fn records_hold(s: &Screen, gray: *mut StandIn, c: &Canvas, what: &str) {
         let plane = plane_of(gray, s);
         let (lw, lh) = s.logical();
         for ly in 0..lh {
             for lx in 0..lw {
                 let p = panel_index(s, lx, ly);
-                assert_eq!(plane[p], s.shadow.image[p] >> 4, "{what}: the plane at {lx},{ly} is not what the record says it was told");
+                assert_eq!(plane[p], s.lut.get(s.shadow.image[p]) >> 4, "{what}: the plane at {lx},{ly} is not what the record says it was told");
                 assert_eq!(s.shadow.sent[p], gray_at(c, lx, ly), "{what}: the record's core gray at {lx},{ly}");
             }
         }
@@ -3761,11 +3854,18 @@ pub(crate) mod tests {
     }
 
     fn ink_scene(ink: Ink, rot: i32) -> InkScene {
+        ink_scene_with(Lab { ink, ..Lab::default() }, rot, false)
+    }
+
+    /// `ink_scene` with the display lab's other settings (its tone), and the screen inverted or not.
+    fn ink_scene_with(lab: Lab, rot: i32, invert: bool) -> InkScene {
         let (pw, ph) = (240, 180);
         let (mut s, gray, _fast, planes) = through_one_plane(pw, ph, 8, 4);
-        let path = share(&mut s, &format!("ink-{ink:?}-{rot}"));
+        let ink = lab.ink;
+        let path = share(&mut s, &format!("ink-{ink:?}-{rot}-{:?}-{invert}", lab.tone));
         s.set_rotation(rot);
-        s.set_lab(Lab { ink, ..Lab::default() });
+        s.set_lab(lab);
+        s.set_invert(invert);
         let (lw, lh) = s.logical();
         let logical = Rect { x: 0, y: 0, w: lw, h: lh };
         let paper = seyes(lw, lh);
@@ -3972,6 +4072,191 @@ pub(crate) mod tests {
                 assert_eq!(plane[(y * w + x) as usize], gray_at(&c, x, y) >> 4, "{x},{y}: ink off");
             }
         }
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn crisp_ink_is_toned_and_inverted_as_any_gray() {
+        for (tone, invert) in [(lab::Tone::Darker(2), false), (lab::Tone::Off, true), (lab::Tone::Darker(1), true)] {
+            let off = ink_scene_with(Lab { tone, ..Lab::default() }, 0, invert);
+            for ink in [Ink::Crisp, Ink::CrispExtrude, Ink::Binary] {
+                let got = ink_scene_with(Lab { tone, ink, ..Lab::default() }, 0, invert);
+                let (s, paper, c) = (&got.s, &got.paper, &got.written);
+                let (lw, lh) = s.logical();
+                let one = |x, y| Rect { x, y, w: 1, h: 1 };
+                let ballpoint = |lx: i32, ly: i32| {
+                    lx >= 0 && ly >= 0 && lx < lw && ly < lh && rect_contains_rect(got.word, one(lx, ly)) && gray_at(c, lx, ly) < gray_at(paper, lx, ly)
+                };
+                let mut differ = 0;
+                for ly in 0..lh {
+                    for lx in 0..lw {
+                        let p = panel_index(s, lx, ly);
+                        if ballpoint(lx, ly) {
+                            let beside = [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|(dx, dy)| {
+                                ballpoint(lx + dx, ly + dy) && crisp::curve(gray_at(paper, lx + dx, ly + dy), gray_at(c, lx + dx, ly + dy)) == 0
+                            });
+                            let want = by_the_rule(ink, gray_at(paper, lx, ly), gray_at(c, lx, ly), beside);
+                            let told = if invert { 255 - want } else { want };
+                            assert_eq!(got.settled[p], s.lut.get(told) >> 4, "{ink:?} {tone:?} invert {invert}: the ballpoint at {lx},{ly}");
+                            differ += (got.settled[p] != off.settled[p]) as i32;
+                        } else {
+                            assert_eq!(got.settled[p], off.settled[p], "{ink:?} {tone:?} invert {invert}: {lx},{ly} is no ballpoint ink");
+                        }
+                    }
+                }
+                assert!(differ > 100, "{ink:?} {tone:?} invert {invert}: {differ}");
+                drop(got.s);
+                let _ = std::fs::remove_file(&got.path);
+            }
+            drop(off.s);
+            let _ = std::fs::remove_file(&off.path);
+        }
+    }
+
+    #[test]
+    fn an_extruded_settle_the_drivers_queue_refused_goes_again_with_its_ring() {
+        let reference = ink_scene(Ink::CrispExtrude, 0);
+        let (pw, ph) = (240, 180);
+        let (mut s, gray, _fast, _planes) = through_one_plane(pw, ph, 8, 4);
+        let path = share(&mut s, "ink-owed");
+        s.set_lab(Lab { ink: Ink::CrispExtrude, ..Lab::default() });
+        let (lw, lh) = s.logical();
+        let mut c = seyes(lw, lh);
+        s.present(&c, Rect { x: 0, y: 0, w: lw, h: lh }, RefreshMode::Ui, false);
+        let word = write(&mut s, &mut c, TOOL_BALLPOINT, 7, 16.0, lw as f32 - 16.0, lh as f32 * 0.3, true);
+        assert_eq!(word, reference.word);
+        // the settle, refused for as long as a gray update waits: owed, with the ring around it
+        refuse_times(gray, 26);
+        s.present(&c, word, RefreshMode::Ui, false);
+        let owed = s.owed_gray;
+        assert_eq!(owed, rect_intersect(rect_inflate(word, 1), Rect { x: 0, y: 0, w: pw, h: ph }));
+        // what the session was given is staged over meanwhile (as the pen's updates may): the next
+        // round sends it again from the shared screen and the records
+        for y in owed.y..owed.y + owed.h {
+            for x in owed.x..owed.x + owed.w {
+                let i = (y * pw + x) as usize * 4;
+                s.rgba[i..i + 3].fill(128);
+            }
+        }
+        s.settle_owed();
+        assert_eq!(s.owed_gray, RECT_EMPTY);
+        let mut ring = 0;
+        for y in owed.y..owed.y + owed.h {
+            for x in owed.x..owed.x + owed.w {
+                let p = (y * pw + x) as usize;
+                assert_eq!(s.rgba[p * 4] >> 4, reference.settled[p], "{x},{y}: not the settle's picture");
+                ring += (!rect_overlaps(word, Rect { x, y, w: 1, h: 1 })) as i32;
+            }
+        }
+        assert!(ring > 0);
+        assert_eq!(plane_of(gray, &s), {
+            let mut want = plane_of(gray, &s);
+            for y in owed.y..owed.y + owed.h {
+                for x in owed.x..owed.x + owed.w {
+                    let p = (y * pw + x) as usize;
+                    want[p] = reference.settled[p];
+                }
+            }
+            want
+        });
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+        drop(reference.s);
+        let _ = std::fs::remove_file(&reference.path);
+    }
+
+    #[test]
+    fn a_strokes_last_frame_merged_into_a_ui_update_is_the_pens_and_the_toolbars_change_is_not() {
+        let (pw, ph) = (240, 180);
+        for ink in [Ink::Crisp, Ink::Binary] {
+            let (mut s, gray, _fast, _planes) = through_one_plane(pw, ph, 8, 4);
+            let path = share(&mut s, &format!("ink-tail-{ink:?}"));
+            s.set_lab(Lab { ink, ..Lab::default() });
+            let (lw, lh) = s.logical();
+            let paper = seyes(lw, lh);
+            let mut c = paper.clone();
+            s.present(&c, Rect { x: 0, y: 0, w: lw, h: lh }, RefreshMode::Ui, false);
+            // the toolbar's button, far from the stroke (more than TAIL_REACH), changes at the lift
+            let toolbar = Rect { x: 4, y: lh - 24, w: 20, h: 20 };
+            let word = write_with(&mut s, &mut c, TOOL_BALLPOINT, 7, 16.0, lw as f32 - 16.0, lh as f32 * 0.3, true, Some(toolbar));
+            assert!(!rect_overlaps(rect_inflate(word, TAIL_REACH), toolbar));
+            s.present(&c, word, RefreshMode::Ui, false);
+            let plane = plane_of(gray, &s);
+            let mut ink_px = 0;
+            for ly in 0..lh {
+                for lx in 0..lw {
+                    let p = panel_index(&s, lx, ly);
+                    let (base, v) = (gray_at(&paper, lx, ly), gray_at(&c, lx, ly));
+                    if rect_contains_rect(toolbar, Rect { x: lx, y: ly, w: 1, h: 1 }) {
+                        assert_eq!(plane[p], 40 >> 4, "{ink:?}: the toolbar at {lx},{ly} is the core's gray");
+                        assert_eq!(s.crisp.flags_at(p) & crisp::INK, 0, "{ink:?}: the toolbar is no ink");
+                    } else if v < base {
+                        // the stroke's every pixel, its last frame's too, by the rule
+                        assert_eq!(plane[p], by_the_rule(ink, base, v, false) >> 4, "{ink:?}: the stroke at {lx},{ly} (paper {base}, core {v})");
+                        ink_px += 1;
+                    }
+                }
+            }
+            assert!(ink_px > 300);
+            drop(s);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn a_shape_snapped_under_the_pen_in_a_large_fast_frame_is_the_pens() {
+        let (w, h) = (200, 140);
+        let (mut s, gray, _fast, _planes) = through_one_plane(w, h, 0, 0);
+        let path = share(&mut s, "ink-snap");
+        s.set_lab(Lab { ink: Ink::Crisp, ..Lab::default() });
+        let whole = Rect { x: 0, y: 0, w, h };
+        let paper = seyes(w, h);
+        let mut c = paper.clone();
+        s.present(&c, whole, RefreshMode::Ui, false);
+        // the pen down, the core redraws a region of an eighth of the panel or more as the shape
+        // snaps: one fast frame, written in one pass
+        s.set_pen_mode(true);
+        let mut params = ToolParams::default();
+        tool_params_default(TOOL_BALLPOINT, &mut params);
+        let mut stroke = stroke_new(TOOL_BALLPOINT, &params, 12);
+        stroke_mark_tip(&mut stroke);
+        let pts: Vec<PenSample> = (0..=80)
+            .map(|i| {
+                let mut p = PenSample { x: 20.0 + i as f32 * 2.0, y: 60.0 + 12.0 * (i as f32 / 9.0).sin(), pressure: 0.6, tilt_x: 30.0, tilt_y: 20.0, t_ms: 2 * i as u32 };
+                sample_as_stored(&mut p);
+                p
+            })
+            .collect();
+        for p in &pts {
+            stroke_append(&mut stroke, p, 300.0);
+        }
+        let mut brush = BrushState::default();
+        stroke_brush_begin(&mut brush, &stroke, 300.0, None, 0, 0, 0);
+        let mut region = RECT_EMPTY;
+        for p in &pts {
+            region = rect_union(region, brush_add(&mut brush, &mut c, p));
+        }
+        let region = rect_intersect(rect_inflate(region, 4), whole);
+        assert!(region.w as i64 * region.h as i64 * DIRECT_FROM >= (w * h) as i64, "a large frame: {region:?}");
+        s.present(&c, region, RefreshMode::Fast, false);
+        assert!(s.crisp.takes_touches(), "the pen's: the records are kept");
+        s.set_pen_mode(false);
+        s.present(&c, region, RefreshMode::Ui, false);
+        let plane = plane_of(gray, &s);
+        let mut black = 0;
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                if gray_at(&c, x, y) < gray_at(&paper, x, y) {
+                    assert_eq!(plane[i], crisp::curve(gray_at(&paper, x, y), gray_at(&c, x, y)) >> 4, "{x},{y}");
+                    black += (plane[i] == 0) as i32;
+                } else {
+                    assert_eq!(plane[i], gray_at(&c, x, y) >> 4, "{x},{y}: not the shape's ink");
+                }
+            }
+        }
+        assert!(black > 100, "{black}");
         drop(s);
         let _ = std::fs::remove_file(&path);
     }
