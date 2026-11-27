@@ -9,6 +9,10 @@
 //! it all the same. The shell calls the firmware at once on the word. penstats.rs writes the owner's
 //! pen pressure, lean and settle times into the log at his pauses.
 //!
+//! The core's settle after writing with Ink edges at Solid asks what of its rect the panel shows
+//! at another level than its screen holds (display_settle_area): screen.rs answers from its record
+//! of what it told the panel, in strips with the pens read between them (`settle_with`).
+//!
 //! lab.rs holds the display lab's settings (the shell's "Grimoire Lab" screen): how live ink goes
 //! and its flags, whether a clean is a region update of the driver's or the firmware's flash
 //! (`clean_due`), and a tone on the grays. How the pens' strokes are drawn (Smooth or Solid) is the
@@ -377,6 +381,49 @@ fn pump() {
     beat(true);
 }
 
+/// The core's display_settle_area (its settle after writing with Ink edges at Solid): the part of r
+/// the panel shows at another level than the screen holds, by the record of what it was told
+/// (screen.rs, the settle), or r whole. The record is scanned in strips of SETTLE_STRIP_ROWS rows,
+/// each under a hold of the State of its own, and `pump` (the core's work_pump, which calls `pump`
+/// above: the shell's pipe is read) runs between them and once before an empty answer, never inside
+/// one (display.rs, settle_area_strips): a scan of most of the screen after a long burst does not
+/// starve the pens. What the pump read of the panel is passed on first at every hold (`panel_news`):
+/// a cover, a pause or the Lab's tone read in the middle of the scan forgets the record, the stamp
+/// moves, and the answer is r whole. A quiet answer goes into the pen's summary as the settle's
+/// present would have (penstats.rs: the settle time).
+fn settle_with(screen: &Canvas, r: Rect, pump: impl FnMut()) -> Rect {
+    let begun = with(|s| {
+        panel_news(s);
+        let begun = if s.pens.away { Err(SettleWhole::NoFrame) } else { s.screen.settle_begin(screen, r) };
+        begun.map_err(|why| s.screen.settle_whole(why)).ok()
+    });
+    let Some(scan) = begun else { return r };
+    let mut out_of_range = false;
+    let found = settle_area_strips(
+        scan.c,
+        |y0, y1| {
+            with(|s| {
+                panel_news(s);
+                if s.screen.settle_stamp() != scan.stamp {
+                    return None;
+                }
+                let found = s.screen.settle_strip(screen, &scan, y0, y1);
+                out_of_range = found.is_none();
+                found
+            })
+        },
+        pump,
+    );
+    with(|s| {
+        panel_news(s);
+        let d = s.screen.settle_end(screen, &scan, found, r, out_of_range);
+        if rect_is_empty(d) {
+            s.pens.stats.presented(r, false, now_ms());
+        }
+        d
+    })
+}
+
 /// The tablet. A unit type: its state is the main thread's (`configure`).
 pub struct Tablet;
 
@@ -487,6 +534,11 @@ impl Platform for Tablet {
     }
     fn display_fast_busy(&self) -> bool {
         with(|s| !s.pens.away && s.screen.fast_busy())
+    }
+    // The settle after writing with Ink edges at Solid asks what of r differs from what the panel
+    // shows: answered from the record of what it was told (`settle_with`).
+    fn display_settle_area(&self, screen: &Canvas, r: Rect) -> Rect {
+        settle_with(screen, r, work_pump)
     }
     fn display_close(&self) {
         with(|s| s.screen.close());
@@ -1125,5 +1177,91 @@ mod tests {
             assert_eq!(with(|s| s.screen.lab()), lab::Lab::default(), "{given:?}");
         }
         OUT_FD.store(-1, Relaxed);
+    }
+
+    // ---- the settle (the core's display_settle_area: settle_with, screen.rs) ----
+
+    /// The thread's State as a settle finds it: a screen on one plane, 64 x 240 at (0, 0), with its
+    /// shared screen (named `name`) and a page of one gray drawn whole (the record holds), and pens
+    /// reading a pipe. (The page, the pipe's write end, its read end, the shared screen's path.)
+    fn settling(name: &str) -> (Canvas, i32, i32, std::path::PathBuf) {
+        use screen::tests::{plain, share, through_one_plane};
+        let (r, w) = pipe();
+        let (mut screen, ..) = through_one_plane(64, 240, 0, 0);
+        let path = share(&mut screen, name);
+        let page = plain(64, 240, 230);
+        screen.present(&page, Rect { x: 0, y: 0, w: 64, h: 240 }, RefreshMode::Ui, false);
+        assert!(screen.picture_known());
+        let mut pens = pens::Pens::default();
+        (pens.fd, pens.w, pens.h) = (r, 100.0, 100.0);
+        assert_eq!(pens.open(), 0);
+        with(|s| {
+            s.screen = screen;
+            s.pens = pens;
+        });
+        (page, w, r, path)
+    }
+
+    /// The thread's State as it was before `settling`.
+    fn settled(w: i32, r: i32, path: std::path::PathBuf) {
+        with(|s| {
+            s.screen = screen::Screen::default();
+            s.pens = pens::Pens::default();
+        });
+        close(r);
+        close(w);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_settle_pumps_between_its_strips_outside_its_holds() {
+        let (mut page, w, r, path) = settling("settle-pumps");
+        let rect = Rect { x: 0, y: 20, w: 64, h: 200 };
+        let free = |pumps: &mut u32| {
+            *pumps += 1;
+            STATE.with(|s| assert!(s.try_borrow_mut().is_ok(), "the pump ran inside a hold of the State"));
+        };
+        // nothing differs: after each of the three full strips, and once more before the empty answer
+        let mut pumps = 0;
+        assert_eq!(settle_with(&page, rect, || free(&mut pumps)), RECT_EMPTY);
+        assert_eq!(pumps, 4);
+        // a pixel in the last strip differs: the three, and no wait follows
+        page.px[(210 * page.stride + 30) as usize] = 0;
+        let mut pumps = 0;
+        assert_eq!(settle_with(&page, rect, || free(&mut pumps)), Rect { x: 27, y: 207, w: 7, h: 7 });
+        assert_eq!(pumps, 3);
+        assert_eq!(with(|s| (s.screen.settles().quiet, s.screen.settles().part)), (1, 1));
+        settled(w, r, path);
+    }
+
+    #[test]
+    fn news_read_in_the_middle_of_a_settle_answers_it_whole() {
+        // (the work pump beats: the statics' turn)
+        let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (page, w, r, path) = settling("settle-news");
+        let rect = Rect { x: 0, y: 20, w: 64, h: 200 };
+        let whole_of = |why: SettleWhole| with(|s| s.screen.settles().whole[why as usize]);
+        // the system's window over the app, read by the pump after the first strip: the next hold
+        // forgets the record, the stamp moves, and the answer is the rect whole
+        let mut first = true;
+        let d = settle_with(&page, rect, || {
+            if std::mem::take(&mut first) {
+                send(w, &[wire::Record::Life(wire::LIFE_COVERED)]);
+            }
+            pump();
+        });
+        assert_eq!((d, whole_of(SettleWhole::Changed)), (rect, 1));
+        assert!(with(|s| s.pens.covered && !s.screen.picture_known()));
+        // while it is there, no frame is known
+        assert_eq!((settle_with(&page, rect, pump), whole_of(SettleWhole::NoFrame)), (rect, 1));
+        // gone, and the whole picture again: quiet
+        send(w, &[wire::Record::Life(wire::LIFE_EXPOSED)]);
+        pump();
+        with(|s| {
+            panel_news(s);
+            s.screen.present(&page, Rect { x: 0, y: 0, w: 64, h: 240 }, RefreshMode::Ui, false);
+        });
+        assert_eq!(settle_with(&page, rect, pump), RECT_EMPTY);
+        settled(w, r, path);
     }
 }

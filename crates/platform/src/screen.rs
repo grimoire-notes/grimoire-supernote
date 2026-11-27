@@ -123,6 +123,24 @@
 //! next one (`owed_pen`): never the gray way and never alone, for that would put a gray update
 //! into a stroke still being drawn.
 //!
+//! The settle (0.33). With Ink edges at Solid the core's settle after writing asks which part of
+//! its rect the panel shows at another level than its screen holds now (its display_settle_area:
+//! lib.rs, `settle_with`), and refreshes only that in grays, or nothing. The record answers it
+//! (`settle_strip`): each pixel's level as a gray update would stage it now, inverted and toned,
+//! against the level the record says the panel shows (`lut(image) >> 4`), lighter pixels as well
+//! as darker, padded by the core's margin; with what the driver's queue still owes (an update
+//! written into the plane and the record before the driver said no). A solid stroke drawn by the
+//! rule is on the panel as the screen has it, so its settle sends nothing, and a long burst's
+//! settle sends the part that differs, not half the panel and its flash. The answer is the whole
+//! rect wherever the record may not be what the panel shows: no record kept, no shared screen,
+//! the record not known (the start, a turn, inversion, a sleep or a wake, the system's drawing, a
+//! large fast frame, a tone change), a refusal since a settle last found it known (said apart, as
+//! "a refresh failed"), or anything the scan reads changed between two of its strips
+//! (`SettleStamp`). The pixels it found the same go into the shared screen as the screen holds
+//! them (`settle_adopt`), and a quiet answer ends the pen mode's tail. The counts go into the log
+//! at most every 30 s after a gray update, at a sleep and at the end, with the Ink edges in force
+//! (as the display lab's line has them).
+//!
 //! Without the driver (an unknown layout, a firmware that refuses): the shell draws. Either way
 //! each present copies its rect into the screen both processes share (except while the panel is
 //! away: note 8), because the shell repaints from it when the system redraws around something of
@@ -177,15 +195,32 @@ struct Shadow {
     lost_to: &'static str,
     whole_since: u32,
     told: u32,
+    /// how many updates the driver refused, or that were let go unsent, since the display opened:
+    /// the settle tells "a refresh failed" from "no frame known" by it (`Screen::settle_begin`)
+    refusals: u32,
+    /// bumped at every write of the record and every change of `known`: the settle's stamp
+    /// (`SettleStamp`) sees by it that the record moved between two of its strips
+    epoch: u32,
 }
 
 impl Shadow {
+    /// The record was written (or what it is worth changed): the settle's stamp moves.
+    fn wrote(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+    }
     /// The panel may show something other than the record now (`why`, for the log).
     fn forget(&mut self, why: &'static str) {
+        self.wrote();
         if self.known {
             self.known = false;
             self.lost_to = why;
         }
+    }
+    /// As `forget`, for an update the driver refused or that was let go unsent: until a whole gray
+    /// picture the settle says "a refresh failed" (the core's SettleWhole::RefreshFailed).
+    fn forget_refused(&mut self, why: &'static str) {
+        self.refusals = self.refusals.wrapping_add(1);
+        self.forget(why);
     }
     /// A whole gray picture went out: the record holds for the whole panel. Written down when pen
     /// updates were dithered whole for want of it (the first few times), since a judgment of the
@@ -193,6 +228,7 @@ impl Shadow {
     /// ink1 any touch of the side strip was, a resting hand's too: "lost to the system's drawing",
     /// with thousands of pen updates dithered whole, dozens of times a run.)
     fn learn(&mut self) {
+        self.wrote();
         if !self.known && self.whole_since > 0 && self.told < SHADOW_TOLD {
             self.told += 1;
             qlog_str(&format!(
@@ -223,6 +259,44 @@ const KEPT: u8 = 1;
 /// How many of the pen's updates by the core's rule are written down with what they took, to hold
 /// against the fast session's way they replace.
 const PEN_TIMED: u32 = 20;
+
+/// The settle's counts go into the log at most this often (ms), after a gray update, as the core's
+/// own devices write theirs beside their refresh counts (display_fbink.rs, send_refresh).
+const SETTLES_TOLD_EVERY_MS: u32 = 30_000;
+/// How many times the log hears of a settle that met an update the driver's queue had not taken.
+const SETTLE_OWED_TOLD: u32 = 10;
+
+/// What the settle's scan reads of the screen's state (`Screen::settle_stamp`), taken as it begins
+/// and compared again at every strip and at its end, each under a hold of its own with the pump
+/// between them (lib.rs, `settle_with`). The pump only reads the shell's pipe, and the news it
+/// reads reaches the screen at the next hold (lib.rs, `panel_news`), where a forget moves `epoch`;
+/// were anything here to differ all the same, the rows scanned before were another record's, and
+/// the answer is the whole rect.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SettleStamp {
+    open: bool,
+    driver: bool,
+    shared: bool,
+    rot: i32,
+    invert: bool,
+    tone: lab::Tone,
+    panel: (i32, i32),
+    image: usize,
+    known: bool,
+    epoch: u32,
+    owed_gray: Rect,
+    owed_fast: Rect,
+    owed_pen: bool,
+}
+
+/// A settle's scan as `Screen::settle_begin` sets it up: the rect it scans (the core's r on the
+/// logical screen), the state it reads, and each gray's level as a gray update would stage it now
+/// (the tone's: `lut(v) >> 4`).
+pub(crate) struct SettleScan {
+    pub(crate) c: Rect,
+    pub(crate) stamp: SettleStamp,
+    lvl: [u8; 256],
+}
 
 /// Where the core's own devices put logical (lx, ly) on a pw x ph panel turned `rot` quarters
 /// (display_fbink.rs, to_fb).
@@ -377,6 +451,16 @@ pub(crate) struct Screen {
     /// the core's pen mode was on until just now: the next present is still the stroke's (the core
     /// flushes a stroke's last frame after the lift that turns the pen mode off)
     pen_tail: bool,
+    /// what the settles answered (quiet, part, whole by reason), and when their line was last
+    /// written (now_ms, 0 for never): `settles_told`
+    settles: SettleCounts,
+    settles_told_at: u32,
+    /// `Shadow::refusals` when a settle last found the record known (the core's g_settle_fail)
+    settle_refusals: u32,
+    /// how many times the log heard of a settle that met an update still owed
+    settle_owed_told: u32,
+    /// the core's Ink edges as the display lab's last line named it (`lab_said`)
+    lab_ink: Option<InkEdges>,
 }
 
 /// What became of a region clean (`region_clean`).
@@ -654,6 +738,7 @@ impl Screen {
 
     pub(crate) fn close(&mut self) {
         self.strokes_told();
+        self.settles_told();
         self.gray = None;
         self.fast = None;
         self.planes = None;
@@ -780,6 +865,7 @@ impl Screen {
     pub(crate) fn slept(&mut self) {
         self.waking.end();
         self.strokes_told();
+        self.settles_told();
         // (the whole picture is drawn again at the wake, the keep-awake's two pixels with it, and
         // whatever fast damage is owed: the planes are the system's meanwhile)
         self.warm_flipped = None;
@@ -988,8 +1074,13 @@ impl Screen {
         if !flip && stood.is_none() {
             return;
         }
-        self.warm_dots(flip);
         let (x, y) = (self.w - 2, self.h - 1);
+        // (the two pixels as the session's picture and the record have them now, either way: put
+        // back as they were when nothing goes out)
+        let p = (y * self.w + x) as usize;
+        let staged: [u8; 8] = self.rgba[p * 4..p * 4 + 8].try_into().unwrap();
+        let told: Option<[u8; 2]> = self.shadow.image.get(p..p + 2).map(|b| [b[0], b[1]]);
+        self.warm_dots(flip);
         self.gray_stale = rect_union(self.gray_stale, Rect { x, y, w: 2, h: 1 });
         let sent = self.fast.as_mut().unwrap().present(&self.rgba, x, y, x + 2, y + 1, true);
         match sent {
@@ -1001,18 +1092,24 @@ impl Screen {
             Err(e) => {
                 self.warm_refused = true;
                 qlog_str(&format!("display: the keep-awake update was refused ({e}); none will be sent"));
+                // (as after any refusal: the settle answers whole until a whole gray picture)
+                self.shadow.forget_refused("a refusal");
             }
         }
-        // Nothing went out: the panel has what it had.
-        if flip {
-            self.warm_dots(false);
-            // (the session wrote the flip into the plane before the driver said no, and the pen's
-            // updates by the core's rule write only the pixels whose gray changed: left there, the
-            // next one over the corner would send the flip the record says is not there)
-            self.warm_plane_back();
-        } else {
-            self.warm_flipped = stood;
+        // Nothing went out, a flip or a put-back: the panel has what it had, and so do the session's
+        // picture, the record and the plane, byte for byte. (The session wrote the two pixels into
+        // the plane before the driver said no, and the pen's updates by the core's rule write only
+        // the pixels whose gray changed: left there, the next one over the corner would send what
+        // the record says is not there. And the record's own bytes, not the dots they would be: a
+        // gray there that the record took for a dot is one the settle would call quiet where a solid
+        // stroke meets the corner, with the gray still on the panel.)
+        self.warm_flipped = stood;
+        self.rgba[p * 4..p * 4 + 8].copy_from_slice(&staged);
+        if let Some(told) = told {
+            self.shadow.image[p..p + 2].copy_from_slice(&told);
+            self.shadow.wrote();
         }
+        self.warm_plane_back();
     }
     /// The keep-awake's two pixels in the session's picture: flipped, or as they are (put back,
     /// when they stood flipped).
@@ -1034,6 +1131,7 @@ impl Screen {
             self.rgba[at + 3] = 255;
             if let Some(told) = self.shadow.image.get_mut(p) {
                 *told = shown;
+                self.shadow.wrote();
             }
         }
         self.warm_flipped = if flip { Some(own) } else { None };
@@ -1048,7 +1146,8 @@ impl Screen {
         false
     }
     /// Where the pen's updates go by the core's rule: the keep-awake's two pixels into the plane as
-    /// the record has them, both of them, so that the plane stays what the record says.
+    /// the record has them, both of them, so that the plane stays what the record says: toned, as a
+    /// gray update stages a gray (the tone keeps a dot's black and white).
     fn warm_plane_back(&mut self) {
         if !self.ink_by_rule() {
             return;
@@ -1060,7 +1159,7 @@ impl Screen {
         let plane = planes.plane(index);
         let at = (ph - 1 + y0) * pstride + pw - 2 + x0;
         for i in 0..2 {
-            plane[at + i] = self.shadow.image[p + i] >> 4;
+            plane[at + i] = self.lut.get(self.shadow.image[p + i]) >> 4;
         }
     }
 
@@ -1076,12 +1175,14 @@ impl Screen {
 
     /// The display lab's settings (lab.rs), in force from the next update: at the start, and at
     /// every resume, before the core's redraw of the whole picture. The log has them at the first
-    /// and at every change. Nothing the panel shows is forgotten for it: the record keeps the
-    /// core's grays whatever the tone, and holds for dots and grays alike.
+    /// and at every change (`lab_said`). The record keeps the core's grays whatever the tone, and
+    /// holds for dots and grays alike; but the panel shows the grays in the tone they were staged
+    /// in, so a change of the tone forgets what it shows (the settle compares toned levels).
     pub(crate) fn set_lab(&mut self, lab: Lab) {
         let changed = lab != self.lab;
         if lab.tone != self.lab.tone {
             self.lut = Lut::of(lab.tone);
+            self.shadow.forget("a tone change");
         }
         if lab.live != self.lab.live {
             // (the next pen updates are timed in the log again, the new way's)
@@ -1089,9 +1190,22 @@ impl Screen {
         }
         self.lab = lab;
         if changed || !self.lab_told {
-            self.lab_told = true;
-            qlog_str(&lab.line());
+            self.lab_said();
         }
+    }
+    /// The display lab's line into the log, with the core's Ink edges in force (brush.rs: Smooth,
+    /// or Solid, whose settle asks the panel's record), so that the log of any check says which
+    /// was. Said again at a gray update when the setting is not the one the last line named
+    /// (`present`): the core sets it after the display opens (app_init, from settings.ini), and at
+    /// Settings > Pen > Ink edges.
+    fn lab_said(&mut self) {
+        let ink = ink_edges();
+        self.lab_told = true;
+        self.lab_ink = Some(ink);
+        qlog_str(&self.lab_line(ink));
+    }
+    fn lab_line(&self, ink: InkEdges) -> String {
+        format!("{}; ink edges {} (the core's Settings > Pen)", self.lab.line(), ink.name())
     }
     pub(crate) fn lab(&self) -> Lab {
         self.lab
@@ -1175,6 +1289,9 @@ impl Screen {
                     }
                 }
             }
+            if kept {
+                self.shadow.wrote();
+            }
             staged = true;
         }
         let began = std::time::Instant::now();
@@ -1208,12 +1325,12 @@ impl Screen {
                 // (the plane holds the staged grays and the panel what it showed before: the pen's
                 // updates by the core's rule would move pixels toward a picture the panel does not
                 // show, so they are dithered whole until a whole gray picture, as after a refusal)
-                self.shadow.forget("a region clean the driver's queue did not take");
+                self.shadow.forget_refused("a region clean the driver's queue did not take");
                 told(format!("the driver's queue stayed full for {ms} ms; the area waits for the next clean"));
                 Cleaned::Busy
             }
             Err(e) => {
-                self.shadow.forget("a refusal");
+                self.shadow.forget_refused("a refusal");
                 told(format!("refused ({e})"));
                 Cleaned::Refused
             }
@@ -1266,6 +1383,9 @@ impl Screen {
                     sent[to + i] = core;
                 }
             }
+        }
+        if kept {
+            self.shadow.wrote();
         }
     }
 
@@ -1355,6 +1475,7 @@ impl Screen {
                 }
             }
         }
+        self.shadow.wrote();
         (written, ruled)
     }
 
@@ -1376,7 +1497,10 @@ impl Screen {
         }
         let w = self.w as usize;
         let Some(shared) = self.shared.as_mut() else {
+            // (let go: there is nothing to send it from. The record holds the staged picture and the
+            // panel what it showed before, so it is not trusted, as after a refusal)
             self.owed_gray = RECT_EMPTY;
+            self.shadow.forget_refused("a gray update the driver's queue did not take, with no shared screen to send it again from");
             return;
         };
         let ink = shared.bytes();
@@ -1398,6 +1522,9 @@ impl Screen {
                 }
             }
         }
+        if kept {
+            self.shadow.wrote();
+        }
         if let Some(gray) = self.gray.as_mut() {
             let sent = gray.present(&self.rgba, r.x, r.y, r.x + r.w, r.y + r.h, true);
             if !matches!(sent, Ok(Presented::Busy)) {
@@ -1409,7 +1536,7 @@ impl Screen {
                         self.shadow.learn();
                     }
                 } else {
-                    self.shadow.forget("a refusal");
+                    self.shadow.forget_refused("a refusal");
                 }
             }
         }
@@ -1463,6 +1590,8 @@ impl Screen {
                 if self.failed <= 5 || self.failed.is_multiple_of(100) {
                     qlog_str(&format!("display: a large fast frame of {}x{} asked for again was refused ({e}), #{}", r.w, r.h, self.failed));
                 }
+                // (the record was let go with the frame already; a refusal all the same, for the settle)
+                self.shadow.forget_refused("a refusal");
                 self.owed_direct_to_gray();
             }
         }
@@ -1493,6 +1622,9 @@ impl Screen {
                     self.shadow.sent[i] = if invert { 255 - v } else { v };
                 }
             }
+            if kept {
+                self.shadow.wrote();
+            }
         }
         self.warm_flipped = None;
         let whole = Rect { x: 0, y: 0, w: self.w, h: self.h };
@@ -1520,7 +1652,7 @@ impl Screen {
                 true
             }
             _ => {
-                self.shadow.forget("a refusal");
+                self.shadow.forget_refused("a refusal");
                 false
             }
         }
@@ -1712,6 +1844,15 @@ impl Screen {
             };
             self.turn_told(kind, forced_whole, outcome);
         }
+        if !fast {
+            // (the log's notes that wait for a gray update: never in the middle of a stroke)
+            if self.lab_told && self.lab_ink != Some(ink_edges()) {
+                self.lab_said();
+            }
+            if self.settles_told_at == 0 || now_ms().wrapping_sub(self.settles_told_at) >= SETTLES_TOLD_EVERY_MS {
+                self.settles_told();
+            }
+        }
         // Every gray update that reached the driver is part of the next region clean's area (a Full
         // or a Clean the panel had already too: it still gets its clean).
         if !fast && result.is_ok() {
@@ -1784,7 +1925,7 @@ impl Screen {
                     qlog_str(&format!("display: update of {}x{} at ({},{}) refused ({e}), #{}", r.w, r.h, r.x, r.y, self.failed));
                 }
                 // (as on the core's own devices: after a refusal what the panel shows is not known)
-                self.shadow.forget("a refusal");
+                self.shadow.forget_refused("a refusal");
                 if fast {
                     // The fast mode takes only black and white, which staging made of the rect: a refusal
                     // is the driver's. Show it the gray way so the ink is not lost. (The record follows
@@ -1812,6 +1953,180 @@ impl Screen {
         } else {
             Word::None
         }
+    }
+
+    // ---- the settle (the core's display_settle_area: lib.rs, settle_with) ----
+
+    /// What the settle's scan reads of the state, now (`SettleStamp`).
+    pub(crate) fn settle_stamp(&self) -> SettleStamp {
+        SettleStamp {
+            open: self.open,
+            driver: self.driver(),
+            shared: self.shared.is_some(),
+            rot: self.rot,
+            invert: self.invert,
+            tone: self.lab.tone,
+            panel: (self.w, self.h),
+            image: self.shadow.image.len(),
+            known: self.shadow.known,
+            epoch: self.shadow.epoch,
+            owed_gray: self.owed_gray,
+            owed_fast: self.owed_fast,
+            owed_pen: self.owed_pen,
+        }
+    }
+
+    /// The settle's first look, under the first hold: the logical rect to scan, the stamp, and each
+    /// gray's toned level; or why the answer is r whole. Not this panel's to answer (no record of
+    /// it): no driver, a firmware where the pen's plane is not the gray kind's (the record is not
+    /// kept), no shared screen (an owed gray update would have nothing to go again from), a screen
+    /// not the logical size. The record not known (the start, a turn, inversion, a sleep or a wake,
+    /// the system's drawing, a large fast frame, a tone change): a refresh failed, when the driver
+    /// refused one (or one was let go) since a settle last found it known, as the core's own
+    /// devices tell them apart (display_fbink.rs); else no frame known.
+    pub(crate) fn settle_begin(&mut self, screen: &Canvas, r: Rect) -> Result<SettleScan, SettleWhole> {
+        let (lw, lh) = self.logical();
+        if !self.driver() || !self.ink_by_rule() || self.shared.is_none() || screen.w != lw || screen.h != lh || screen.px.len() < screen.stride as usize * screen.h as usize {
+            return Err(SettleWhole::NoRecord);
+        }
+        if !self.shadow.known {
+            return Err(if self.shadow.refusals != self.settle_refusals { SettleWhole::RefreshFailed } else { SettleWhole::NoFrame });
+        }
+        self.settle_refusals = self.shadow.refusals;
+        Ok(SettleScan { c: rect_intersect(r, Rect { x: 0, y: 0, w: lw, h: lh }), stamp: self.settle_stamp(), lvl: self.settle_levels() })
+    }
+    /// Each gray's level as a gray update would stage it now: toned, cut to the panel's 16.
+    fn settle_levels(&self) -> [u8; 256] {
+        std::array::from_fn(|v| self.lut.get(v as u8) >> 4)
+    }
+    /// What the settles answered so far (the platform's tests).
+    #[cfg(test)]
+    pub(crate) fn settles(&self) -> SettleCounts {
+        self.settles
+    }
+
+    /// Logical rows y0..y1 of the scan's rect: each pixel's level as a gray update would stage it
+    /// now (inverted, toned: `stage`) against the level the panel shows by the record (the plane
+    /// holds `lut(image) >> 4`, and the panel the plane: `records_hold`), lighter pixels as well as
+    /// darker ones. The box of the pixels that differ (RECT_EMPTY for none), or None when a row's
+    /// pixels are not all in the record. Along a logical row the record moves by a constant step,
+    /// as in `ink_rows`. With no tone this is the core's settle_strip_by_bytes over the record.
+    pub(crate) fn settle_strip(&self, screen: &Canvas, scan: &SettleScan, y0: i32, y1: i32) -> Option<Rect> {
+        let c = scan.c;
+        let (pw, ph, rot, image, lvl) = (self.w, self.h, self.rot, &self.shadow.image, &scan.lvl);
+        let flip = if self.invert { 255u8 } else { 0 };
+        let mut found = RECT_EMPTY;
+        if c.w <= 0 {
+            return Some(found);
+        }
+        for y in y0..y1 {
+            let (fx0, fy0) = to_fb(rot, pw, ph, c.x, y);
+            let (fx1, fy1) = to_fb(rot, pw, ph, c.x + 1, y);
+            let at = fy0 as isize * pw as isize + fx0 as isize;
+            let step = (fy1 - fy0) as isize * pw as isize + (fx1 - fx0) as isize;
+            let last = at + step * (c.w - 1) as isize;
+            if at < 0 || last < 0 || at.max(last) as usize >= image.len() {
+                return None;
+            }
+            let row = &screen.px[(y * screen.stride + c.x) as usize..][..c.w as usize];
+            let (mut a, mut b) = (usize::MAX, 0usize);
+            let mut p = at;
+            for (i, &v) in row.iter().enumerate() {
+                if lvl[(v ^ flip) as usize] != lvl[image[p as usize] as usize] {
+                    a = a.min(i);
+                    b = i;
+                }
+                p += step;
+            }
+            if a != usize::MAX {
+                found = rect_union(found, Rect { x: c.x + a as i32, y, w: (b - a + 1) as i32, h: 1 });
+            }
+        }
+        Some(found)
+    }
+
+    /// The settle's answer, under its last hold: r whole when the scan could not answer (a row out
+    /// of the record) or the state it read moved since it began; else what it found (padded and
+    /// clipped: display.rs settle_area_strips) with what the record has that the panel may not yet:
+    /// an update the driver's queue refused, written into the plane and the record before it said
+    /// no and owed since (a gray one, or the pen's, which goes with the next fast update). The
+    /// pixels of the rect outside the answer go into the shared screen as the screen holds them
+    /// (`settle_adopt`). An empty answer is the end of the pen mode's tail (the core's pen_leave:
+    /// the driver here has no pen mode to leave, and no present follows to take the tail). Counted.
+    pub(crate) fn settle_end(&mut self, screen: &Canvas, scan: &SettleScan, found: Option<Rect>, r: Rect, out_of_range: bool) -> Rect {
+        let Some(found) = found.filter(|_| self.settle_stamp() == scan.stamp) else {
+            self.settle_whole(if out_of_range { SettleWhole::RowRange } else { SettleWhole::Changed });
+            return r;
+        };
+        let c = scan.c;
+        let mut owed = self.owed_gray;
+        if self.owed_pen {
+            owed = rect_union(owed, self.owed_fast);
+        }
+        let owed = if rect_is_empty(owed) { RECT_EMPTY } else { rect_intersect(self.to_logical(owed), c) };
+        if !rect_is_empty(owed) && self.settle_owed_told < SETTLE_OWED_TOLD {
+            self.settle_owed_told += 1;
+            qlog_str(&format!("display: a settle met an update the driver's queue had not taken ({}x{}): sent with its answer", owed.w, owed.h));
+        }
+        let d = rect_union(found, owed);
+        self.settle_adopt(screen, c, d);
+        if rect_is_empty(d) {
+            self.pen_tail = false;
+            settle_count_quiet(&mut self.settles);
+        } else {
+            settle_count_part(&mut self.settles);
+        }
+        d
+    }
+
+    /// The pixels of c (logical) outside d into the shared screen as `stage` writes them (ink, 255
+    /// black). The panel shows them at the level the screen holds, so no update sends them; but the
+    /// core's compose before its settle may have changed them within a level, and the shared screen
+    /// is what `repaint`, a region clean and an owed gray update send again: left as the last
+    /// update had them, those would put the older value back on the panel.
+    fn settle_adopt(&mut self, screen: &Canvas, c: Rect, d: Rect) {
+        let (pw, ph, rot) = (self.w, self.h, self.rot);
+        let flip = if self.invert { 255u8 } else { 0 };
+        let Some(shared) = self.shared.as_mut() else { return };
+        let ink = shared.bytes();
+        for y in c.y..c.y + c.h {
+            let (fx0, fy0) = to_fb(rot, pw, ph, c.x, y);
+            let (fx1, fy1) = to_fb(rot, pw, ph, c.x + 1, y);
+            let mut p = fy0 as isize * pw as isize + fx0 as isize;
+            let step = (fy1 - fy0) as isize * pw as isize + (fx1 - fx0) as isize;
+            // (the answer's columns on this row, in the row's pixels: the core sends those)
+            let (skip_from, skip_to) = if y >= d.y && y < d.y + d.h { (d.x - c.x, d.x + d.w - c.x) } else { (0, 0) };
+            let row = &screen.px[(y * screen.stride + c.x) as usize..][..c.w.max(0) as usize];
+            for (i, &v) in row.iter().enumerate() {
+                let i = i as i32;
+                if i < skip_from || i >= skip_to {
+                    ink[p as usize] = 255 - (v ^ flip);
+                }
+                p += step;
+            }
+        }
+    }
+
+    /// The settle answered its rect whole: counted, and the log says the first time a reason
+    /// occurs (as the core's own devices do: display_fbink.rs, settle_whole).
+    pub(crate) fn settle_whole(&mut self, why: SettleWhole) {
+        if settle_count_whole(&mut self.settles, why) {
+            qlog_str(&format!("display: settle answered all of it: {}", K_SETTLE_WHOLE[why as usize]));
+        }
+    }
+
+    /// The settles' counts as the log's line (the core's settle_counts_line), with the Ink edges in
+    /// force; None when no count rose since the last.
+    fn settles_line(&mut self) -> Option<String> {
+        settle_counts_line(&mut self.settles).map(|line| format!("{line}; ink edges {}", ink_edges().name()))
+    }
+    /// The settles' line into the log, when a count rose: after a gray update every
+    /// SETTLES_TOLD_EVERY_MS (`present`), at a sleep and at the end.
+    fn settles_told(&mut self) {
+        if let Some(line) = self.settles_line() {
+            qlog_str(&line);
+        }
+        self.settles_told_at = now_ms() | 1;
     }
 }
 
@@ -3672,6 +3987,14 @@ pub(crate) mod tests {
         );
     }
 
+    /// `shows` without the record's core grays: the plane holds what the record says the panel was
+    /// told (toned), and the panel shows the plane.
+    fn told_shows(s: &Screen, gray: *mut StandIn, what: &str) {
+        let (panel, plane) = (panel_of(gray, s), plane_of(gray, s));
+        let bad: Vec<usize> = (0..panel.len()).filter(|&i| plane[i] != s.lut.get(s.shadow.image[i]) >> 4 || panel[i] != plane[i]).collect();
+        assert!(bad.is_empty(), "{what}: {} pixels, the first at {:?}", bad.len(), bad.first().map(|&i| (i as i32 % s.w, i as i32 / s.w)));
+    }
+
     /// The core's picture `c` with `r` (logical) put back to `paper`.
     fn put_back(c: &mut Canvas, paper: &Canvas, r: Rect) {
         for ly in r.y..r.y + r.h {
@@ -3684,7 +4007,14 @@ pub(crate) mod tests {
     /// One screen on one plane: turned `rot`, inverted or not, the lab as given, a Seyes page drawn
     /// whole (the panel shows it), and a shared screen (its path, to remove).
     fn seyes_page(lab: Lab, rot: i32, invert: bool, name: &str) -> (Screen, *mut StandIn, *mut StandIn, Canvas, std::path::PathBuf) {
-        let (mut s, gray, _fast, planes) = through_one_plane(240, 180, 8, 4);
+        let (s, gray, _fast, planes, paper, path) = seyes_page_all(lab, rot, invert, name);
+        (s, gray, planes, paper, path)
+    }
+    /// `seyes_page`, with the fast session's stand-in too (the keep-awake's): (the screen, the gray
+    /// stand-in, the fast one, the planes', the page, the shared screen's path).
+    #[allow(clippy::type_complexity)]
+    fn seyes_page_all(lab: Lab, rot: i32, invert: bool, name: &str) -> (Screen, *mut StandIn, *mut StandIn, *mut StandIn, Canvas, std::path::PathBuf) {
+        let (mut s, gray, fast, planes) = through_one_plane(240, 180, 8, 4);
         let path = share(&mut s, name);
         s.set_rotation(rot);
         s.set_lab(lab);
@@ -3694,7 +4024,7 @@ pub(crate) mod tests {
         s.present(&paper, Rect { x: 0, y: 0, w: lw, h: lh }, RefreshMode::Ui, false);
         shows(&s, gray, &paper, "the page");
         assert!(s.shadow.known);
-        (s, gray, planes, paper, path)
+        (s, gray, fast, planes, paper, path)
     }
 
     #[test]
@@ -3817,5 +4147,750 @@ pub(crate) mod tests {
             drop(s);
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    // ---- the settle (the core's display_settle_area: the record against the screen) ----
+
+    /// The settle as lib.rs walks it (`settle_with`), with no news from the shell and no pump: the
+    /// answer for r.
+    fn settle(s: &mut Screen, c: &Canvas, r: Rect) -> Rect {
+        let scan = match s.settle_begin(c, r) {
+            Ok(scan) => scan,
+            Err(why) => {
+                s.settle_whole(why);
+                return r;
+            }
+        };
+        let mut out_of_range = false;
+        let found = settle_area_strips(
+            scan.c,
+            |y0, y1| {
+                if s.settle_stamp() != scan.stamp {
+                    return None;
+                }
+                let found = s.settle_strip(c, &scan, y0, y1);
+                out_of_range = found.is_none();
+                found
+            },
+            || {},
+        );
+        s.settle_end(c, &scan, found, r, out_of_range)
+    }
+
+    /// The box of the pixels of r (logical) whose level as a gray update would stage it (inverted,
+    /// toned) differs from the level the record says the panel shows, pixel by pixel.
+    fn differing(s: &Screen, c: &Canvas, r: Rect) -> Rect {
+        let (lw, lh) = s.logical();
+        let r = rect_intersect(r, Rect { x: 0, y: 0, w: lw, h: lh });
+        let mut found = RECT_EMPTY;
+        for ly in r.y..r.y + r.h {
+            for lx in r.x..r.x + r.w {
+                let v = gray_at(c, lx, ly);
+                let v = if s.invert { 255 - v } else { v };
+                if s.lut.get(v) >> 4 != s.lut.get(s.shadow.image[panel_index(s, lx, ly)]) >> 4 {
+                    found = rect_union(found, Rect { x: lx, y: ly, w: 1, h: 1 });
+                }
+            }
+        }
+        found
+    }
+
+    /// The core's settle rect for strokes whose damage was `d`: grown as its page_to_screen grows a
+    /// page rect, and clipped to the logical screen.
+    fn settle_rect(s: &Screen, d: Rect) -> Rect {
+        let (lw, lh) = s.logical();
+        rect_intersect(Rect { x: d.x - 2, y: d.y - 2, w: d.w + 5, h: d.h + 5 }, Rect { x: 0, y: 0, w: lw, h: lh })
+    }
+
+    /// The core's c with r (logical) one gray.
+    fn fill(c: &mut Canvas, r: Rect, v: u8) {
+        for ly in r.y..r.y + r.h {
+            for lx in r.x..r.x + r.w {
+                c.px[(ly * c.stride + lx) as usize] = v;
+            }
+        }
+    }
+
+    /// xorshift32
+    fn rnd(seed: &mut u32) -> u32 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 17;
+        *seed ^= *seed << 5;
+        *seed
+    }
+
+    #[test]
+    fn a_settle_after_solid_ink_is_quiet_in_every_turn_tone_and_inversion() {
+        let _solid = InkEdgesScope::new(InkEdges::Solid);
+        for rot in 0..4 {
+            for tone in [lab::Tone::Off, lab::Tone::Darker(0), lab::Tone::Darker(1)] {
+                for invert in [false, true] {
+                    let what = format!("rot {rot}, tone {tone:?}, invert {invert}");
+                    let (mut s, gray, _planes, paper, path) = seyes_page(Lab { tone, ..Lab::default() }, rot, invert, &format!("quiet-{rot}-{tone:?}-{invert}"));
+                    let (lw, lh) = s.logical();
+                    let mut c = paper.clone();
+                    let grays = took(gray).len();
+                    let word = write(&mut s, &mut c, TOOL_BALLPOINT, 7, 16.0, lw as f32 - 16.0, lh as f32 * 0.4, true);
+                    // (the core drew it Solid: black where it drew, the page as it was elsewhere)
+                    let (mut black, mut other) = (0, 0);
+                    for ly in word.y..word.y + word.h {
+                        for lx in word.x..word.x + word.w {
+                            match gray_at(&c, lx, ly) {
+                                0 => black += 1,
+                                v if v != gray_at(&paper, lx, ly) => other += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                    assert!(black > 100 && other == 0, "{what}: {black} black, {other} neither black nor the page");
+                    let r = settle_rect(&s, word);
+                    assert_eq!(settle(&mut s, &c, r), RECT_EMPTY, "{what}");
+                    assert_eq!(took(gray).len(), grays, "{what}: no gray update");
+                    shows(&s, gray, &c, &what);
+                    assert_eq!((s.settles.quiet, s.settles.part), (1, 0), "{what}");
+                    drop(s);
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sending_only_the_answer_leaves_the_panel_as_sending_the_rect_whole() {
+        let _solid = InkEdgesScope::new(InkEdges::Solid);
+        for (rot, tone, invert) in [(0, lab::Tone::Off, false), (1, lab::Tone::Darker(1), false), (2, lab::Tone::Off, true), (3, lab::Tone::Darker(2), true)] {
+            let what = format!("rot {rot}, tone {tone:?}, invert {invert}");
+            // Two screens, the same writing on each: a ballpoint word, a pencil word, a highlighter
+            // over the ballpoint, an erase across them, a shape's hold preview drawn and taken back
+            // (lighter pixels in a live frame), a ballpoint word above and one below, and a gray the
+            // core's compose changed within its untoned level (239 to 224, which a tone tells apart).
+            let scene = |name: &str| {
+                let (mut s, gray, _planes, paper, path) = seyes_page(Lab { tone, ..Lab::default() }, rot, invert, &format!("{name}-{rot}-{invert}"));
+                let (lw, lh) = s.logical();
+                let (lwf, lhf) = (lw as f32, lh as f32);
+                let mut c = paper.clone();
+                let toned = Rect { x: lw - 30, y: lh * 9 / 10, w: 12, h: 6 };
+                fill(&mut c, toned, if invert { 255 - 239 } else { 239 });
+                s.present(&c, toned, RefreshMode::Ui, false);
+                fill(&mut c, toned, if invert { 255 - 224 } else { 224 });
+                let mut r = rect_union(toned, write(&mut s, &mut c, TOOL_BALLPOINT, 6, 16.0, lwf - 16.0, lhf * 0.1, true));
+                r = rect_union(r, write(&mut s, &mut c, TOOL_BALLPOINT, 7, 16.0, lwf - 16.0, lhf * 0.3, true));
+                r = rect_union(r, write(&mut s, &mut c, TOOL_PENCIL, 8, 16.0, lwf - 16.0, lhf * 0.55, true));
+                r = rect_union(r, write(&mut s, &mut c, TOOL_HIGHLIGHTER, 9, 16.0, lwf * 0.6, lhf * 0.32, true));
+                let rubbed = Rect { x: lw / 2 - 10, y: lh / 5, w: 20, h: lh / 2 };
+                put_back(&mut c, &paper, rubbed);
+                s.present(&c, rubbed, RefreshMode::Fast, false);
+                r = rect_union(r, rubbed);
+                let shape = Rect { x: lw / 4, y: lh / 2, w: 30, h: 12 };
+                s.set_pen_mode(true);
+                fill(&mut c, shape, 0);
+                s.present(&c, shape, RefreshMode::Fast, false);
+                put_back(&mut c, &paper, Rect { x: shape.x + 4, y: shape.y + 3, w: shape.w - 8, h: shape.h - 6 });
+                s.set_pen_mode(false);
+                s.present(&c, shape, RefreshMode::Fast, false);
+                r = rect_union(r, shape);
+                r = rect_union(r, write(&mut s, &mut c, TOOL_BALLPOINT, 10, 16.0, lwf - 16.0, lhf * 0.85, true));
+                let r = settle_rect(&s, r);
+                (s, gray, c, r, path)
+            };
+            let (mut a, gray_a, c, r, path_a) = scene("answer");
+            let (mut b, gray_b, c_b, r_b, path_b) = scene("whole");
+            assert!(c.px == c_b.px && r == r_b, "{what}: the same scene");
+            let d = settle(&mut a, &c, r);
+            assert!(!rect_is_empty(d) && rect_contains_rect(r, d) && d.h < r.h, "{what}: {d:?} of {r:?}");
+            a.present(&c, d, RefreshMode::Ui, false);
+            b.present(&c, r, RefreshMode::Ui, false);
+            let (pa, pb) = (panel_of(gray_a, &a), panel_of(gray_b, &b));
+            let bad: Vec<usize> = (0..pa.len()).filter(|&i| pa[i] != pb[i]).collect();
+            assert!(bad.is_empty(), "{what}: {} pixels differ, the first at {:?} ({} sent alone, {} with the rect)", bad.len(), bad.first().map(|&i| (i as i32 % a.w, i as i32 / a.w)), pa[bad[0]], pb[bad[0]]);
+            // (the record's `sent`, fbpack's previous, keeps the older gray where the settle found the
+            // level the same and sent nothing, as on the core's own devices: only what the panel was
+            // told is held to the panel there)
+            told_shows(&a, gray_a, &format!("{what}: the answer"));
+            shows(&b, gray_b, &c, &format!("{what}: the rect"));
+            drop((a, b));
+            let _ = std::fs::remove_file(&path_a);
+            let _ = std::fs::remove_file(&path_b);
+        }
+    }
+
+    /// A gray for the core's screen at logical (lx, ly) whose level as staged differs from the one the
+    /// record says the panel shows there: white's, or black's where that is the record's.
+    fn unlike(s: &Screen, lx: i32, ly: i32) -> u8 {
+        let shown = s.lut.get(s.shadow.image[panel_index(s, lx, ly)]) >> 4;
+        let v = if shown == 15 { 0 } else { 255 };
+        if s.invert {
+            255 - v
+        } else {
+            v
+        }
+    }
+
+    #[test]
+    fn the_answer_is_the_padded_box_of_every_differing_level_and_lighter_counts() {
+        for (rot, tone, invert) in [(0, lab::Tone::Off, false), (1, lab::Tone::Darker(0), true), (2, lab::Tone::Darker(2), false), (3, lab::Tone::Off, true)] {
+            let what = format!("rot {rot}, tone {tone:?}, invert {invert}");
+            let (mut s, _gray, _planes, paper, path) = seyes_page(Lab { tone, ..Lab::default() }, rot, invert, &format!("box-{rot}-{invert}"));
+            let (lw, lh) = s.logical();
+            let r = Rect { x: 20, y: 30, w: lw - 60, h: lh - 70 };
+            let mut c = paper.clone();
+            assert_eq!(settle(&mut s, &c, r), RECT_EMPTY, "{what}: the page as the panel shows it");
+            // two pixels far apart that the panel was not told
+            for (lx, ly) in [(40, 50), (lw - 50, lh - 45)] {
+                c.px[(ly * c.stride + lx) as usize] = unlike(&s, lx, ly);
+            }
+            let want = settle_area_pad(differing(&s, &c, r), r);
+            assert!(rect_contains_rect(want, Rect { x: 40, y: 50, w: lw - 89, h: lh - 94 }), "{what}: both differ: {want:?}");
+            assert_eq!(settle(&mut s, &c, r), want, "{what}");
+            // a pixel on the rect's left edge that the panel was told, then put back (an undo, a shape
+            // snapped): counted, and the margin clipped to the rect
+            let ly = r.y + 10;
+            let at = (ly * c.stride + r.x) as usize;
+            c.px[at] = unlike(&s, r.x, ly);
+            s.present(&c, Rect { x: r.x, y: ly, w: 1, h: 1 }, RefreshMode::Ui, false);
+            c.px[at] = gray_at(&paper, r.x, ly);
+            let d = settle(&mut s, &c, r);
+            assert_eq!(d, settle_area_pad(differing(&s, &c, r), r), "{what}");
+            assert!(d.x == r.x && rect_contains_rect(d, Rect { x: r.x, y: ly, w: 1, h: 1 }), "{what}: {d:?}");
+            s.present(&paper, Rect { x: r.x, y: ly, w: 1, h: 1 }, RefreshMode::Ui, false);
+            // the rect asked is all that is judged: the pixels outside it change nothing
+            let mut outside = paper.clone();
+            outside.px[(5 * outside.stride + 5) as usize] = unlike(&s, 5, 5);
+            assert_eq!(settle(&mut s, &outside, r), RECT_EMPTY, "{what}");
+            assert_eq!(settle(&mut s, &outside, Rect { x: 0, y: 0, w: 20, h: 20 }), Rect { x: 2, y: 2, w: 7, h: 7 }, "{what}");
+            // a gray within a level of the panel's is no difference: 250 over the paper's white
+            if tone == lab::Tone::Off {
+                let mut near = paper.clone();
+                let (wx, wy) = (r.x..r.x + r.w).flat_map(|x| (r.y..r.y + r.h).map(move |y| (x, y))).find(|&(x, y)| gray_at(&paper, x, y) == 255).expect("white paper");
+                near.px[(wy * near.stride + wx) as usize] = 250;
+                assert_eq!(settle(&mut s, &near, r), RECT_EMPTY, "{what}: 250 over 255");
+                near.px[(wy * near.stride + wx) as usize] = 239;
+                assert_eq!(settle(&mut s, &near, r), settle_area_pad(Rect { x: wx, y: wy, w: 1, h: 1 }, r), "{what}: 239 over 255");
+            }
+            drop(s);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// The scan of rect c as `settle_begin` sets it up, for a screen with no driver.
+    fn scan_of(s: &Screen, c: Rect) -> SettleScan {
+        SettleScan { c, stamp: s.settle_stamp(), lvl: s.settle_levels() }
+    }
+
+    #[test]
+    fn with_no_tone_a_strip_is_the_cores_strip_by_bytes() {
+        let (pw, ph) = (37, 53);
+        let mut seed = 0x5e77_1e23u32;
+        let mut finds = 0;
+        for rot in 0..4 {
+            for invert in [false, true] {
+                let mut s = bare(pw, ph, rot);
+                s.invert = invert;
+                s.shadow.image = (0..pw * ph).map(|_| rnd(&mut seed) as u8).collect();
+                let (lw, lh) = s.logical();
+                // the screen as the panel was told it, then a few pixels changed by a random amount
+                // (within a level of the panel's or not)
+                let mut c = plain(lw, lh, 0);
+                for ly in 0..lh {
+                    for lx in 0..lw {
+                        let told = s.shadow.image[panel_index(&s, lx, ly)];
+                        c.px[(ly * c.stride + lx) as usize] = if invert { 255 - told } else { told };
+                    }
+                }
+                for _ in 0..12 {
+                    let at = (rnd(&mut seed) as usize) % c.px.len();
+                    c.px[at] = c.px[at].wrapping_add((rnd(&mut seed) % 40) as u8);
+                }
+                for _ in 0..30 {
+                    let x = (rnd(&mut seed) % lw as u32) as i32;
+                    let y = (rnd(&mut seed) % lh as u32) as i32;
+                    let r = Rect { x, y, w: 1 + (rnd(&mut seed) % (lw - x) as u32) as i32, h: 1 + (rnd(&mut seed) % (lh - y) as u32) as i32 };
+                    let scan = scan_of(&s, r);
+                    let y0 = r.y + (rnd(&mut seed) % r.h as u32) as i32;
+                    let y1 = y0 + 1 + (rnd(&mut seed) % (r.y + r.h - y0) as u32) as i32;
+                    let row_at = |y: i32| {
+                        let (fx0, fy0) = to_fb(rot, pw, ph, r.x, y);
+                        let (fx1, fy1) = to_fb(rot, pw, ph, r.x + 1, y);
+                        (fy0 as isize * pw as isize + fx0 as isize, (fy1 - fy0) as isize * pw as isize + (fx1 - fx0) as isize)
+                    };
+                    let want = settle_strip_by_bytes(&c, r, y0, y1, &s.shadow.image, invert, row_at);
+                    let got = s.settle_strip(&c, &scan, y0, y1);
+                    assert_eq!(got, want, "rot {rot}, invert {invert}, {r:?} rows {y0}..{y1}");
+                    finds += got.is_some_and(|f| !rect_is_empty(f)) as u32;
+                }
+            }
+        }
+        assert!(finds > 20, "the strips found something now and then: {finds}");
+        // With a tone the levels are the tone's: 224 and 239 share a level untoned (14), not toned by
+        // darker A (13 and 14); a gray over its own record is the same level either way.
+        let mut s = bare(4, 1, 0);
+        s.shadow.image = vec![239, 200, 239, 200];
+        let mut c = plain(4, 1, 0);
+        c.px[..4].copy_from_slice(&[224, 200, 239, 201]);
+        let all = Rect { x: 0, y: 0, w: 4, h: 1 };
+        assert_eq!(s.settle_strip(&c, &scan_of(&s, all), 0, 1), Some(RECT_EMPTY), "no tone");
+        s.set_lab(Lab { tone: lab::Tone::Darker(0), ..Lab::default() });
+        assert_eq!((s.lut.get(224) >> 4, s.lut.get(239) >> 4), (13, 14));
+        assert_eq!(s.settle_strip(&c, &scan_of(&s, all), 0, 1), Some(Rect { x: 0, y: 0, w: 1, h: 1 }), "darker A");
+    }
+
+    #[test]
+    fn the_strips_answer_what_one_pass_answers() {
+        let mut seed = 0x0333_2023u32;
+        for rot in 0..4 {
+            let (mut s, _gray, _fast, _planes) = through_one_plane(160, 240, 8, 4);
+            let path = share(&mut s, &format!("strips-{rot}"));
+            s.set_rotation(rot);
+            s.set_lab(Lab::default());
+            let (lw, lh) = s.logical();
+            let mut page = plain(lw, lh, 255);
+            for v in page.px.iter_mut() {
+                *v = rnd(&mut seed) as u8;
+            }
+            s.present(&page, Rect { x: 0, y: 0, w: lw, h: lh }, RefreshMode::Ui, false);
+            assert!(s.shadow.known);
+            let tall = (lh - 1).min(200);
+            for h in [1, 63, 64, 65, tall] {
+                let r = Rect { x: 3, y: lh - h - 1, w: lw - 9, h };
+                for hits in [0, 1, 4] {
+                    let mut c = page.clone();
+                    for _ in 0..hits {
+                        let lx = r.x + (rnd(&mut seed) % r.w as u32) as i32;
+                        let ly = r.y + (rnd(&mut seed) % r.h as u32) as i32;
+                        c.px[(ly * c.stride + lx) as usize] ^= 0x80;
+                    }
+                    let what = format!("rot {rot}, {h} rows, {hits} changed");
+                    let want = settle_area_pad(differing(&s, &c, r), r);
+                    assert_eq!(rect_is_empty(want), hits == 0, "{what}");
+                    let scan = s.settle_begin(&c, r).expect("known");
+                    let one = s.settle_strip(&c, &scan, r.y, r.y + r.h).map(|f| settle_area_pad(f, r));
+                    assert_eq!(one, Some(want), "{what}: one pass");
+                    assert_eq!(settle(&mut s, &c, r), want, "{what}: in strips");
+                }
+            }
+            drop(s);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn a_row_outside_the_record_has_no_answer() {
+        for rot in [0, 1] {
+            let (pw, ph) = (40, 30);
+            let mut s = bare(pw, ph, rot);
+            s.shadow.image = vec![255u8; (pw * ph) as usize];
+            let (lw, lh) = s.logical();
+            let c = plain(lw, lh, 255);
+            let all = Rect { x: 0, y: 0, w: lw, h: lh };
+            assert_eq!(s.settle_strip(&c, &scan_of(&s, all), 0, lh), Some(RECT_EMPTY), "rot {rot}");
+            // a record a panel row short: upright the last logical row has no bytes, turned the last
+            // column of every logical row
+            s.shadow.image.truncate((pw * (ph - 1)) as usize);
+            let scan = scan_of(&s, all);
+            assert_eq!(s.settle_strip(&c, &scan, 0, lh), None, "rot {rot}");
+            if rot == 0 {
+                assert_eq!(s.settle_strip(&c, &scan, 0, lh - 1), Some(RECT_EMPTY));
+                assert_eq!(s.settle_strip(&c, &scan_of(&s, Rect { x: 0, y: 0, w: lw, h: lh - 1 }), 0, lh - 1), Some(RECT_EMPTY));
+            } else {
+                assert_eq!(s.settle_strip(&c, &scan_of(&s, Rect { x: 1, y: 0, w: lw - 1, h: lh }), 0, lh), Some(RECT_EMPTY));
+            }
+            // and the scan in strips answers none then: the rect whole, counted
+            assert_eq!(settle_area_strips(all, |y0, y1| s.settle_strip(&c, &scan, y0, y1), || {}), None);
+            let r = Rect { x: 1, y: 2, w: 9, h: 8 };
+            assert_eq!(s.settle_end(&c, &scan, None, r, true), r);
+            assert_eq!(s.settle_end(&c, &scan, None, r, false), r);
+            let k = s.settles().whole;
+            assert_eq!((k[SettleWhole::RowRange as usize], k[SettleWhole::Changed as usize]), (1, 1), "rot {rot}");
+        }
+    }
+
+    /// A whole gray picture of c, after which the record holds, and the settle of r is quiet again.
+    fn whole_then_quiet(s: &mut Screen, c: &Canvas, r: Rect, what: &str) {
+        let (lw, lh) = s.logical();
+        s.present(c, Rect { x: 0, y: 0, w: lw, h: lh }, RefreshMode::Ui, false);
+        assert!(s.shadow.known, "{what}: known after the whole picture");
+        assert_eq!(settle(s, c, r), RECT_EMPTY, "{what}: quiet again");
+    }
+
+    /// A way the record is lost, by name.
+    type Loss<'a> = (&'static str, &'a dyn Fn(&mut Screen));
+
+    #[test]
+    fn each_loss_of_the_record_answers_whole_with_its_reason() {
+        let _solid = InkEdgesScope::new(InkEdges::Solid);
+        let (mut s, gray, fast, planes, paper, path) = seyes_page_all(Lab::default(), 0, false, "losses");
+        let (lw, lh) = s.logical();
+        let c = paper.clone();
+        let r = Rect { x: 10, y: 10, w: 60, h: 40 };
+        let small = Rect { x: 100, y: 60, w: 8, h: 8 };
+        // (a change there, so that the gray session's own skip does not keep a gray update from the driver)
+        let mut marked = paper.clone();
+        fill(&mut marked, small, 0);
+        assert_eq!(settle(&mut s, &c, r), RECT_EMPTY, "known: quiet");
+        let whole_of = |s: &Screen, why: SettleWhole| s.settles().whole[why as usize];
+        // the record not known: no frame known
+        let losses: [Loss; 9] = [
+            ("a turn to the same quarters", &|s| {
+                s.set_rotation(0);
+            }),
+            ("inversion", &|s| s.set_invert(true)),
+            ("inversion back", &|s| s.set_invert(false)),
+            ("the system's drawing", &|s| s.stale_all()),
+            ("a wake", &|s| s.woke()),
+            ("a sleep", &|s| s.slept()),
+            ("a large fast frame", &|s| {
+                s.present(&paper, Rect { x: 0, y: 0, w: lw, h: lh }, RefreshMode::Fast, false);
+            }),
+            ("a tone change", &|s| s.set_lab(Lab { tone: lab::Tone::Darker(1), ..Lab::default() })),
+            ("the tone back", &|s| s.set_lab(Lab::default())),
+        ];
+        let mut no_frame = 0;
+        for (what, lose) in losses {
+            lose(&mut s);
+            assert_eq!(settle(&mut s, &c, r), r, "{what}");
+            no_frame += 1;
+            assert_eq!(whole_of(&s, SettleWhole::NoFrame), no_frame, "{what}");
+            whole_then_quiet(&mut s, &c, r, what);
+        }
+        // the lab changed in another way: the record holds
+        s.set_lab(Lab { live: Live::Split, live_flags: 5, ..Lab::default() });
+        assert_eq!(settle(&mut s, &c, r), RECT_EMPTY, "live ink's way is no loss");
+        s.set_lab(Lab::default());
+        // a real turn: the new logical screen's whole picture
+        s.set_rotation(1);
+        let turned = seyes(lh, lw);
+        let rt = Rect { x: 12, y: 20, w: 50, h: 60 };
+        assert_eq!(settle(&mut s, &turned, rt), rt, "a turn");
+        no_frame += 1;
+        whole_then_quiet(&mut s, &turned, rt, "a turn");
+        s.set_rotation(0);
+        assert_eq!(settle(&mut s, &c, r), r, "turned back");
+        no_frame += 1;
+        whole_then_quiet(&mut s, &c, r, "turned back");
+        assert_eq!(whole_of(&s, SettleWhole::NoFrame), no_frame);
+        // a refusal since a settle last found the record known: a refresh failed, at every settle
+        // until a whole gray picture
+        let refusals: [Loss; 6] = [
+            ("a pen update refused", &|s| {
+                fail_next(planes);
+                s.set_pen_mode(true);
+                s.present(&paper, small, RefreshMode::Fast, false);
+                s.set_pen_mode(false);
+            }),
+            ("a region clean refused", &|s| {
+                fail_next(planes);
+                assert_eq!(s.region_clean(), Cleaned::Refused);
+            }),
+            ("a region clean the queue did not take", &|s| {
+                refuse_times(planes, 26);
+                assert_eq!(s.region_clean(), Cleaned::Busy);
+            }),
+            ("a gray update refused", &|s| {
+                fail_next(gray);
+                s.present(&marked, small, RefreshMode::Ui, false);
+            }),
+            ("a repaint refused", &|s| {
+                fail_next(gray);
+                assert!(!s.repaint());
+            }),
+            ("the keep-awake refused", &|s| {
+                s.last_update = s.last_update.wrapping_sub(5000);
+                fail_next(fast);
+                s.keep_warm();
+                assert!(s.warm_refused && s.warm_flipped.is_none());
+            }),
+        ];
+        let mut failed = 0;
+        for (what, lose) in refusals {
+            lose(&mut s);
+            assert!(!s.shadow.known, "{what}");
+            for again in ["", " (still)"] {
+                assert_eq!(settle(&mut s, &c, r), r, "{what}{again}");
+                failed += 1;
+                assert_eq!(whole_of(&s, SettleWhole::RefreshFailed), failed, "{what}{again}");
+            }
+            whole_then_quiet(&mut s, &c, r, what);
+        }
+        // a gray update the queue did not take, then refused when it went again
+        refuse_times(gray, 26);
+        s.present(&marked, small, RefreshMode::Ui, false);
+        assert!(s.shadow.known && !rect_is_empty(s.owed_gray));
+        fail_next(gray);
+        s.settle_owed();
+        assert_eq!((s.owed_gray, s.shadow.known), (RECT_EMPTY, false));
+        assert_eq!(settle(&mut s, &c, r), r, "an owed gray update refused");
+        failed += 1;
+        whole_then_quiet(&mut s, &c, r, "an owed gray update refused");
+        assert_eq!(whole_of(&s, SettleWhole::RefreshFailed), failed);
+        // the refusals are behind a settle that found the record known: a loss now is no frame known
+        s.stale_all();
+        assert_eq!(settle(&mut s, &c, r), r, "the system's drawing after the refusals");
+        no_frame += 1;
+        assert_eq!(whole_of(&s, SettleWhole::NoFrame), no_frame);
+        whole_then_quiet(&mut s, &c, r, "the system's drawing after the refusals");
+        // the log's line: every count (quiet: the first, one after each loss and each refusal, and
+        // the lab's other change), the reasons that occurred, the Ink edges in force
+        assert_eq!((s.settles().quiet, no_frame, failed), (21, 12, 13));
+        assert_eq!(
+            s.settles_line().as_deref(),
+            Some("display: settles so far: quiet 21, part 0, whole 25 (no frame known 12, a refresh failed 13); ink edges solid")
+        );
+        assert_eq!(s.settles_line(), None, "nothing rose since");
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn what_the_drivers_queue_still_owes_is_in_the_answer() {
+        let _solid = InkEdgesScope::new(InkEdges::Solid);
+        let (mut s, gray, planes, paper, path) = seyes_page(Lab::default(), 0, false, "owed-answer");
+        let (lw, lh) = s.logical();
+        let mut c = paper.clone();
+        // a word whose every pen update the queue refused: written into the plane and the record
+        // before the driver said no, owed since, and not on the panel
+        let mut refuse = |_: &Screen, _: &Canvas, _: Rect| refuse_next(planes);
+        refuse_next(planes);
+        let word = write_with(&mut s, &mut c, TOOL_BALLPOINT, 11, 16.0, 120.0, lh as f32 * 0.5, true, None, Some(&mut refuse));
+        refuse_times(planes, 0);
+        assert!(s.owed_pen);
+        let owed = s.to_logical(s.owed_fast);
+        let r = settle_rect(&s, word);
+        assert_eq!(differing(&s, &c, r), RECT_EMPTY, "the record has the word: no level differs");
+        let d = settle(&mut s, &c, r);
+        assert!(rect_contains_rect(d, rect_intersect(owed, r)), "{d:?} does not cover {owed:?}");
+        s.present(&c, d, RefreshMode::Ui, false);
+        assert!(!s.owed_pen, "taken off the books");
+        shows(&s, gray, &c, "the owed word settled");
+        assert_eq!(settle(&mut s, &c, r), RECT_EMPTY, "nothing owed now");
+        // a gray update (the toolbar's) the queue would not take: owed, the record has it
+        let toolbar = Rect { x: lw - 40, y: 10, w: 24, h: 24 };
+        fill(&mut c, toolbar, 40);
+        refuse_times(gray, 26);
+        s.present(&c, toolbar, RefreshMode::Ui, false);
+        assert_eq!(s.owed_gray, toolbar);
+        let r = Rect { x: lw - 60, y: 0, w: 60, h: 60 };
+        assert_eq!(differing(&s, &c, r), RECT_EMPTY, "the record has the toolbar");
+        let d = settle(&mut s, &c, r);
+        assert!(rect_contains_rect(d, toolbar), "{d:?}");
+        s.present(&c, d, RefreshMode::Ui, false);
+        shows(&s, gray, &c, "the owed gray update settled");
+        s.settle_owed();
+        assert_eq!(s.owed_gray, RECT_EMPTY);
+        shows(&s, gray, &c, "and sent again from the shared screen");
+        assert_eq!(s.settles().part, 2);
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_quiet_answer_ends_the_pen_modes_tail() {
+        let _solid = InkEdgesScope::new(InkEdges::Solid);
+        let (mut s, _gray, planes, paper, path) = seyes_page(Lab { live_flags: 5, ..Lab::default() }, 0, false, "tail");
+        let (lw, lh) = s.logical();
+        let mut c = paper.clone();
+        let before = took(planes).len();
+        let word = write(&mut s, &mut c, TOOL_BALLPOINT, 7, 16.0, lw as f32 / 2.0, lh as f32 * 0.4, true);
+        assert!(took_flags(planes)[before..].iter().all(|f| *f == 5), "the pen's in flags 5");
+        // the pen mode on and off with no last frame after it (the lift had nothing left to flush):
+        // its tail is left for the next present
+        s.set_pen_mode(true);
+        s.set_pen_mode(false);
+        assert!(s.pen_tail);
+        let r = settle_rect(&s, word);
+        assert_eq!(settle(&mut s, &c, r), RECT_EMPTY);
+        assert!(!s.pen_tail, "the quiet answer ended it");
+        // so the next fast update, an erase stroke's frame, is not the pen's: flags 1
+        let rubbed = Rect { x: word.x + 4, y: word.y, w: 12, h: word.h };
+        put_back(&mut c, &paper, rubbed);
+        s.present(&c, rubbed, RefreshMode::Fast, false);
+        assert_eq!(*took_flags(planes).last().unwrap(), DIRECT_FLAGS);
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_keep_awakes_corner_is_compared_as_it_stands() {
+        let _solid = InkEdgesScope::new(InkEdges::Solid);
+        let (mut s, gray, fast, _planes, paper, path) = seyes_page_all(Lab::default(), 0, false, "corner");
+        let (pw, ph) = (s.w, s.h);
+        let (lw, lh) = s.logical();
+        let corner = s.to_logical(Rect { x: pw - 2, y: ph - 1, w: 2, h: 1 });
+        let r = Rect { x: lw - 40, y: lh - 30, w: 40, h: 30 };
+        let c = paper.clone();
+        // flipped on the panel: the two pixels differ from the screen, a small part answer
+        s.last_update = s.last_update.wrapping_sub(5000);
+        s.keep_warm();
+        assert!(s.warm_flipped.is_some());
+        let flipped = differing(&s, &c, r);
+        assert!(!rect_is_empty(flipped) && rect_contains_rect(corner, flipped), "{flipped:?}");
+        assert_eq!(settle(&mut s, &c, r), settle_area_pad(flipped, r));
+        s.warm_rest();
+        assert_eq!(settle(&mut s, &c, r), RECT_EMPTY, "put back");
+        shows(&s, gray, &c, "put back");
+        // a put-back the queue did not take: still flipped on the panel, as the record and the plane say
+        s.last_update = s.last_update.wrapping_sub(5000);
+        s.keep_warm();
+        refuse_next(fast);
+        s.warm_rest();
+        assert!(s.warm_flipped.is_some(), "still flipped");
+        shows(&s, gray, &c, "the put-back refused");
+        assert_eq!(settle(&mut s, &c, r), settle_area_pad(flipped, r), "still differs");
+        s.warm_rest();
+        assert_eq!(settle(&mut s, &c, r), RECT_EMPTY, "put back at last");
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+
+        // Under a tone, a gray at the corner and a flip the queue did not take: the record keeps its
+        // own bytes (not the dots they would be) and the plane the toned gray.
+        let (mut s, gray, fast, _planes, paper, path) = seyes_page_all(Lab { tone: lab::Tone::Darker(1), ..Lab::default() }, 0, false, "corner-tone");
+        let mut c = paper.clone();
+        let box_ = Rect { x: lw - 4, y: lh - 3, w: 4, h: 3 };
+        fill(&mut c, box_, 150);
+        s.present(&c, box_, RefreshMode::Ui, false);
+        let at = ((ph - 1) * pw + pw - 2) as usize;
+        let told = [s.shadow.image[at], s.shadow.image[at + 1]];
+        assert_eq!(told, [150, 150]);
+        s.last_update = s.last_update.wrapping_sub(5000);
+        refuse_next(fast);
+        s.keep_warm();
+        assert!(s.warm_flipped.is_none());
+        assert_eq!([s.shadow.image[at], s.shadow.image[at + 1]], told, "the record's own bytes");
+        shows(&s, gray, &c, "the flip refused under a tone");
+        // a solid stroke's frame over the corner: the corner's pixels are unchanged, so the rule
+        // leaves them, and the settle is quiet
+        s.set_pen_mode(true);
+        fill(&mut c, Rect { x: lw - 12, y: lh - 7, w: 5, h: 4 }, 0);
+        s.set_pen_mode(false);
+        let frame = Rect { x: lw - 14, y: lh - 9, w: 14, h: 9 };
+        s.present(&c, frame, RefreshMode::Fast, false);
+        let r = settle_rect(&s, frame);
+        assert_eq!(settle(&mut s, &c, r), RECT_EMPTY);
+        shows(&s, gray, &c, "the stroke over the corner settled");
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn with_no_record_kept_the_answer_is_the_rect_whole() {
+        let (w, h) = (64, 48);
+        let whole = Rect { x: 0, y: 0, w, h };
+        let r = Rect { x: 4, y: 4, w: 20, h: 10 };
+        let c = plain(w, h, 200);
+        let no_record = |s: &Screen| s.settles().whole[SettleWhole::NoRecord as usize];
+        // no driver
+        let mut s = bare(w, h, 0);
+        assert_eq!((settle(&mut s, &c, r), no_record(&s)), (r, 1), "no driver");
+        // the driver, but the pen's plane not the gray kind's: no record kept
+        let (mut s, ..) = through_stand_ins(w, h, 0, 0);
+        let path = share(&mut s, "no-record-planes");
+        s.present(&c, whole, RefreshMode::Ui, false);
+        assert_eq!((settle(&mut s, &c, r), no_record(&s)), (r, 1), "no record kept");
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+        // the record kept and known, no shared screen
+        let (mut s, gray, ..) = through_one_plane(w, h, 0, 0);
+        s.present(&c, whole, RefreshMode::Ui, false);
+        assert!(s.shadow.known);
+        assert_eq!((settle(&mut s, &c, r), no_record(&s)), (r, 1), "no shared screen");
+        // an owed gray update let go for want of one: forgotten, as a refusal
+        let mut marked = c.clone();
+        fill(&mut marked, r, 100);
+        refuse_times(gray, 26);
+        s.present(&marked, r, RefreshMode::Ui, false);
+        assert!(!rect_is_empty(s.owed_gray));
+        s.settle_owed();
+        assert_eq!((s.owed_gray, s.shadow.known), (RECT_EMPTY, false));
+        let path = share(&mut s, "no-record-shared");
+        assert_eq!(settle(&mut s, &c, r), r);
+        assert_eq!(s.settles().whole[SettleWhole::RefreshFailed as usize], 1, "the owed update let go");
+        // with the shared screen and the record known, a screen of another size
+        s.present(&c, whole, RefreshMode::Ui, false);
+        assert_eq!((settle(&mut s, &plain(h, w, 200), r), no_record(&s)), (r, 2), "another size");
+        assert_eq!(settle(&mut s, &c, r), RECT_EMPTY, "the screen's size: quiet");
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_quiet_settle_leaves_the_shared_screen_as_the_screen_holds_it() {
+        for (rot, invert) in [(0, false), (1, true), (2, false), (3, true)] {
+            for then in ["repaint", "region clean"] {
+                let what = format!("rot {rot}, invert {invert}, {then}");
+                let (mut s, gray, _planes, paper, path) = seyes_page(Lab::default(), rot, invert, &format!("adopt-{rot}-{invert}-{then}"));
+                let mut c = paper.clone();
+                // a pencil's live frame: dithered into dots by the rule, the shared screen has its gray
+                let r = Rect { x: 30, y: 30, w: 40, h: 20 };
+                fill(&mut c, r, 128);
+                s.set_pen_mode(true);
+                s.present(&c, r, RefreshMode::Fast, false);
+                s.set_pen_mode(false);
+                // the core's compose before its settle: each pixel within a level of what the panel
+                // shows, but not the frame's gray
+                for ly in r.y..r.y + r.h {
+                    for lx in r.x..r.x + r.w {
+                        let shown = (s.shadow.image[panel_index(&s, lx, ly)] & 0xf0) | 0x05;
+                        c.px[(ly * c.stride + lx) as usize] = if invert { 255 - shown } else { shown };
+                    }
+                }
+                let around = settle_rect(&s, r);
+                assert_eq!(settle(&mut s, &c, around), RECT_EMPTY, "{what}");
+                // the system's toolbar came and went (the whole picture again from the shared screen),
+                // or a clean is due (the refreshed area again from it): the screen's picture, not the
+                // frame's grays
+                match then {
+                    "repaint" => assert!(s.repaint()),
+                    _ => assert!(matches!(s.region_clean(), Cleaned::Sent(_))),
+                }
+                shows(&s, gray, &c, &what);
+                drop(s);
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    #[test]
+    fn a_settle_of_half_the_panel_that_sends_only_its_answer_brings_no_flash() {
+        let _solid = InkEdgesScope::new(InkEdges::Solid);
+        let (mut s, gray, _planes, paper, path) = seyes_page(Lab::default(), 0, false, "half");
+        let (lw, lh) = s.logical();
+        let panel = s.w as i64 * s.h as i64;
+        let half = |q: Rect| q.w as i64 * q.h as i64 * 2 >= panel;
+        let mut c = paper.clone();
+        // a long burst: solid words down most of the page, and a short pencil mark among them
+        let mut r = RECT_EMPTY;
+        for (i, y) in [0.12f32, 0.3, 0.48, 0.66, 0.84].into_iter().enumerate() {
+            r = rect_union(r, write(&mut s, &mut c, TOOL_BALLPOINT, 20 + i as u32, 12.0, lw as f32 - 12.0, lh as f32 * y, true));
+        }
+        r = rect_union(r, write(&mut s, &mut c, TOOL_PENCIL, 30, 40.0, 80.0, lh as f32 * 0.57, true));
+        let r = settle_rect(&s, r);
+        assert!(half(r), "the settle's rect is half the panel or more: {r:?}");
+        let d = settle(&mut s, &c, r);
+        assert!(!rect_is_empty(d) && !half(d) && rect_contains_rect(r, d), "{d:?}");
+        // the core sends only the answer: no flash follows it (the rect whole, as the core's 2.2
+        // settle sent it, would have brought the half panel's flash)
+        assert!(matches!(s.present(&c, d, RefreshMode::Ui, false), Word::None), "a flash after the answer");
+        assert!(flash_follows(false, half(r), RefreshMode::Ui, false));
+        shows(&s, gray, &c, "the answer sent");
+        assert_eq!(settle(&mut s, &c, r), RECT_EMPTY, "settled");
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_lab_line_names_the_ink_edges_in_force() {
+        let mut s = bare(12, 20, 0);
+        s.set_lab(Lab::default());
+        assert_eq!(s.lab_ink, Some(InkEdges::Smooth));
+        assert!(s.lab_line(InkEdges::Solid).starts_with("display lab: live ink by the rule"));
+        assert!(s.lab_line(InkEdges::Solid).ends_with("; tone off (default); ink edges solid (the core's Settings > Pen)"), "{}", s.lab_line(InkEdges::Solid));
+        // the core sets it after the display opens, and at Settings: said again at the next gray update
+        let (mut s, _gray, _fast, _planes) = through_one_plane(64, 48, 0, 0);
+        s.set_lab(Lab::default());
+        let c = plain(64, 48, 255);
+        let _solid = InkEdgesScope::new(InkEdges::Solid);
+        s.present(&c, Rect { x: 0, y: 0, w: 4, h: 4 }, RefreshMode::Fast, false);
+        assert_eq!(s.lab_ink, Some(InkEdges::Smooth), "not at a fast update");
+        s.present(&c, Rect { x: 0, y: 0, w: 4, h: 4 }, RefreshMode::Ui, false);
+        assert_eq!(s.lab_ink, Some(InkEdges::Solid), "at a gray update");
     }
 }

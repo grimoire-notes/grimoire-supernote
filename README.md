@@ -78,6 +78,15 @@ refuses them); 13 and 1, and 8 with flags 9, go with a warning while the region 
 own only (0, 1, 5, 9, 16); live ink's are 1 or 5 only, the two the notes app's pen sends. Live ink
 in gray (mode 12) is gone since 0.31: the driver refused it with ENOMEM at every pen update.
 
+With Ink edges at Solid, Grimoire's settle after writing asks the platform which part of the
+strokes' rect the panel shows at another level than its screen holds, and refreshes only that
+(`display_settle_area`, 2.3). The program answers from its record of what it told the panel
+(`crates/platform/src/screen.rs`), and answers the whole rect wherever that record may not hold:
+after a turn, inversion, a sleep, the system's drawing, a large fast frame, a tone change or a
+refused update, until a whole gray picture. `grimoire.log` counts the answers ("display: settles
+so far: quiet N, part N, whole N", with the reasons and the Ink edges in force), and the "display
+lab:" line names the Ink edges too.
+
 ## Building
 
 Needs JDK 21, the Android SDK (platform 34, build-tools 34.0.0), NDK 27.3.13750724 and CMake 3.22.1.
