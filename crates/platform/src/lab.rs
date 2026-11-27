@@ -149,6 +149,16 @@ pub fn refused_why(mode: u8) -> &'static str {
     }
 }
 
+/// Whether a region update in this mode and flags leaves the panel showing the grays staged for
+/// it, as probe 0.9 saw: 3 and 14 (a region clean), 7 (the gray update), 2, 4, 5, 6, 10, 11 and
+/// 12 (like 7), each with flags 0 as sweep A sent them, and 12 with flags 1 too (sweep B). Not 8,
+/// which kept them in sweep A and not in sweep B, nor 9 (black and white), 13 (black), 1 (blank)
+/// or 15 (no visible change), nor any mode with flags probe 0.9 did not send it with: after a
+/// region clean in those, what the panel shows is not known (screen.rs, `region_clean`).
+pub fn keeps_grays(mode: u8, flags: u8) -> bool {
+    matches!((mode, flags), (2..=7 | 10..=12 | 14, 0) | (12, 1))
+}
+
 /// A warning for a mode and flags the lab may send but probe 0.9 saw do harm to the picture (the
 /// area black or blank), for the log; None for the others. Sent anyway: the owner picked it, and
 /// Restore or a reboot undoes it.

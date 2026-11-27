@@ -134,7 +134,8 @@
 //! settle sends the part that differs, not half the panel and its flash. The answer is the whole
 //! rect wherever the record may not be what the panel shows: no record kept, no shared screen,
 //! the record not known (the start, a turn, inversion, a sleep or a wake, the system's drawing, a
-//! large fast frame, a tone change), a refusal since a settle last found it known (said apart, as
+//! large fast frame, a tone change, a region clean in a mode probe 0.9 did not see keep the
+//! grays: lab.rs, `keeps_grays`), a refusal since a settle last found it known (said apart, as
 //! "a refresh failed"), or anything the scan reads changed between two of its strips
 //! (`SettleStamp`). The pixels it found the same go into the shared screen as the screen holds
 //! them (`settle_adopt`), and a quiet answer ends the pen mode's tail. The counts go into the log
@@ -1252,7 +1253,9 @@ impl Screen {
     /// again from the shared screen, the newest picture, toned, into the plane the gray kind draws
     /// on, and asked for as one region update in the lab's mode and flags. No flash: whether the
     /// mode drives unchanged pixels (and so wipes ghosts inside the rect) is what the owner judges.
-    /// A full queue gets the gray update's short wait. Each is written down.
+    /// A full queue gets the gray update's short wait. Each is written down. The record keeps the
+    /// staged grays only in a mode and flags probe 0.9 saw show them (lab.rs, `keeps_grays`); after
+    /// any other it is not known until a whole gray picture.
     pub(crate) fn region_clean(&mut self) -> Cleaned {
         let Some((mode, flags)) = self.lab.clean_mode() else { return Cleaned::Nothing };
         if !self.driver() {
@@ -1315,7 +1318,13 @@ impl Screen {
                 self.clean_area = RECT_EMPTY;
                 // (it replaced what fast damage was owed inside it, as a gray update does)
                 self.gray_covers(area);
-                if staged && area == whole {
+                if !lab::keeps_grays(mode, flags) {
+                    // (a mode and flags probe 0.9 did not see show the staged grays: black and
+                    // white, black, blank or nothing at all. The record says the grays, so it is
+                    // not trusted until a whole gray picture: the settle answers whole, and the
+                    // pen's updates are dithered whole)
+                    self.shadow.forget("a region clean in a mode that may not show the grays");
+                } else if staged && area == whole {
                     self.shadow.learn();
                 }
                 told(format!("sent{} (the driver's call took {ms} ms)", if staged { ", from the shared screen" } else { ", the plane as it stood" }));
@@ -1694,6 +1703,15 @@ impl Screen {
         if fast {
             // what the queue refused last time goes with this one
             r = rect_intersect(rect_union(r, self.owed_fast), whole);
+        }
+        // The keep-awake's two pixels go back together (`warm_covered` puts both back in the record
+        // and the session's picture): a rect that meets one of them takes the other too, or it would
+        // stay flipped on the panel where the record says it is back, and nothing would put it back.
+        if self.warm_flipped.is_some() {
+            let corner = Rect { x: self.w - 2, y: self.h - 1, w: 2, h: 1 };
+            if !rect_is_empty(rect_intersect(r, corner)) {
+                r = rect_union(r, corner);
+            }
         }
         let (left, top, right, bottom) = (r.x, r.y, r.x + r.w, r.y + r.h);
         // After a wake the core's whole pictures go out whatever the gray session remembers (notes, 8).
@@ -4622,6 +4640,23 @@ pub(crate) mod tests {
         failed += 1;
         whole_then_quiet(&mut s, &c, r, "an owed gray update refused");
         assert_eq!(whole_of(&s, SettleWhole::RefreshFailed), failed);
+        // a large fast frame the queue did not take, then refused when asked again: a refresh
+        // failed (not only the frame's own loss of the record) until the frame has gone the gray
+        // way at the next round and a whole gray picture followed
+        refuse_next(planes);
+        s.present(&paper, Rect { x: 0, y: 0, w: lw, h: lh }, RefreshMode::Fast, false);
+        assert!(s.owed_direct);
+        fail_next(planes);
+        s.settle_owed();
+        assert_eq!((s.owed_direct, s.shadow.known), (false, false));
+        for again in ["", " (still)"] {
+            assert_eq!(settle(&mut s, &c, r), r, "a large fast frame refused when asked again{again}");
+            failed += 1;
+            assert_eq!(whole_of(&s, SettleWhole::RefreshFailed), failed, "a large fast frame refused when asked again{again}");
+        }
+        s.settle_owed();
+        assert_eq!(s.owed_gray, RECT_EMPTY);
+        whole_then_quiet(&mut s, &c, r, "a large fast frame refused when asked again");
         // the refusals are behind a settle that found the record known: a loss now is no frame known
         s.stale_all();
         assert_eq!(settle(&mut s, &c, r), r, "the system's drawing after the refusals");
@@ -4630,10 +4665,10 @@ pub(crate) mod tests {
         whole_then_quiet(&mut s, &c, r, "the system's drawing after the refusals");
         // the log's line: every count (quiet: the first, one after each loss and each refusal, and
         // the lab's other change), the reasons that occurred, the Ink edges in force
-        assert_eq!((s.settles().quiet, no_frame, failed), (21, 12, 13));
+        assert_eq!((s.settles().quiet, no_frame, failed), (22, 12, 15));
         assert_eq!(
             s.settles_line().as_deref(),
-            Some("display: settles so far: quiet 21, part 0, whole 25 (no frame known 12, a refresh failed 13); ink edges solid")
+            Some("display: settles so far: quiet 22, part 0, whole 27 (no frame known 12, a refresh failed 15); ink edges solid")
         );
         assert_eq!(s.settles_line(), None, "nothing rose since");
         drop(s);
@@ -4766,6 +4801,63 @@ pub(crate) mod tests {
         let r = settle_rect(&s, frame);
         assert_eq!(settle(&mut s, &c, r), RECT_EMPTY);
         shows(&s, gray, &c, "the stroke over the corner settled");
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_update_over_one_of_the_keep_awakes_pixels_puts_both_back_on_the_panel() {
+        let _solid = InkEdgesScope::new(InkEdges::Solid);
+        let (mut s, gray, _fast, _planes, paper, path) = seyes_page_all(Lab::default(), 0, false, "corner-half");
+        let (pw, ph) = (s.w, s.h);
+        let mut c = paper.clone();
+        // white paper at the corner, so that its flipped pixels are black
+        let box_ = Rect { x: pw - 8, y: ph - 6, w: 8, h: 6 };
+        fill(&mut c, box_, 255);
+        s.present(&c, box_, RefreshMode::Ui, false);
+        // a rect with the corner's left pixel in it and not its right one, as a gray update and as
+        // the pen's update by the rule: both pixels go back, on the panel too
+        let half = Rect { x: pw - 6, y: ph - 3, w: 5, h: 3 };
+        for (what, mode) in [("a gray update", RefreshMode::Ui), ("a pen update", RefreshMode::Fast)] {
+            s.last_update = s.last_update.wrapping_sub(5000);
+            s.keep_warm();
+            assert!(s.warm_flipped.is_some(), "{what}");
+            s.present(&c, half, mode, false);
+            assert!(s.warm_flipped.is_none(), "{what}");
+            shows(&s, gray, &c, &format!("{what} over one of the corner's pixels"));
+            assert_eq!(settle(&mut s, &c, box_), RECT_EMPTY, "{what}");
+        }
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_region_clean_in_a_mode_not_seen_to_keep_the_grays_forgets_the_record() {
+        let _solid = InkEdgesScope::new(InkEdges::Solid);
+        let (mut s, _gray, _planes, paper, path) = seyes_page(Lab::default(), 0, false, "clean-modes");
+        let c = paper.clone();
+        let r = Rect { x: 10, y: 10, w: 60, h: 40 };
+        let no_frame = |s: &Screen| s.settles().whole[SettleWhole::NoFrame as usize];
+        // probe 0.9's black and white (9, and 8 in sweep B), nothing visible (15), black (13),
+        // blank (1), and a region clean's mode with flags probe 0.9 never sent it with
+        for (mode, flags) in [(9, 1), (8, 0), (8, 1), (15, 0), (13, 0), (1, 0), (3, 16), (14, 1)] {
+            let what = format!("mode {mode} flags {flags}");
+            s.set_lab(Lab { clean: lab::Clean::Region { mode, flags }, ..Lab::default() });
+            assert_eq!(settle(&mut s, &c, r), RECT_EMPTY, "{what}: known before");
+            let before = no_frame(&s);
+            assert!(matches!(s.region_clean(), Cleaned::Sent(_)), "{what}");
+            assert!(!s.shadow.known, "{what}");
+            assert_eq!(settle(&mut s, &c, r), r, "{what}");
+            assert_eq!(no_frame(&s), before + 1, "{what}");
+            whole_then_quiet(&mut s, &c, r, &what);
+        }
+        // the ones it saw keep the grays: the record holds through them
+        for (mode, flags) in [(3, 0), (14, 0), (7, 0), (2, 0), (4, 0), (12, 0), (12, 1)] {
+            s.set_lab(Lab { clean: lab::Clean::Both { mode, flags }, ..Lab::default() });
+            assert!(matches!(s.region_clean(), Cleaned::Sent(_)), "mode {mode} flags {flags}");
+            assert!(s.shadow.known, "mode {mode} flags {flags}");
+            assert_eq!(settle(&mut s, &c, r), RECT_EMPTY, "mode {mode} flags {flags}");
+        }
         drop(s);
         let _ = std::fs::remove_file(&path);
     }

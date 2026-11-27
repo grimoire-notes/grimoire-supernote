@@ -88,11 +88,14 @@ object Lab {
      * first values were 8, 1 and 4, 0, and it took modes 0, 22 and 23) gives way to the defaults; a
      * 0.30 build's (SAVED_BY_030) are kept, but for its live ink in gray, which is the default live
      * ink now; a 0.31 build's (4) are kept, with live ink's flags it did not have at 1; a 0.32
-     * build's (5) are kept, its live ink Solid as the rule (the same number). The Ink (0.31 and
-     * 0.32) is not read from any: it is a number not used any more.
+     * build's (5) are kept, its live ink Solid as the rule (the same number). Before 0.33 (below
+     * SAVED_BY_RULE) the dots were the default live ink, and Done, Back and Restore saved them
+     * whether or not he chose them: kept dots from such a build are the default now, the rule. The
+     * Ink (0.31 and 0.32) is not read from any: it is a number not used any more.
      */
     private const val SAVED_BY = "defaults"
-    private const val SAVED_BY_NOW = 5
+    private const val SAVED_BY_NOW = 6
+    private const val SAVED_BY_RULE = 6
     private const val SAVED_BY_030 = 3
     private const val BOOT_AT = "boot_at"
     /** Two readings of when this boot began differ by less than this within one boot (ms). */
@@ -206,14 +209,15 @@ object Lab {
      * The numbers kept (`kept`, by the build `savedBy` names, in this boot or not) as the ones in
      * force: the defaults for a 0.29 build's, and for any kept in another boot; else as kept, but
      * the default for any number the platform would not take, live ink in gray included (an older
-     * build's), and 0 for the numbers not used any more (the retired Ink's included).
+     * build's), the default live ink for the dots of a build before 0.33 (its default), and 0 for
+     * the numbers not used any more (the retired Ink's included).
      */
     fun fromKept(kept: IntArray, savedBy: Int, sameBoot: Boolean): IntArray {
         val d = DEFAULT
         if (savedBy < SAVED_BY_030 || !sameBoot) return d
         val n = kept.copyOf(COUNT)
         for (at in UNUSED) n[at] = 0
-        if (n[LIVE] !in LIVES) n[LIVE] = d[LIVE]
+        if (n[LIVE] !in LIVES || (savedBy < SAVED_BY_RULE && n[LIVE] == LIVE_FAST_BINARY)) n[LIVE] = d[LIVE]
         if (n[CLEAN] !in 0..2) n[CLEAN] = d[CLEAN]
         if (n[TONE] !in 0 until TONES) n[TONE] = d[TONE]
         if (!liveFlagsAllowed(n[LIVE_FLAGS])) n[LIVE_FLAGS] = d[LIVE_FLAGS]

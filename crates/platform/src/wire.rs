@@ -13,7 +13,7 @@
 //! | 6 TURN | u8 quarter turns clockwise the tablet is held at (0 upright), from the system's sensor |
 //! | 7 HID | i32 device, u8 came (1) or went (0), u8 controller (1) or keyboard (0), u16 vendor, u16 product, u8 name length, the name |
 //! | 8 HAT | i32 device, u8 axis (0 across, 1 down), i8 value (-1, 0, 1) |
-//! | 9 LAB | the display lab's nine numbers (lab.rs): u8 live ink, two u8 not used any more (0: fast gray's mode and flags until 0.30), u8 cleaning, u8 its mode, u8 its flags, u8 tone, u8 ink, u8 live ink's flags; a shell of 0.31 sends the first eight (live ink flags 1), of 0.29 or 0.30 the first seven (ink off too) |
+//! | 9 LAB | the display lab's nine numbers (lab.rs): u8 live ink, two u8 not used any more (0: fast gray's mode and flags until 0.30), u8 cleaning, u8 its mode, u8 its flags, u8 tone, u8 not used any more (0: the Ink of 0.31 and 0.32, retired in 0.33), u8 live ink's flags; a shell of 0.31 sends the first eight (live ink flags 1), of 0.29 or 0.30 the first seven (no ink number: 0) |
 //!
 //! A key's scan code is the device's own number for it (the Linux input code), which is what the
 //! core's shortcuts are written in; `device` is the system's id for the keyboard or controller it

@@ -1241,27 +1241,46 @@ mod tests {
         let (page, w, r, path) = settling("settle-news");
         let rect = Rect { x: 0, y: 20, w: 64, h: 200 };
         let whole_of = |why: SettleWhole| with(|s| s.screen.settles().whole[why as usize]);
-        // the system's window over the app, read by the pump after the first strip: the next hold
-        // forgets the record, the stamp moves, and the answer is the rect whole
-        let mut first = true;
-        let d = settle_with(&page, rect, || {
-            if std::mem::take(&mut first) {
-                send(w, &[wire::Record::Life(wire::LIFE_COVERED)]);
-            }
+        // gone, and the whole picture again: quiet
+        let exposed = |rect: Rect| {
+            send(w, &[wire::Record::Life(wire::LIFE_EXPOSED)]);
             pump();
-        });
-        assert_eq!((d, whole_of(SettleWhole::Changed)), (rect, 1));
+            with(|s| {
+                panel_news(s);
+                s.screen.present(&page, Rect { x: 0, y: 0, w: 64, h: 240 }, RefreshMode::Ui, false);
+            });
+            assert_eq!(settle_with(&page, rect, pump), RECT_EMPTY);
+        };
+        // The pump sends the system's window over the app at its call number `at`, and counts.
+        let covered_at = |rect: Rect, at: u32| {
+            let mut pumps = 0;
+            let d = settle_with(&page, rect, || {
+                pumps += 1;
+                if pumps == at {
+                    send(w, &[wire::Record::Life(wire::LIFE_COVERED)]);
+                }
+                pump();
+            });
+            (d, pumps)
+        };
+        // read by the pump after the first strip: the next strip's hold forgets the record, the
+        // stamp moves, the walk ends there, and the answer is the rect whole
+        assert_eq!(covered_at(rect, 1), (rect, 1));
+        assert_eq!(whole_of(SettleWhole::Changed), 1);
         assert!(with(|s| s.pens.covered && !s.screen.picture_known()));
         // while it is there, no frame is known
         assert_eq!((settle_with(&page, rect, pump), whole_of(SettleWhole::NoFrame)), (rect, 1));
-        // gone, and the whole picture again: quiet
-        send(w, &[wire::Record::Life(wire::LIFE_EXPOSED)]);
-        pump();
-        with(|s| {
-            panel_news(s);
-            s.screen.present(&page, Rect { x: 0, y: 0, w: 64, h: 240 }, RefreshMode::Ui, false);
-        });
-        assert_eq!(settle_with(&page, rect, pump), RECT_EMPTY);
+        exposed(rect);
+        // read by the last pump, which no strip's hold follows: after the last of three full
+        // strips, or before the empty answer after three and eight rows. The last hold forgets the
+        // record and the end finds the stamp moved: the rect whole, not a quiet answer.
+        for (h, last, changed) in [(192, 3, 2), (200, 4, 3)] {
+            let rect = Rect { x: 0, y: 20, w: 64, h };
+            assert_eq!(covered_at(rect, last), (rect, last), "{h} rows");
+            assert_eq!(whole_of(SettleWhole::Changed), changed, "{h} rows");
+            assert!(with(|s| s.pens.covered && !s.screen.picture_known()), "{h} rows");
+            exposed(rect);
+        }
         settled(w, r, path);
     }
 }

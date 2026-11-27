@@ -151,9 +151,15 @@ class LabTest {
         // flags 5 (Solid's number), its Ink 0
         val kept032 = intArrayOf(3, 0, 0, Lab.CLEAN_REGION, 3, 0, 0, 4, 5)
         assertEquals(listOf(Lab.LIVE_RULE, 0, 0, Lab.CLEAN_REGION, 3, 0, 0, 0, 5), Lab.fromKept(kept032, 5, sameBoot = true).toList())
+        // the dots of a build before 0.33, its default, which Done, Back and Restore saved whether
+        // he chose them or not: the default now, the rule (a 0.32 build's defaults, a 0.31 build's
+        // dots in flags 5, a 0.30 build's)
+        assertEquals(Lab.DEFAULT.toList(), Lab.fromKept(intArrayOf(0, 0, 0, 1, 3, 0, 0, 0, 1), 5, sameBoot = true).toList())
+        assertEquals(listOf(Lab.LIVE_RULE, 0, 0, Lab.CLEAN_FLASH, 3, 0, 1, 0, 5), Lab.fromKept(intArrayOf(0, 0, 0, Lab.CLEAN_FLASH, 3, 0, 1, 2, 5), 4, sameBoot = true).toList())
+        assertEquals(Lab.LIVE_RULE, Lab.fromKept(intArrayOf(0, 0, 0, Lab.CLEAN_FLASH, 3, 0, 0), 3, sameBoot = true)[Lab.LIVE])
         // this build's own, kept as they are, the dots and flags 5 included
         val own = intArrayOf(Lab.LIVE_FAST_BINARY, 0, 0, Lab.CLEAN_BOTH, 14, 16, 2, 0, 5)
-        assertEquals(own.toList(), Lab.fromKept(own, 5, sameBoot = true).toList())
+        assertEquals(own.toList(), Lab.fromKept(own, 6, sameBoot = true).toList())
         // numbers the platform would not take: the default for each
         val bad = Lab.fromKept(intArrayOf(9, 7, 7, 5, 17, 2, 9, 5, 7), 5, sameBoot = true)
         assertEquals(Lab.DEFAULT.toList(), bad.toList())
