@@ -10,9 +10,9 @@
 //! pen pressure, lean and settle times into the log at his pauses.
 //!
 //! lab.rs holds the display lab's settings (the shell's "Grimoire Lab" screen): how live ink goes,
-//! whether a clean is the firmware's flash or a region update of the driver's (`clean_due`), and a
-//! tone on the grays. The shell names them at the start (GRIMOIRE_LAB) and at every resume (wire.rs,
-//! LAB); the first option of each is the port as it was.
+//! whether a clean is a region update of the driver's or the firmware's flash (`clean_due`), a tone
+//! on the grays, and whether the pen's strokes settle crisp (crisp.rs). The shell names them at
+//! the start (GRIMOIRE_LAB) and at every resume (wire.rs, LAB).
 //!
 //! The program that links this (crates/grimoire-tablet) calls `configure`, registers `TABLET` with
 //! the core and runs the core's main loop. All state is the main thread's, as the core's own is.
@@ -20,6 +20,7 @@
 pub mod lab;
 pub mod wire;
 
+mod crisp;
 mod flash;
 mod pens;
 mod penstats;
@@ -269,7 +270,7 @@ pub fn configure(c: Config) {
                     lab
                 }
                 None => {
-                    qlog_str(&format!("display lab: GRIMOIRE_LAB {text:?} is not seven numbers: today's display"));
+                    qlog_str(&format!("display lab: GRIMOIRE_LAB {text:?} is not eight numbers (or an older shell's seven): the defaults"));
                     lab::Lab::default()
                 }
             },
@@ -987,11 +988,18 @@ mod tests {
         s.screen.present(&plain(64, 48, 200), whole, RefreshMode::Ui, false);
         let now = now_ms();
         let due = |s: &State| s.flashes.wake_in(now, &flash::PenNow::default(), false).is_some();
-        // today's: the word to the shell, no region update
+        // the default: a region clean in mode 3 flags 0, no word
+        assert_eq!(s.screen.lab().clean, lab::Lab::default().clean);
+        let frames = took(planes).len();
+        clean_due(&mut s, now);
+        assert_eq!((drain(r), took(planes).len()), (String::new(), frames + 1));
+        assert_eq!((took(planes).last().unwrap().4, *took_flags(planes).last().unwrap()), (3, 0));
+        // the firmware's flash: the word to the shell, no region update
+        s.screen.set_lab(lab::Lab { clean: lab::Clean::Flash, ..lab::Lab::default() });
         let frames = took(planes).len();
         clean_due(&mut s, now);
         assert_eq!((drain(r), took(planes).len()), ("@flash\n".to_string(), frames));
-        // a region clean: the region update in its mode and flags, no word
+        // a region clean in another mode: the region update in its mode and flags, no word
         s.screen.set_lab(lab::Lab { clean: lab::Clean::Region { mode: 4, flags: 0 }, ..lab::Lab::default() });
         clean_due(&mut s, now);
         assert_eq!((drain(r), took(planes).len()), (String::new(), frames + 1));
@@ -1071,17 +1079,18 @@ mod tests {
         send(w, &[wire::Record::Life(wire::LIFE_PAUSE)]);
         poll_piece(&mut s, &mut ev, 0);
         // back from the Lab: its numbers, then the resume, read in one go
-        let chosen = lab::Lab { live: lab::Live::FastGray { mode: 8, flags: 1 }, clean: lab::Clean::Both { mode: 4, flags: 0 }, tone: lab::Tone::Darker(0) };
+        let chosen = lab::Lab { live: lab::Live::Split, clean: lab::Clean::Both { mode: 4, flags: 0 }, tone: lab::Tone::Darker(0), ink: lab::Ink::CrispExtrude };
         send(w, &[wire::Record::Lab(chosen.numbers()), wire::Record::Life(wire::LIFE_RESUME)]);
         assert_eq!(poll_piece(&mut s, &mut ev, 0).0, 1);
         assert_eq!(ev.type_, InType::Wake);
         assert_eq!(s.screen.lab(), chosen);
         assert!(s.pens.lab.is_none(), "taken");
-        // a shell of another build naming a mode that changes the driver's state: today's for it
-        send(w, &[wire::Record::Lab([lab::LIVE_FAST_GRAY, 17, 1, lab::CLEAN_REGION, 4, 0, 2])]);
+        // a shell of another build naming live ink in gray and a mode that changes the driver's
+        // state: the defaults for those
+        send(w, &[wire::Record::Lab([lab::LIVE_FAST_GRAY_GONE, 17, 1, lab::CLEAN_REGION, 17, 0, 2, lab::INK_BINARY])]);
         poll_piece(&mut s, &mut ev, 0);
-        assert_eq!(s.screen.lab(), lab::Lab { live: lab::Live::FastBinary, clean: lab::Clean::Region { mode: 4, flags: 0 }, tone: lab::Tone::Darker(1) });
-        // Restore: the first of each
+        assert_eq!(s.screen.lab(), lab::Lab { tone: lab::Tone::Darker(1), ink: lab::Ink::Binary, ..lab::Lab::default() });
+        // Restore: the defaults
         send(w, &[wire::Record::Lab(lab::Lab::default().numbers())]);
         poll_piece(&mut s, &mut ev, 0);
         assert_eq!(s.screen.lab(), lab::Lab::default());
@@ -1093,11 +1102,14 @@ mod tests {
     fn the_start_takes_the_labs_numbers_from_the_environment() {
         let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let config = |lab: Option<&str>| Config { w: 10, h: 10, input_fd: -1, output_fd: -1, lab: lab.map(str::to_string), ..Config::default() };
-        configure(config(Some("2,8,1,1,4,0,3")));
-        assert_eq!(with(|s| s.screen.lab()), lab::Lab { live: lab::Live::Split, clean: lab::Clean::Region { mode: 4, flags: 0 }, tone: lab::Tone::Darker(2) });
-        for today in [None, Some("garbage"), Some("1,18,1,0,4,0,0")] {
-            configure(config(today));
-            assert_eq!(with(|s| s.screen.lab()), lab::Lab::default(), "{today:?}");
+        configure(config(Some("2,0,0,2,4,0,3,1")));
+        assert_eq!(with(|s| s.screen.lab()), lab::Lab { live: lab::Live::Split, clean: lab::Clean::Both { mode: 4, flags: 0 }, tone: lab::Tone::Darker(2), ink: lab::Ink::Crisp });
+        // a 0.30 shell's seven: ink off, and its live ink in gray the default
+        configure(config(Some("1,12,0,0,3,0,3")));
+        assert_eq!(with(|s| s.screen.lab()), lab::Lab { clean: lab::Clean::Flash, tone: lab::Tone::Darker(2), ..lab::Lab::default() });
+        for given in [None, Some("garbage"), Some("1,0,0,1,18,0,0,0"), Some("0,0,0,1,3,0,0,0,0")] {
+            configure(config(given));
+            assert_eq!(with(|s| s.screen.lab()), lab::Lab::default(), "{given:?}");
         }
         OUT_FD.store(-1, Relaxed);
     }

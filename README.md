@@ -54,20 +54,22 @@ for the screen, so the shell can repaint Grimoire's picture whenever the system 
 the driver (an unknown firmware) the program draws into that file only and the shell shows it.
 
 "Grimoire Lab" (`LabActivity`, Grimoire's icon in negative, a task of its own) holds the display
-lab: how live ink goes (today's dots, the split, or grays in a driver mode of the owner's), how
-ghosts are cleaned (the firmware's flash, a region update in a driver mode of his, or both) and a
-tone curve on the grays. The tablet's launcher shows one icon per package, so its icon is a tiny app
-of its own (`lablauncher/`, `io.github.ganten1998.grimoire.lab`) with no screen: it opens
-Grimoire's `LabActivity` by name (exported, no intent filter) and is gone, or says by a toast that
-Grimoire is not installed. The Lab's Done (or Back) keeps the choice and tells the program at its
-start (`GRIMOIRE_LAB`) and at every resume (the wire's `LAB` record), so it applies without a
-restart; the first option of each is the port as it was, which its Restore and any reboot put back.
+lab: how live ink goes (the dots, or the split), how ghosts are cleaned (a region update in a
+driver mode of the owner's, the firmware's flash, or both), a tone curve on the grays, and how a
+pen stroke settles (Ink: the core's grays, or crisp, crisp + extrude, or binary on the ink's own
+pixels, pencil kept gray: `crates/platform/src/crisp.rs`). The tablet's launcher shows one icon
+per package, so its icon is a tiny app of its own (`lablauncher/`, `io.github.ganten1998.grimoire.lab`)
+with no screen: it opens Grimoire's `LabActivity` by name (exported, no intent filter) and is gone,
+or says by a toast that Grimoire is not installed. The Lab's Done (or Back) keeps the choice and
+tells the program at its start (`GRIMOIRE_LAB`) and at every resume (the wire's `LAB` record), so it
+applies without a restart; its Restore and any reboot put the defaults back: the dots, a region
+clean in mode 3 flags 0 (no ghosts in the 0.30 Lab, as the flash leaves none), no tone, no ink.
 `crates/platform/src/lab.rs` has what each does and what probe 0.9 saw per mode. Only driver modes
 1 to 15 are sent: never 16 to 21 (they change the driver's state), nor 0, 22 and 23 (the driver
-refuses them); 13 and 1, and 8 with flags 9, go with a warning while their option is picked (probe
-0.9 saw 13 and 8 with flags 9 blacken the area, and 1 blank it). Flags are the firmware's own only
-(0, 1, 5, 9, 16). The experimental options start at probe 0.9's best: a region clean in mode 3
-flags 0, live ink in gray in mode 12 flags 0.
+refuses them); 13 and 1, and 8 with flags 9, go with a warning while the region clean is picked
+(probe 0.9 saw 13 and 8 with flags 9 blacken the area, and 1 blank it). Flags are the firmware's
+own only (0, 1, 5, 9, 16). Live ink in gray (mode 12) is gone since 0.31: the driver refused it
+with ENOMEM at every pen update.
 
 ## Building
 
@@ -79,7 +81,7 @@ export ANDROID_HOME=/opt/homebrew/share/android-commandlinetools
 tools/build-native.sh                   # the Rust programs, into the apps' jniLibs (needs rustc 1.97.1, cargo-ndk)
 ./gradlew :app:assembleDebug            # app/build/outputs/apk/debug/app-debug.apk (Grimoire)
 ./gradlew :lablauncher:assembleDebug    # lablauncher/build/outputs/apk/debug/lablauncher-debug.apk (the Grimoire Lab icon)
-./gradlew :app:testDebugUnitTest        # the display lab's refusal lists against the platform's
+./gradlew :app:testDebugUnitTest        # the display lab's refusal lists and defaults against the platform's
 ./gradlew :probe:assembleDebug          # probe/build/outputs/apk/debug/probe-debug.apk
 cargo test -p grimoire-platform         # the platform's host tests (wire format, pen and touch)
 cargo test -p grimoire-fetch            # the curl stand-in's host tests (argument list, exit codes, a local https server)

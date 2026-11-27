@@ -58,10 +58,10 @@ class Wire {
     /** How the tablet is held: quarter turns clockwise from upright, 0..3. */
     fun turn(quarters: Int) { buffer.putShort(TURN).putShort(1).put(quarters.toByte()) }
 
-    /** The display lab's seven numbers (Lab.kt), in their order; sent before every resume. */
+    /** The display lab's eight numbers (Lab.kt), in their order; sent before every resume. */
     fun lab(n: IntArray) {
-        buffer.putShort(LAB).putShort(7)
-        for (i in 0 until 7) buffer.put(n[i].toByte())
+        buffer.putShort(LAB).putShort(Lab.COUNT.toShort())
+        for (i in 0 until Lab.COUNT) buffer.put(n[i].toByte())
     }
 
     companion object {

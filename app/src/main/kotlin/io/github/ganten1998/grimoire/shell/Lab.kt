@@ -7,55 +7,69 @@ import kotlin.math.abs
 
 /**
  * The display lab's settings, as the "Grimoire Lab" screen (LabActivity) keeps them in the app's
- * own storage: seven numbers, in the order of the platform's crates/platform/src/lab.rs, which says
+ * own storage: eight numbers, in the order of the platform's crates/platform/src/lab.rs, which says
  * what each does. The program is told them at its start (GRIMOIRE_LAB, Core.start) and at every
  * resume (Wire.lab, before the resume), so a change made on the Lab is in force when Grimoire is
- * back, without a restart. The first option of each is Grimoire as it was: Restore is the first of
- * each.
+ * back, without a restart. Restore puts the defaults back (DEFAULT).
  *
- * The options hold for one boot of the tablet only: after a reboot they are today's again (the
- * driver mode and flags typed in stay in their fields), so a reboot undoes whatever the Lab chose,
- * also when Grimoire is the first app opened after it.
+ * The options hold for one boot of the tablet only: after a reboot they are the defaults again
+ * (the region clean's mode and flags too, since the default cleaning uses them), so a reboot
+ * undoes whatever the Lab chose, also when Grimoire is the first app opened after it.
  */
 object Lab {
     const val LIVE_FAST_BINARY = 0
-    const val LIVE_FAST_GRAY = 1
+    /** Live ink in gray until 0.30: gone (the driver refused it with ENOMEM at every pen update). */
+    const val LIVE_FAST_GRAY_GONE = 1
     const val LIVE_SPLIT = 2
     const val CLEAN_FLASH = 0
     const val CLEAN_REGION = 1
     const val CLEAN_BOTH = 2
     const val TONE_OFF = 0
     const val TONES = 4
+    const val INK_OFF = 0
+    const val INK_CRISP = 1
+    const val INK_CRISP_EXTRUDE = 2
+    const val INK_BINARY = 3
+    const val INKS = 4
 
-    /** Where each number is: live ink, its mode, its flags, cleaning, its mode, its flags, tone. */
+    /**
+     * Where each number is: live ink, two not used any more (live ink in gray's mode and flags
+     * until 0.30: always 0), cleaning, its mode, its flags, tone, ink.
+     */
     const val LIVE = 0
-    const val LIVE_MODE = 1
-    const val LIVE_FLAGS = 2
     const val CLEAN = 3
     const val CLEAN_MODE = 4
     const val CLEAN_FLAGS = 5
     const val TONE = 6
+    const val INK = 7
+    const val COUNT = 8
+    /** The two numbers not used any more. */
+    val UNUSED = intArrayOf(1, 2)
 
-    /** The three options (the others are an option's mode and flags). */
-    val OPTIONS = intArrayOf(LIVE, CLEAN, TONE)
+    /** The four options (the others are the cleaning's mode and flags). */
+    val OPTIONS = intArrayOf(LIVE, CLEAN, TONE, INK)
+
+    /** The live ink options there are, in the Lab's order. */
+    val LIVES = intArrayOf(LIVE_FAST_BINARY, LIVE_SPLIT)
 
     /**
-     * Today's display (the first option of each), and the experimental modes' first values, from
-     * probe 0.9: live ink in gray in mode 12 with flags 0 (it kept the pen's grays; 8 is black and
-     * white only on this firmware, 14 flashes); cleaning in mode 3 with flags 0 (it flashed only its
-     * own region and fully replaced the old picture, grays kept; 14 did the same).
+     * The defaults (the platform's DEFAULT_NUMBERS): fast binary live ink; a region clean in mode
+     * 3 with flags 0 (in probe 0.9 it flashed only its own region and fully replaced the old
+     * picture, grays kept; in the 0.30 Lab it left no ghosts, as the flash leaves none); no tone; no ink.
      */
-    val TODAY: IntArray get() = intArrayOf(LIVE_FAST_BINARY, 12, 0, CLEAN_FLASH, 3, 0, TONE_OFF)
+    val DEFAULT: IntArray get() = intArrayOf(LIVE_FAST_BINARY, 0, 0, CLEAN_REGION, 3, 0, TONE_OFF, INK_OFF)
 
-    private val KEYS = arrayOf("live", "live_mode", "live_flags", "clean", "clean_mode", "clean_flags", "tone")
+    private val KEYS = arrayOf("live", "live_mode", "live_flags", "clean", "clean_mode", "clean_flags", "tone", "ink")
     private const val BOOT_COUNT = "boot_count"
     /**
-     * Which first values the kept numbers were saved under: whatever a 0.29 build kept (its first
-     * values were 8, 1 and 4, 0, and it took modes 0, 22 and 23) gives way to today's display and
-     * today's first values.
+     * Which build the kept numbers were saved by: what a 0.29 build kept (below SAVED_BY_030; its
+     * first values were 8, 1 and 4, 0, and it took modes 0, 22 and 23) gives way to the defaults; a
+     * 0.30 build's (SAVED_BY_030) are kept, but for its live ink in gray, which is the default live
+     * ink now, and the ink it did not have, which is off.
      */
-    private const val DEFAULTS = "defaults"
-    private const val DEFAULTS_NOW = 3
+    private const val SAVED_BY = "defaults"
+    private const val SAVED_BY_NOW = 4
+    private const val SAVED_BY_030 = 3
     private const val BOOT_AT = "boot_at"
     /** Two readings of when this boot began differ by less than this within one boot (ms). */
     private const val BOOT_SLACK_MS = 10_000L
@@ -98,13 +112,12 @@ object Lab {
     }
 
     /**
-     * The warnings (`caution`) for the experimental options in use in `n`, as what and why: live ink
-     * while it is fast gray, cleaning while it is a region clean (alone or with the flash). None for
-     * an option not in use, whatever its mode and flags fields hold: nothing is sent in them, and the
-     * platform warns the same way (crates/platform/src/lab.rs, `ok`).
+     * The warnings (`caution`) for the options in use in `n`, as what and why: cleaning while it is
+     * a region clean (alone or with the flash). None while it is the flash alone, whatever its mode
+     * and flags fields hold: nothing is sent in them, and the platform warns the same way
+     * (crates/platform/src/lab.rs, `ok`).
      */
     fun cautions(n: IntArray): List<Pair<String, String>> = listOfNotNull(
-        if (n[LIVE] == LIVE_FAST_GRAY) caution(n[LIVE_MODE], n[LIVE_FLAGS])?.let { "live ink" to it } else null,
         if (n[CLEAN] == CLEAN_REGION || n[CLEAN] == CLEAN_BOTH) caution(n[CLEAN_MODE], n[CLEAN_FLAGS])?.let { "cleaning" to it } else null,
     )
 
@@ -113,16 +126,16 @@ object Lab {
         "0: refused by the driver (EINVAL); refused here",
         "1: flashes the area to blank (warned)",
         "2: like mode 7 (sweep A)",
-        "3: flashes only its own region and fully replaces the old picture, grays kept: the region clean to try first (a second white cleans the faint ghost)",
+        "3: flashes only its own region and fully replaces the old picture, grays kept: the region clean (the default since 0.31; no ghosts in the 0.30 Lab)",
         "4: like mode 7 (sweep A)",
         "5: like mode 7 (sweep A)",
         "6: like mode 7 (sweep A)",
-        "7: today's gray update: grays kept",
+        "7: the gray update: grays kept",
         "8: sweep A like 7; sweep B black and white only, like 9 (flags 0, 1); flags 9 turns the area black (warned)",
-        "9: today's live ink, black and white dots",
+        "9: live ink, black and white dots",
         "10: like mode 7 (sweep A)",
         "11: like mode 7 (sweep A)",
-        "12: sweep A like 7; grays kept in sweep B (flags 0, 1): the fast gray to try",
+        "12: sweep A like 7; grays kept in sweep B (flags 0, 1); refused as live ink (ENOMEM)",
         "13: turns the area black (warned)",
         "14: flashes only its own region, grays kept: a region clean like 3",
         "15: accepted, no visible change",
@@ -130,6 +143,10 @@ object Lab {
         "22: refused by the driver (EINVAL); refused here",
         "23: refused by the driver (EINVAL); refused here",
     )
+
+    /** The probe section's note on the option that is gone. */
+    const val FAST_GRAY_GONE =
+        "Fast gray live ink is gone: in the 0.30 Lab the driver refused mode 12 with ENOMEM at every pen update."
 
     /** Why flags are refused, in the Lab's words. */
     const val FLAGS_WHY = "the firmware only ever sends flags 0, 1, 5, 9 and 16"
@@ -144,27 +161,40 @@ object Lab {
     private fun bootAt(): Long = System.currentTimeMillis() - SystemClock.elapsedRealtime()
 
     /**
-     * The numbers in force: as kept, but the options today's when they were kept in another boot
-     * (the system's boot count differs, or when the boot began does), all today's when a 0.29
-     * build kept them (DEFAULTS), and today's for any number the platform would not take.
+     * The numbers in force: as kept (`fromKept`), the defaults when they were kept in another boot
+     * (the system's boot count differs, or when the boot began does).
      */
     fun load(context: Context): IntArray {
-        val today = TODAY
         val n = try {
             val p = prefs(context)
-            val kept = IntArray(KEYS.size) { p.getInt(KEYS[it], today[it]) }
+            val d = DEFAULT
+            val kept = IntArray(COUNT) { if (it in UNUSED) 0 else p.getInt(KEYS[it], d[it]) }
             val count = bootCount(context)
             val keptCount = p.getInt(BOOT_COUNT, -1)
             val sameCount = count < 0 || keptCount < 0 || count == keptCount
             val sameAt = abs(p.getLong(BOOT_AT, Long.MIN_VALUE / 2) - bootAt()) < BOOT_SLACK_MS
-            if (!sameCount || !sameAt) for (at in OPTIONS) kept[at] = today[at]
-            if (p.getInt(DEFAULTS, 0) < DEFAULTS_NOW) today else kept
-        } catch (_: Throwable) { return today }
-        if (n[LIVE] !in 0..2) n[LIVE] = today[LIVE]
-        if (n[CLEAN] !in 0..2) n[CLEAN] = today[CLEAN]
-        if (n[TONE] !in 0 until TONES) n[TONE] = today[TONE]
-        for (at in intArrayOf(LIVE_MODE, CLEAN_MODE)) if (!modeAllowed(n[at])) n[at] = today[at]
-        for (at in intArrayOf(LIVE_FLAGS, CLEAN_FLAGS)) if (!flagsAllowed(n[at])) n[at] = today[at]
+            fromKept(kept, p.getInt(SAVED_BY, 0), sameCount && sameAt)
+        } catch (_: Throwable) { DEFAULT }
+        return n
+    }
+
+    /**
+     * The numbers kept (`kept`, by the build `savedBy` names, in this boot or not) as the ones in
+     * force: the defaults for a 0.29 build's, and for any kept in another boot; else as kept, but
+     * the default for any number the platform would not take, live ink in gray included (an older
+     * build's), and 0 for the two numbers not used any more.
+     */
+    fun fromKept(kept: IntArray, savedBy: Int, sameBoot: Boolean): IntArray {
+        val d = DEFAULT
+        if (savedBy < SAVED_BY_030 || !sameBoot) return d
+        val n = kept.copyOf(COUNT)
+        for (at in UNUSED) n[at] = 0
+        if (n[LIVE] !in LIVES) n[LIVE] = d[LIVE]
+        if (n[CLEAN] !in 0..2) n[CLEAN] = d[CLEAN]
+        if (n[TONE] !in 0 until TONES) n[TONE] = d[TONE]
+        if (n[INK] !in 0 until INKS) n[INK] = d[INK]
+        if (!modeAllowed(n[CLEAN_MODE])) n[CLEAN_MODE] = d[CLEAN_MODE]
+        if (!flagsAllowed(n[CLEAN_FLAGS])) n[CLEAN_FLAGS] = d[CLEAN_FLAGS]
         return n
     }
 
@@ -172,31 +202,34 @@ object Lab {
     fun save(context: Context, n: IntArray) {
         try {
             val e = prefs(context).edit()
-            for (i in KEYS.indices) e.putInt(KEYS[i], n[i])
+            for (i in KEYS.indices) if (i in UNUSED) e.remove(KEYS[i]) else e.putInt(KEYS[i], n[i])
             e.putInt(BOOT_COUNT, bootCount(context))
             e.putLong(BOOT_AT, bootAt())
-            e.putInt(DEFAULTS, DEFAULTS_NOW)
+            e.putInt(SAVED_BY, SAVED_BY_NOW)
             e.commit()
         } catch (_: Throwable) { }
     }
 
-    /** Whether two sets of numbers show the same display (an option's mode and flags count only under it). */
+    /** Whether two sets of numbers show the same display (the cleaning's mode and flags count only under it). */
     fun sameDisplay(a: IntArray, b: IntArray): Boolean = describe(a) == describe(b)
 
     /** The settings in words, as the Lab's status line has them. */
     fun describe(n: IntArray): String {
+        val d = DEFAULT
+        fun mark(at: Int) = if (n[at] == d[at] &&
+            (at != CLEAN || (n[CLEAN_MODE] == d[CLEAN_MODE] && n[CLEAN_FLAGS] == d[CLEAN_FLAGS]))) " (default)" else ""
         val live = when (n[LIVE]) {
-            LIVE_FAST_GRAY -> "fast gray in mode ${n[LIVE_MODE]}, flags ${n[LIVE_FLAGS]}"
             LIVE_SPLIT -> "split"
-            else -> "fast binary (today)"
+            else -> "fast binary"
         }
         val clean = when (n[CLEAN]) {
             CLEAN_REGION -> "region clean in mode ${n[CLEAN_MODE]}, flags ${n[CLEAN_FLAGS]}"
             CLEAN_BOTH -> "region clean in mode ${n[CLEAN_MODE]}, flags ${n[CLEAN_FLAGS]}, then the flash"
-            else -> "firmware flash (today)"
+            else -> "firmware flash"
         }
-        val tone = when (n[TONE]) { 1 -> "darker A"; 2 -> "darker B"; 3 -> "darker C"; else -> "off (today)" }
-        return "live ink $live; cleaning $clean; tone $tone"
+        val tone = when (n[TONE]) { 1 -> "darker A"; 2 -> "darker B"; 3 -> "darker C"; else -> "off" }
+        val ink = when (n[INK]) { INK_CRISP -> "crisp"; INK_CRISP_EXTRUDE -> "crisp + extrude"; INK_BINARY -> "binary"; else -> "off" }
+        return "live ink $live${mark(LIVE)}; cleaning $clean${mark(CLEAN)}; tone $tone${mark(TONE)}; ink $ink${mark(INK)}"
     }
 
     /** GRIMOIRE_LAB: the numbers split by commas. */

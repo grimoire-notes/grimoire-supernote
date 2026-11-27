@@ -28,7 +28,7 @@ import android.widget.TextView
  * shows one icon per package), so it is exported with no intent filter. Whoever opens it, it only
  * shows the options: it reads nothing from the intent, and nothing applies until Done. Nothing
  * picked or typed here is in force until Done (or Back) keeps it, so a number half typed never is;
- * Restore keeps today's display at once. Grimoire takes what is kept when it is back in front (its
+ * Restore keeps the defaults at once. Each option's default is listed first. Grimoire takes what is kept when it is back in front (its
  * resume), with no restart. The Lab is a task of its own (the manifest), so Home and then
  * Grimoire's icon goes to the notebook, and Done brings Grimoire's task forward (or starts it).
  * Nothing here touches the panel or the driver itself.
@@ -41,7 +41,7 @@ class LabActivity : Activity() {
     private val fields = ArrayList<Field>()
     private val groups = ArrayList<Pair<Int, RadioGroup>>()
 
-    /** A number field: which of the seven numbers it holds, and whether it is a mode (else flags). */
+    /** A number field: which of the eight numbers it holds, and whether it is a mode (else flags). */
     private class Field(val at: Int, val mode: Boolean, val edit: EditText, val what: String)
 
     override fun onCreate(saved: Bundle?) {
@@ -57,45 +57,56 @@ class LabActivity : Activity() {
         box.addView(text(
             "Display tests for this tablet. Live ink is how a stroke shows while the pen draws it. Cleaning is " +
                 "what wipes the pale ghosts that gray updates leave behind. Tone darkens the grays (white and " +
-                "black stay). Nothing changes until you tap Done (or Back): then Grimoire uses your choice as " +
-                "soon as it is back, without a restart. The first option of each is Grimoire as it was: " +
-                "\"Restore today's display\" puts all three back at once. A reboot does too. Driver modes 0, " +
-                "22 and 23 are refused (the driver refuses them), and so are 16 to 21 (they change the " +
-                "driver's state) and flags other than 0, 1, 5, 9 and 16 (the only ones the firmware sends). " +
-                "Modes 13 and 1, and mode 8 with flags 9, are taken with a warning while their option is " +
-                "picked: probe 0.9 saw 13 and 8 with flags 9 turn the area black, and 1 flash it to blank.", 17f), gap(24))
+                "black stay). Ink is how a pen stroke settles when you pause: the core's soft gray edges, or " +
+                "darker and harder, like the notes app's pens. Nothing changes until you tap Done (or Back): " +
+                "then Grimoire uses your choice as soon as it is back, without a restart. The first choice of " +
+                "each is the default: \"Restore the defaults\" puts all four back at once. A reboot does too. " +
+                "For the region clean, driver modes 0, 22 and 23 are refused (the driver refuses them), and so " +
+                "are 16 to 21 (they change the driver's state) and flags other than 0, 1, 5, 9 and 16 (the " +
+                "only ones the firmware sends). Modes 13 and 1, and mode 8 with flags 9, are taken with a " +
+                "warning: probe 0.9 saw 13 and 8 with flags 9 turn the area black, and 1 flash it to blank.", 17f), gap(24))
 
         box.addView(text("Live ink", 22f, bold = true), gap(48))
         box.addView(choices(Lab.LIVE, listOf(
-            "Fast binary, dithered (today)",
-            "Fast gray in mode N, flags F (experimental): the pen's grays as they are, no dots. Mode 12 kept " +
-                "grays in probe 0.9; mode 8 is black and white only on this firmware, 14 flashes; expect trails",
-            "Split: left half the Kindle's rule (only changed pixels), right half today (current test)")))
-        box.addView(numbers("Fast gray:", Lab.LIVE_MODE, Lab.LIVE_FLAGS, "live ink"))
+            Lab.LIVE_FAST_BINARY to "Fast binary, dithered (default)",
+            Lab.LIVE_SPLIT to "Split: left half the Kindle's rule (only changed pixels), right half dithered")))
 
         box.addView(text("Cleaning", 22f, bold = true), gap(48))
         box.addView(choices(Lab.CLEAN, listOf(
-            "Firmware flash (today): the whole panel",
-            "Region clean in mode N, flags F (experimental): the refreshed area again as one driver update, " +
-                "no whole-panel flash. Mode 3 flashed only its own region and replaced the old picture in " +
-                "probe 0.9, grays kept; 14 did the same",
-            "Both: the region clean, then the firmware flash")))
+            Lab.CLEAN_REGION to "Region clean in mode N, flags F (default: mode 3, flags 0): the refreshed area " +
+                "again as one driver update, no whole-panel flash. No ghosts in the 0.30 Lab; mode 14 does the same",
+            Lab.CLEAN_FLASH to "Firmware flash: the whole panel",
+            Lab.CLEAN_BOTH to "Both: the region clean, then the firmware flash")))
         box.addView(numbers("Region clean:", Lab.CLEAN_MODE, Lab.CLEAN_FLAGS, "cleaning"))
 
         box.addView(text("Tone of grays", 22f, bold = true), gap(48))
         box.addView(choices(Lab.TONE, listOf(
-            "Off (today)",
-            "Darker A: mild (gamma 1.25 on darkness)",
-            "Darker B: medium (gamma 1.5)",
-            "Darker C: strong (gamma 1.8)")))
+            0 to "Off (default)",
+            1 to "Darker A: mild (gamma 1.25 on darkness)",
+            2 to "Darker B: medium (gamma 1.5)",
+            3 to "Darker C: strong (gamma 1.8)")))
+
+        box.addView(text("Ink", 22f, bold = true), gap(48))
+        box.addView(text(
+            "How a pen stroke settles, on its own pixels only: the paper, the rulings and pencil stay as they " +
+                "are (pencil is told apart by its paper grain), and erasing gives the paper back. Only what you " +
+                "write after the page was drawn whole settles crisp: the strokes already on a page you open, " +
+                "turn to or zoom show soft as before.", 17f), gap(8))
+        box.addView(choices(Lab.INK, listOf(
+            Lab.INK_OFF to "Off (default): the core's grays, soft anti-aliased edges",
+            Lab.INK_CRISP to "Crisp: the stroke's body black (from level 5 darkness), its faint outer edge back to paper",
+            Lab.INK_CRISP_EXTRUDE to "Crisp + extrude: crisp, and one pixel more black into the stroke's own edge " +
+                "(the one to try for wet black)",
+            Lab.INK_BINARY to "Binary ink: black from half dark, else paper, no gray edge at all")))
 
         box.addView(text("What probe 0.9 saw, mode by mode", 22f, bold = true), gap(48))
+        box.addView(text(Lab.FAST_GRAY_GONE, 16f), gap(8))
         box.addView(text(Lab.PROBE_09.joinToString("\n"), 16f), gap(8))
 
         status = text("", 17f)
         box.addView(status, gap(32))
         val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        buttons.addView(button("Restore today's display") { restore() })
+        buttons.addView(button("Restore the defaults") { restore() })
         buttons.addView(button("Done: back to Grimoire") { done() },
             LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = 48 })
         box.addView(buttons, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = 32 })
@@ -105,7 +116,7 @@ class LabActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        // (kept meanwhile by another way in, or put back to today's by a reboot)
+        // (kept meanwhile by another way in, or put back to the defaults by a reboot)
         inForce = Lab.load(this)
         say()
     }
@@ -133,25 +144,25 @@ class LabActivity : Activity() {
 
     private fun choiceId(at: Int, i: Int) = 1000 * (at + 1) + i
 
-    /** One option out of `labels` for number `at` (kept by Done). */
-    private fun choices(at: Int, labels: List<String>) = RadioGroup(this).apply {
+    /** One option out of `options` (its value and label, the default first) for number `at` (kept by Done). */
+    private fun choices(at: Int, options: List<Pair<Int, String>>) = RadioGroup(this).apply {
         orientation = RadioGroup.VERTICAL
-        labels.forEachIndexed { i, label ->
+        for ((value, label) in options) {
             addView(RadioButton(this@LabActivity).apply {
-                id = choiceId(at, i)
+                id = choiceId(at, value)
                 text = label; textSize = 19f; setTextColor(Color.BLACK)
                 setPadding(16, 18, 0, 18)
-                isChecked = n[at] == i
+                isChecked = n[at] == value
             })
         }
         setOnCheckedChangeListener { _, id ->
-            val i = id - choiceId(at, 0)
-            if (i in labels.indices && n[at] != i) { n[at] = i; say() }
+            val value = id - choiceId(at, 0)
+            if (options.any { it.first == value } && n[at] != value) { n[at] = value; say() }
         }
         groups.add(at to this)
     }
 
-    /** The driver mode and flags fields of an experimental option. */
+    /** The driver mode and flags fields of the region clean. */
     private fun numbers(label: String, modeAt: Int, flagsAt: Int, what: String) = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
@@ -206,22 +217,22 @@ class LabActivity : Activity() {
     }
 
     /**
-     * A warning for each experimental option picked on the screen whose mode and flags (as the
-     * screen shows them) probe 0.9 saw blacken or blank the area; none for an option not picked
-     * (Lab.cautions). They do not stop Done: they are his to try.
+     * A warning for the region clean, when it is picked on the screen and its mode and flags (as
+     * the screen shows them) are ones probe 0.9 saw blacken or blank the area (Lab.cautions). It
+     * does not stop Done: they are his to try.
      */
     private fun cautions(): List<String> =
         Lab.cautions(n).map { (what, why) -> "Warning for $what: $why (allowed; Restore undoes it)." }
 
-    /** Today's display at once: the first option of each, kept now (the numbers typed stay). */
+    /** The defaults at once, the region clean's mode and flags with them (3 and 0), kept now. */
     private fun restore() {
-        for (at in Lab.OPTIONS) n[at] = Lab.TODAY[at]
+        val d = Lab.DEFAULT
+        d.copyInto(n)
         for ((at, group) in groups) group.check(choiceId(at, n[at]))
-        val keep = inForce.copyOf()
-        for (at in Lab.OPTIONS) keep[at] = Lab.TODAY[at]
-        Lab.save(this, keep)
+        for (f in fields) f.edit.setText(n[f.at].toString())
+        Lab.save(this, d)
         inForce = Lab.load(this)
-        say("Restored: today's display. Done goes back to Grimoire.")
+        say("Restored: the defaults. Done goes back to Grimoire.")
     }
 
     /** Keeps what the screen shows and goes back to Grimoire, unless a number field holds one that is refused. */
