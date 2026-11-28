@@ -34,7 +34,7 @@ git clone --recurse-submodules <this repo>      # or, in a clone made without: g
 
 `crates/platform` and `crates/grimoire-tablet` depend on `core/rust` with the core's
 `external-platform` feature. Everything the port needs is in the core (its pull requests 68, 69, 72
-and 73, merged 2026-11-13; 284, 288, 290, 294, 296, 298, 305 and 310, merged for 2.3). While 2.3 is
+and 73, merged 2026-11-13; 284, 288, 290, 294, 296, 298, 305, 310 and 327, merged for 2.3). While 2.3 is
 in beta the submodule sits on a commit of the core's `release/2.3.0`; otherwise it follows `main`.
 
 A change the port needs in the core is made in the public repo, by its rules (an issue, a branch, a
