@@ -255,9 +255,9 @@ const TURN_WHOLES: u8 = 3;
 /// How long after a turn's first whole picture the core's whole pictures want no clean of their own
 /// (ms): its repeat of the turned screen comes within a second or two (the turns of 2026-11-28).
 const TURN_QUIET_MS: u32 = 2500;
-/// How long after a turn's first whole picture the core draws it again in its own tones (ms): past
-/// the system's redraw of the shell's layer, which follows that picture within a few tenths.
-const TURN_TONE_MS: u32 = 1200;
+/// How long after a turn's first whole picture its clean is due (ms): past the system's redraw of
+/// the shell's layer, which begins within a tenth of a second of that picture and takes a few.
+const TURN_CLEAN_MS: u32 = 600;
 
 /// What `ink_rows` leaves in its output for a pixel it did not move: a fast frame's pixels are only
 /// ever 0 and 255.
@@ -453,10 +453,10 @@ pub(crate) struct Screen {
     /// old layout's afterimage, as the owner's tests of 2026-11-28 showed), and the core's repeat of
     /// it in the moments after (TURN_QUIET_MS)
     turn_quiet_until: u32,
-    /// when (now_ms) the whole picture goes out again in the core's own tones after a turn: the
-    /// system's redraw of the shell's layer left its own tones on the panel, and a part the core
-    /// redraws later (the status bar's boxes, hidden) would stand out from them (0 none)
-    tone_repaint_at: u32,
+    /// when (now_ms) a turn's clean is due: the core's cleaning (the display lab's, a region clean
+    /// by default) after the system's redraw of the shell's layer, so the panel is left in the
+    /// core's tones, without the traces a plain repaint over the system's leaves (0 none)
+    turn_clean_at: u32,
     /// after a wake: the core's whole pictures still to be forced, and when the wake was (now_ms)
     waking: Waking,
     woke_at: u32,
@@ -803,15 +803,14 @@ impl Screen {
         self.rot
     }
 
-    /// How long until the turned picture is to go out again in the core's tones (`tone_repaint_at`):
-    /// 0 when it is due, None when none is.
-    pub(crate) fn tone_repaint_wait(&self, now: u32) -> Option<u32> {
-        (self.tone_repaint_at != 0).then(|| (self.tone_repaint_at.wrapping_sub(now) as i32).max(0) as u32)
+    /// How long until a turn's clean is due (`turn_clean_at`): 0 when it is, None when none is.
+    pub(crate) fn turn_clean_wait(&self, now: u32) -> Option<u32> {
+        (self.turn_clean_at != 0).then(|| (self.turn_clean_at.wrapping_sub(now) as i32).max(0) as u32)
     }
 
-    /// The tone repaint is done, or not needed any more (a whole picture went out meanwhile).
-    pub(crate) fn tone_repaint_take(&mut self) {
-        self.tone_repaint_at = 0;
+    /// The turn's clean was asked for, or is not needed any more (one was asked for meanwhile).
+    pub(crate) fn turn_clean_take(&mut self) {
+        self.turn_clean_at = 0;
     }
 
     /// A whole picture just after a turn (`turn_quiet_until`): its clean is the system's redraw of
@@ -908,7 +907,7 @@ impl Screen {
     pub(crate) fn slept(&mut self) {
         self.waking.end();
         // (the wake draws the whole picture again anyway)
-        self.tone_repaint_at = 0;
+        self.turn_clean_at = 0;
         self.strokes_told();
         self.settles_told();
         // (the whole picture is drawn again at the wake, the keep-awake's two pixels with it, and
@@ -1928,7 +1927,7 @@ impl Screen {
             if std::mem::take(&mut self.relayer_due) {
                 self.relayer_now = true;
                 self.turn_quiet_until = now_ms().wrapping_add(TURN_QUIET_MS).max(1);
-                self.tone_repaint_at = now_ms().wrapping_add(TURN_TONE_MS).max(1);
+                self.turn_clean_at = now_ms().wrapping_add(TURN_CLEAN_MS).max(1);
             }
         }
         match result {
@@ -3686,13 +3685,13 @@ pub(crate) mod tests {
         assert!(!s.relayer_now, "a part of the screen is not the turn's picture");
         s.present(&turned, Rect { x: 0, y: 0, w: ph, h: pw }, RefreshMode::Full, false);
         assert!(std::mem::take(&mut s.relayer_now), "the turn's whole picture went out");
-        // and its repaint in the core's own tones is due a moment later, once
-        let wait = s.tone_repaint_wait(now_ms()).expect("a tone repaint is due after the turn");
-        assert!(wait > TURN_TONE_MS / 2 && wait <= TURN_TONE_MS, "{wait}");
-        s.tone_repaint_at = now_ms().wrapping_sub(1).max(1);
-        assert_eq!(s.tone_repaint_wait(now_ms()), Some(0));
-        s.tone_repaint_take();
-        assert_eq!(s.tone_repaint_wait(now_ms()), None);
+        // and its clean is due a moment later, once
+        let wait = s.turn_clean_wait(now_ms()).expect("a clean is due after the turn");
+        assert!(wait > TURN_CLEAN_MS / 2 && wait <= TURN_CLEAN_MS, "{wait}");
+        s.turn_clean_at = now_ms().wrapping_sub(1).max(1);
+        assert_eq!(s.turn_clean_wait(now_ms()), Some(0));
+        s.turn_clean_take();
+        assert_eq!(s.turn_clean_wait(now_ms()), None);
         // once for each turn
         s.present(&turned, Rect { x: 0, y: 0, w: ph, h: pw }, RefreshMode::Full, false);
         assert!(!s.relayer_now);

@@ -241,31 +241,23 @@ fn flash_wake_in(s: &mut State) -> Option<u32> {
     } else {
         None
     };
-    // (a tone repaint due but held for the pen is looked at again shortly)
-    let tone = s.screen.tone_repaint_wait(now).map(|w| if w == 0 { TONE_RETRY_MS } else { w });
-    [flash, s.pens.stats.wake_in(now), tone].into_iter().flatten().min()
+    let turn = s.screen.turn_clean_wait(now);
+    [flash, s.pens.stats.wake_in(now), turn].into_iter().flatten().min()
 }
 
-/// How often a tone repaint held for the pen is looked at again (ms).
-const TONE_RETRY_MS: u32 = 200;
-
 /// After a turn the panel shows the system's redraw of the shell's layer, in the system's tones
-/// (screen.rs, tone_repaint_at): the core's picture goes out again in its own, once, without a
-/// flash, when the panel is the app's and the pen lets it (the flash's own gate). Else a part the
-/// core redraws later stands out from what is around it: the owner saw the status bar's boxes left
-/// as dark rectangles when the bar was hidden in side mode (0.40).
-fn tone_round(s: &mut State) {
+/// (screen.rs, turn_clean_at): when its clean is due, the core's cleaning is wanted, as after any
+/// whole picture, and goes when the pen lets it (flash_round). The owner's tests of 0.40 and 0.41:
+/// without it, the status bar's boxes redrawn later (hidden in side mode) stood out from the
+/// system's tones, and a plain repaint over them left a faint shadow.
+fn turn_clean_round(s: &mut State) {
     let now = now_ms();
-    if s.screen.tone_repaint_wait(now) != Some(0) || !panel_ours(&s.pens) || !s.screen.driver() {
+    if s.screen.turn_clean_wait(now) != Some(0) {
         return;
     }
-    if flash::gate(&s.pens.pen_now(now), 0).is_some() {
-        return;
-    }
-    s.screen.tone_repaint_take();
-    if s.screen.repaint() {
-        qlog_str("display: the turned picture again in the core's own tones, after the system's redraw");
-    }
+    s.screen.turn_clean_take();
+    s.flashes.want(now);
+    qlog_str("display: the turn's clean wanted, after the system's redraw");
 }
 
 /// Before the core starts: where the panel, the shell's records and the shared screen are.
@@ -647,12 +639,12 @@ impl Platform for Tablet {
                 s.pens.exposed = false;
                 if !s.pens.away && !s.screen.waking() && s.screen.repaint() {
                     s.flashes.want(now_ms());
-                    // (that repaint is in the core's tones too)
-                    s.screen.tone_repaint_take();
+                    // (that flash cleans the turn too)
+                    s.screen.turn_clean_take();
                 }
             }
+            turn_clean_round(s);
             flash_round(s);
-            tone_round(s);
             got
         })
     }
