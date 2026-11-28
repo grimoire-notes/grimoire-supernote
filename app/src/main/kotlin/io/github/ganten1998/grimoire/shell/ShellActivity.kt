@@ -375,17 +375,16 @@ class ShellActivity : Activity(), Core.Listener {
      * holds the picture from before the turn, and the panel's own redraws and flashes bring that
      * copy's lines back as a rough afterimage of the old layout: the owner saw it after every turn,
      * and the system's status bar, whose coming redraws the layer, cleared it (2026-11-28). So the
-     * same here: the core is told the system draws (LIFE_COVERED), the layer is redrawn from the
-     * new picture (the system shows it in its own tones), and a moment later the panel is handed
-     * back for a clean picture in the core's (LIFE_EXPOSED: its repaint and a flash). A pen or
-     * finger meanwhile hands it back sooner, as after the bar.
+     * layer is redrawn from the new picture now, at once. The turn's own clean, which the core says
+     * a few tenths of a second after its whole picture, comes after it. (0.37 also told the core
+     * the system drew, waited 700 ms and asked for a repaint and a second flash: the owner found
+     * the turn too slow that way.)
      */
     override fun onRelayer() {
         if (!core.running || !hasWindowFocus() || lostFocus) return
-        screen.systemCovers("the tablet turned; the layer is redrawn from the new picture")
+        lifeNote("shell: the tablet turned; the layer is redrawn from the new picture")
         behind = false
         screen.invalidate()
-        screen.postDelayed({ if (core.running && hasWindowFocus() && !lostFocus) screen.relayered() }, RELAYER_SETTLE_MS)
     }
 
     override fun onFlash() {
@@ -506,9 +505,6 @@ class ShellActivity : Activity(), Core.Listener {
         const val TRIGGER_LEFT = 0x2fe
         /** The system launcher's word that its side bar or status bar shows (extra "show", a boolean). */
         const val SYSTEM_BARS = "com.ratta.supernote.launcher.slidebarstatusbarstate"
-        /** From the layer's redraw after a turn to the clean picture asked for: past the system's own
-         *  redraw of it (a gray waveform's length and a little more; to be measured). */
-        const val RELAYER_SETTLE_MS = 700L
     }
 
     // ---- keyboards and controllers ------------------------------------------------------------------

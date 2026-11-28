@@ -67,9 +67,6 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
 
     fun barsForgotten() { barsShowing = false }
 
-    /** The layer was redrawn after a turn (ShellActivity, onRelayer): the panel is the core's again. */
-    fun relayered() = exposed("the layer follows the turn")
-
     /** A pen or finger that is the app's. */
     private fun uncover() = exposed("input is the app's again")
 
