@@ -438,10 +438,12 @@ impl Platform for Tablet {
         status
     }
     fn display_present(&self, screen: &Canvas, r: Rect, mode: RefreshMode) {
-        let (word, fd, changed) = with(|s| {
+        let (word, fd, changed, relayer) = with(|s| {
             let away = s.pens.away;
             panel_news(s);
             let word = s.screen.present(screen, r, mode, away);
+            // (a turn's first whole picture went out: the shell redraws its own layer from it)
+            let relayer = std::mem::take(&mut s.screen.relayer_now);
             let now = now_ms();
             if !away {
                 if mode == RefreshMode::Fast {
@@ -472,10 +474,13 @@ impl Platform for Tablet {
             if changed {
                 s.told_changed = now | 1;
             }
-            (word, s.output_fd, changed)
+            (word, s.output_fd, changed, relayer)
         });
         if changed {
             say(fd, "changed");
+        }
+        if relayer {
+            say(fd, "relayer");
         }
         match word {
             screen::Word::None => {}

@@ -436,6 +436,12 @@ pub(crate) struct Screen {
     turn_wholes: u8,
     turned_at: u32,
     turns_told: u32,
+    /// a turn whose first whole gray picture has not gone out yet (`relayer_due`), and one whose
+    /// picture just went out (`relayer_now`, which lib.rs takes and tells the shell: the system's
+    /// copy of the shell's window still holds the picture before the turn, and the panel's own
+    /// redraws and flashes bring that copy's lines back as an afterimage until it is redrawn)
+    relayer_due: bool,
+    pub(crate) relayer_now: bool,
     /// after a wake: the core's whole pictures still to be forced, and when the wake was (now_ms)
     waking: Waking,
     woke_at: u32,
@@ -764,6 +770,7 @@ impl Screen {
         self.shadow.forget("a turn");
         if rot != self.rot {
             self.rot = rot;
+            self.relayer_due = true;
             let (w, h) = self.logical();
             qlog_str(&format!("display: turned {rot} quarters, the logical screen is {w}x{h}"));
             if self.turns_told < TURNS_TOLD {
@@ -1880,6 +1887,10 @@ impl Screen {
         // says, as staged: the pen's updates may go by the core's rule from here on.
         if !fast && r.w == self.w && r.h == self.h && matches!(result, Ok(Presented::Sent | Presented::Unchanged)) {
             self.shadow.learn();
+            // (the turn's picture is on the panel: the shell's layer is to follow it now)
+            if std::mem::take(&mut self.relayer_due) {
+                self.relayer_now = true;
+            }
         }
         match result {
             Ok(Presented::Unchanged) if !fast => {
@@ -3612,6 +3623,33 @@ pub(crate) mod tests {
         assert_eq!(&plane_of(gray, &s)[corner..corner + 2], &[own[0] >> 4, own[1] >> 4][..]);
         s.present(&paper, Rect { x: 0, y: 0, w: 6, h: 3 }, RefreshMode::Fast, false);
         assert_eq!(&plane_of(gray, &s)[corner..corner + 2], &[own[0] >> 4, own[1] >> 4][..]);
+    }
+
+    #[test]
+    fn the_shell_hears_of_a_turn_once_its_first_whole_picture_went_out() {
+        let (pw, ph) = (64, 48);
+        let (mut s, _gray, _fast, _planes) = through_stand_ins(pw, ph, 0, 0);
+        let page = plain(pw, ph, 200);
+        s.present(&page, Rect { x: 0, y: 0, w: pw, h: ph }, RefreshMode::Full, false);
+        assert!(!s.relayer_now, "no turn yet");
+        // a call that turns nothing says nothing
+        s.set_rotation(0);
+        s.present(&page, Rect { x: 0, y: 0, w: pw, h: ph }, RefreshMode::Full, false);
+        assert!(!s.relayer_now);
+        // a turn: not at the turn itself, nor at a part of the screen, but at the whole picture
+        s.set_rotation(1);
+        assert!(!s.relayer_now);
+        let turned = plain(ph, pw, 180);
+        s.present(&turned, Rect { x: 0, y: 0, w: 10, h: 10 }, RefreshMode::Ui, false);
+        assert!(!s.relayer_now, "a part of the screen is not the turn's picture");
+        s.present(&turned, Rect { x: 0, y: 0, w: ph, h: pw }, RefreshMode::Full, false);
+        assert!(std::mem::take(&mut s.relayer_now), "the turn's whole picture went out");
+        // once for each turn
+        s.present(&turned, Rect { x: 0, y: 0, w: ph, h: pw }, RefreshMode::Full, false);
+        assert!(!s.relayer_now);
+        s.set_rotation(0);
+        s.present(&page, Rect { x: 0, y: 0, w: pw, h: ph }, RefreshMode::Full, false);
+        assert!(s.relayer_now, "the turn back");
     }
 
     #[test]
