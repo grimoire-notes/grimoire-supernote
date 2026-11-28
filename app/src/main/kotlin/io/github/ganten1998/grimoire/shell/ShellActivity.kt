@@ -1,6 +1,7 @@
 package io.github.ganten1998.grimoire.shell
 
 import android.app.Activity
+import android.bluetooth.BluetoothAdapter
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -12,6 +13,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.input.InputManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
@@ -63,6 +65,53 @@ class ShellActivity : Activity(), Core.Listener {
             val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
             if (core.running) { wire.battery(if (level < 0 || scale <= 0) -1 else level * 100 / scale, charging); core.send(wire) }
         }
+    }
+
+    // Wi-Fi and Bluetooth are the system's here: the status bar shows whether each is on, as the
+    // system last said (Wire.RADIOS; RADIO_UNKNOWN until it says, and the bar then leaves it out).
+    private var wifiOn = Wire.RADIO_UNKNOWN
+    private var bluetoothOn = Wire.RADIO_UNKNOWN
+
+    private val radios = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                WifiManager.WIFI_STATE_CHANGED_ACTION -> wifiOn = when (intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, -1)) {
+                    WifiManager.WIFI_STATE_ENABLED -> Wire.RADIO_ON
+                    WifiManager.WIFI_STATE_DISABLED -> Wire.RADIO_OFF
+                    else -> return // (on its way on or off: the end says)
+                }
+                BluetoothAdapter.ACTION_STATE_CHANGED -> bluetoothOn = when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)) {
+                    BluetoothAdapter.STATE_ON -> Wire.RADIO_ON
+                    BluetoothAdapter.STATE_OFF -> Wire.RADIO_OFF
+                    else -> return
+                }
+                else -> return
+            }
+            sendRadios()
+        }
+    }
+
+    private fun sendRadios() {
+        if (core.running) { wire.radios(wifiOn, bluetoothOn); core.send(wire) }
+    }
+
+    /** Starts listening to the radios: Wi-Fi's broadcast is sticky (its state comes at once), Bluetooth's
+     *  is not, so its state now is asked of the adapter (unknown where the system will not say). */
+    private fun watchRadios() {
+        bluetoothOn = try {
+            @Suppress("DEPRECATION") val adapter = BluetoothAdapter.getDefaultAdapter()
+            when {
+                adapter == null -> Wire.RADIO_UNKNOWN
+                adapter.isEnabled -> Wire.RADIO_ON
+                else -> Wire.RADIO_OFF
+            }
+        } catch (_: Throwable) { Wire.RADIO_UNKNOWN }
+        val filter = IntentFilter().apply {
+            addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+        }
+        try { registerReceiver(radios, filter) } catch (_: Throwable) { }
+        sendRadios()
     }
 
     override fun onCreate(saved: Bundle?) {
@@ -146,6 +195,8 @@ class ShellActivity : Activity(), Core.Listener {
             val lab = Lab.load(this)
             lifeNote("shell: resume (window focus ${hasWindowFocus()}), display lab ${Lab.envText(lab)}")
             wire.lab(lab)
+            // (the radios as last heard, in case the core missed a change while away)
+            wire.radios(wifiOn, bluetoothOn)
             wire.life(Wire.LIFE_RESUME); core.send(wire)
         }
         watchTurn(true)
@@ -256,6 +307,7 @@ class ShellActivity : Activity(), Core.Listener {
         watchSystemBars(false)
         if (watching) (getSystemService(Context.INPUT_SERVICE) as? InputManager)?.unregisterInputDeviceListener(deviceListener)
         try { unregisterReceiver(battery) } catch (_: Throwable) { }
+        try { unregisterReceiver(radios) } catch (_: Throwable) { }
         core.stop(wire)
         screen.detach()
         super.onDestroy()
@@ -280,6 +332,7 @@ class ShellActivity : Activity(), Core.Listener {
         // (the run before this one, as its log was when it ended or the app was killed under it)
         core.publish(root)
         try { registerReceiver(battery, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) } catch (_: Throwable) { }
+        watchRadios()
     }
 
     // ---- the core's words -------------------------------------------------------------------

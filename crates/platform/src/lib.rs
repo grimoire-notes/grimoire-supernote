@@ -706,6 +706,16 @@ impl Platform for Tablet {
         with(|s| s.pens.battery)
     }
     fn sys_battery_reap(&self) {}
+    // The system reads the battery and runs Wi-Fi and Bluetooth here, and an app may not read the
+    // kernel's power supply class: the status bar shows what the shell last said of them (wire.rs,
+    // BATTERY and RADIOS), from memory, never waiting.
+    fn sys_status(&self) -> SystemStatus {
+        with(|s| SystemStatus {
+            battery: (0..=100).contains(&s.pens.battery.percent).then_some(s.pens.battery),
+            wifi: s.pens.wifi,
+            bluetooth: s.pens.bluetooth,
+        })
+    }
     fn sys_wall_clock(&self) -> i64 {
         wall_time()
     }

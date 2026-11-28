@@ -55,6 +55,11 @@ class Wire {
         buffer.putShort(BATTERY).putShort(2).put(percent.toByte()).put(if (charging) 1 else 0)
     }
 
+    /** Whether Wi-Fi and Bluetooth are on, as the system says: each RADIO_OFF, RADIO_ON or RADIO_UNKNOWN. */
+    fun radios(wifi: Int, bluetooth: Int) {
+        buffer.putShort(RADIOS).putShort(2).put(wifi.toByte()).put(bluetooth.toByte())
+    }
+
     /** How the tablet is held: quarter turns clockwise from upright, 0..3. */
     fun turn(quarters: Int) { buffer.putShort(TURN).putShort(1).put(quarters.toByte()) }
 
@@ -74,6 +79,11 @@ class Wire {
         const val HID: Short = 7
         const val HAT: Short = 8
         const val LAB: Short = 9
+        const val RADIOS: Short = 10
+
+        const val RADIO_OFF = 0
+        const val RADIO_ON = 1
+        const val RADIO_UNKNOWN = 2
 
         const val PEN_DOWN = 0
         const val PEN_MOVE = 1

@@ -94,6 +94,10 @@ pub(crate) struct Pens {
     /// the display lab's numbers the shell sent since lib.rs last looked (the newest; lab.rs)
     pub lab: Option<[u8; crate::lab::NUMBERS]>,
     pub battery: Battery,
+    /// whether Wi-Fi and Bluetooth are on, as the shell last said (None: not known; the status bar
+    /// then leaves that radio out)
+    pub wifi: Option<bool>,
+    pub bluetooth: Option<bool>,
     /// the side strip's keys so far (none of them is anything here: `take`), when the last came
     /// (now_ms, 0 for never), and how many turns had the strip's state written down (`at_turn`)
     pub strip_keys: u32,
@@ -140,6 +144,8 @@ impl Default for Pens {
             resumed: false,
             lab: None,
             battery: Battery { percent: -1, charging: false },
+            wifi: None,
+            bluetooth: None,
             strip_keys: 0,
             strip_at: 0,
             turns_told: 0,
@@ -612,6 +618,10 @@ impl Pens {
                 }
             }
             Record::Battery { percent, charging } => self.battery = Battery { percent, charging },
+            Record::Radios { wifi, bluetooth } => {
+                self.wifi = wifi;
+                self.bluetooth = bluetooth;
+            }
             // (no event: lib.rs hands them to the display half with the panel's news, before the
             // resume that follows them is acted on)
             Record::Lab(numbers) => self.lab = Some(numbers),
@@ -1146,6 +1156,13 @@ mod tests {
         send(w, &[Record::Battery { percent: 50, charging: false }]);
         assert_eq!(p.poll(&mut e, 1000), 0);
         assert!(!p.watched && p.battery.percent == 50);
+        // the radios as the shell says them: read, no event (Wi-Fi on, Bluetooth not known)
+        send(w, &[Record::Radios { wifi: Some(true), bluetooth: None }]);
+        assert_eq!(p.poll(&mut e, 1000), 0);
+        assert_eq!((p.wifi, p.bluetooth), (Some(true), None));
+        send(w, &[Record::Radios { wifi: Some(false), bluetooth: Some(true) }]);
+        assert_eq!(p.poll(&mut e, 1000), 0);
+        assert_eq!((p.wifi, p.bluetooth), (Some(false), Some(true)));
         // the core's descriptor readable: back at once, and said
         // SAFETY: write reads the byte we own.
         assert_eq!(unsafe { libc::write(ww, b"x".as_ptr() as *const libc::c_void, 1) }, 1);

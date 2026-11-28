@@ -10,6 +10,10 @@
          in Settings > Packages > Widgets. And the HTTP requests of an app the owner installed
          that declares network:http, made by the same fetcher. Nothing else is fetched. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- The status bar: whether Wi-Fi and Bluetooth are on, as the system says. Read only; the
+         system's own settings turn them on and off. -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher" android:theme="@style/ShellTheme"
         android:allowBackup="false">
         <activity android:name=".ShellActivity" android:exported="true"

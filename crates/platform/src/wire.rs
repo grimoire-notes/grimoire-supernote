@@ -14,6 +14,7 @@
 //! | 7 HID | i32 device, u8 came (1) or went (0), u8 controller (1) or keyboard (0), u16 vendor, u16 product, u8 name length, the name |
 //! | 8 HAT | i32 device, u8 axis (0 across, 1 down), i8 value (-1, 0, 1) |
 //! | 9 LAB | the display lab's nine numbers (lab.rs): u8 live ink, two u8 not used any more (0: fast gray's mode and flags until 0.30), u8 cleaning, u8 its mode, u8 its flags, u8 tone, u8 not used any more (0: the Ink of 0.31 and 0.32, retired in 0.33), u8 live ink's flags; a shell of 0.31 sends the first eight (live ink flags 1), of 0.29 or 0.30 the first seven (no ink number: 0) |
+//! | 10 RADIOS | u8 Wi-Fi, u8 Bluetooth: each 0 off, 1 on, 2 not known (the system does not say) |
 //!
 //! A key's scan code is the device's own number for it (the Linux input code), which is what the
 //! core's shortcuts are written in; `device` is the system's id for the keyboard or controller it
@@ -34,6 +35,7 @@ pub const TURN: u16 = 6;
 pub const HID: u16 = 7;
 pub const HAT: u16 = 8;
 pub const LAB: u16 = 9;
+pub const RADIOS: u16 = 10;
 
 pub const HEADER: usize = 4;
 
@@ -124,6 +126,8 @@ pub enum Record {
     Turn(u8),
     /// The display lab's numbers, as the shell has them (lab.rs reads them).
     Lab([u8; crate::lab::NUMBERS]),
+    /// Whether Wi-Fi and Bluetooth are on, as the system tells the shell (None: it does not say).
+    Radios { wifi: Option<bool>, bluetooth: Option<bool> },
     /// A kind this build does not know, or a payload too short for its kind: skipped.
     Other(u16),
 }
@@ -199,6 +203,7 @@ pub fn parse(buf: &[u8]) -> Option<(Record, usize)> {
         LIFE if len >= 1 => Record::Life(p[0]),
         BATTERY if len >= 2 => Record::Battery { percent: p[0] as i8 as i32, charging: p[1] != 0 },
         TURN if len >= 1 => Record::Turn(p[0] & 3),
+        RADIOS if len >= 2 => Record::Radios { wifi: radio_of(p[0]), bluetooth: radio_of(p[1]) },
         LAB if len >= crate::lab::NUMBERS_BEFORE_INK => match crate::lab::numbers_of(&p[..len.min(crate::lab::NUMBERS)]) {
             Some(n) => Record::Lab(n),
             None => Record::Other(LAB),
@@ -206,6 +211,22 @@ pub fn parse(buf: &[u8]) -> Option<(Record, usize)> {
         other => Record::Other(other),
     };
     Some((record, HEADER + len))
+}
+
+/// A radio's byte in RADIOS: 0 off, 1 on, anything else not known.
+fn radio_of(b: u8) -> Option<bool> {
+    match b {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+fn radio_byte(r: Option<bool>) -> u8 {
+    match r {
+        Some(false) => 0,
+        Some(true) => 1,
+        None => 2,
+    }
 }
 
 /// The writer's half, as the shell does it (Kotlin there; this one serves the tests).
@@ -272,6 +293,10 @@ pub fn encode(record: &Record, out: &mut Vec<u8>) {
             out.extend_from_slice(n);
             LAB
         }
+        Record::Radios { wifi, bluetooth } => {
+            out.extend_from_slice(&[radio_byte(*wifi), radio_byte(*bluetooth)]);
+            RADIOS
+        }
         Record::Other(kind) => *kind,
     };
     let len = (out.len() - start - HEADER) as u16;
@@ -295,6 +320,8 @@ mod tests {
             Record::Life(LIFE_COVERED),
             Record::Battery { percent: -1, charging: true },
             Record::Turn(3),
+            Record::Radios { wifi: Some(true), bluetooth: Some(false) },
+            Record::Radios { wifi: None, bluetooth: Some(true) },
             Record::Lab([2, 0, 0, 2, 4, 0, 3, 1, 5]),
             Record::Lab(crate::lab::Lab::default().numbers()),
         ];
