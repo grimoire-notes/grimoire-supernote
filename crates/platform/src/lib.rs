@@ -241,7 +241,10 @@ fn flash_wake_in(s: &mut State) -> Option<u32> {
     } else {
         None
     };
-    let turn = s.screen.turn_clean_wait(now);
+    // (never 0: a wait of 0 never counts down what is left of the poll's, and the loop would go
+    // round for ever without reaching turn_clean_round; 0.42 did, and the shell ended the program
+    // for a missing heartbeat)
+    let turn = s.screen.turn_clean_wait(now).map(|w| w.max(1));
     [flash, s.pens.stats.wake_in(now), turn].into_iter().flatten().min()
 }
 
@@ -250,14 +253,17 @@ fn flash_wake_in(s: &mut State) -> Option<u32> {
 /// whole picture, and goes when the pen lets it (flash_round). The owner's tests of 0.40 and 0.41:
 /// without it, the status bar's boxes redrawn later (hidden in side mode) stood out from the
 /// system's tones, and a plain repaint over them left a faint shadow.
-fn turn_clean_round(s: &mut State) {
+/// True when it wanted the clean just now (the poll then hands back to the core, so flash_round
+/// runs at once, whatever is left of its wait).
+fn turn_clean_round(s: &mut State) -> bool {
     let now = now_ms();
     if s.screen.turn_clean_wait(now) != Some(0) {
-        return;
+        return false;
     }
     s.screen.turn_clean_take();
     s.flashes.want(now);
     qlog_str("display: the turn's clean wanted, after the system's redraw");
+    true
 }
 
 /// Before the core starts: where the panel, the shell's records and the shared screen are.
@@ -606,6 +612,11 @@ impl Platform for Tablet {
             // A flash held for the pen cuts it too, at when it may go (`flash_wake_in`).
             let mut left = timeout_ms;
             let got = loop {
+                // (a turn's clean that is due is wanted now, and the core is handed back to with
+                // nothing read, so the flash round below sends it: the wait would not end for it)
+                if turn_clean_round(s) {
+                    break 0;
+                }
                 let warm = s.pens.warm_wanted() && !s.pens.away && s.screen.driver();
                 let mut piece = if !warm {
                     left
@@ -643,7 +654,6 @@ impl Platform for Tablet {
                     s.screen.turn_clean_take();
                 }
             }
-            turn_clean_round(s);
             flash_round(s);
             got
         })
@@ -1046,6 +1056,33 @@ mod tests {
             close(r);
             close(w);
         }
+    }
+
+    #[test]
+    fn a_turns_clean_coming_due_never_holds_the_poll() {
+        // 0.42's poll went round for ever once a turn's clean was due (a wait of 0 never counted
+        // down), and the shell ended the program for a missing heartbeat: the poll must come back,
+        // with the clean wanted and its time taken. (Its own thread, for a State of its own, and a
+        // limit on the wait, so a regression fails here instead of hanging the tests.)
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (r, w) = pipe();
+            with(|s| {
+                (s.pens.fd, s.pens.w, s.pens.h) = (r, 100.0, 100.0);
+                s.screen.turn_clean_due_now();
+            });
+            let mut ev = InEvent::default();
+            let at = std::time::Instant::now();
+            let got = TABLET.input_poll(&mut ev, 3000);
+            let taken = with(|s| s.screen.turn_clean_wait(now_ms()).is_none());
+            let _ = tx.send((got, at.elapsed().as_millis(), taken));
+            close(r);
+            close(w);
+        });
+        let (got, ms, taken) = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the poll came back");
+        assert_eq!(got, 0, "nothing was read");
+        assert!(taken, "the turn's clean was wanted and its time taken");
+        assert!(ms < 1000, "back at once, not at the end of the wait: {ms} ms");
     }
 
     #[test]

@@ -813,6 +813,12 @@ impl Screen {
         self.turn_clean_at = 0;
     }
 
+    /// A turn's clean due now (lib.rs's tests of the poll).
+    #[cfg(test)]
+    pub(crate) fn turn_clean_due_now(&mut self) {
+        self.turn_clean_at = now_ms().wrapping_sub(1).max(1);
+    }
+
     /// A whole picture just after a turn (`turn_quiet_until`): its clean is the system's redraw of
     /// the shell's layer, not one of the core's.
     fn turn_quiet(&self, r: Rect) -> bool {
