@@ -171,23 +171,8 @@ class ShellActivity : Activity(), Core.Listener {
      * as a flicker of fresh ink, so it never happens just because the core drew.
      */
     private fun syncLayer() {
-        if (!behind && screen.showsPicture) return
+        if (!behind) return
         behind = false
-        screen.showsPicture = true
-        screen.invalidate()
-    }
-
-    /**
-     * Blanks the layer before a turn's picture: the system mixes the layer into the panel's own
-     * redraws and flashes, and the picture it held is the old layout (ScreenView, showsPicture). Its
-     * redraw now only whitens the old picture, as a flash's white does, and the core's turned
-     * picture and its clean follow. Only while the app has the panel (the system's own window is
-     * shown over a picture, syncLayer), and only once: the next turns find it blank.
-     */
-    private fun blankLayer() {
-        if (!screen.showsPicture || !hasWindowFocus() || lostFocus) return
-        lifeNote("shell: the tablet turned; the layer is blanked before the turned picture")
-        screen.showsPicture = false
         screen.invalidate()
     }
     /** The core drew through the driver since the layer was last redrawn. */
@@ -293,7 +278,6 @@ class ShellActivity : Activity(), Core.Listener {
                 turn = quarter
                 if (turns++ < 40) core.note("shell: the tablet is held $quarter quarter(s) clockwise (the sensor says $degrees degrees)")
                 wire.turn(quarter); core.send(wire)
-                blankLayer()
             }
         }.also { turnSensor = it }
         if (sensor.canDetectOrientation()) sensor.enable()
@@ -386,11 +370,21 @@ class ShellActivity : Activity(), Core.Listener {
     }
 
     /**
-     * The core's first whole picture after a turn went out through the driver. The layer was blanked
-     * at the turn (blankLayer); one that holds a picture again by now (something of the system's came
-     * over the app meanwhile, and went) is blanked here.
+     * The core's first whole picture after a turn went out through the driver. A turn leaves an
+     * afterimage of the old layout that neither the core's clean nor the firmware's flash takes away
+     * (the launcher's own full refresh is that same flash): only the system's redraw of this layer
+     * with the turned picture does, as the owner's tests showed (the system's status bar, and 0.37).
+     * So the layer is redrawn from the turned picture now, and the core wants no clean of its own
+     * for the turn's whole pictures (screen.rs, turn_quiet_until): the turn is the core's picture
+     * and the system's redraw, two refreshes. The grays are the system's tones until the core next
+     * draws there.
      */
-    override fun onRelayer() = blankLayer()
+    override fun onRelayer() {
+        if (!core.running || !hasWindowFocus() || lostFocus) return
+        lifeNote("shell: the tablet turned; the layer is redrawn from the turned picture (the turn's clean)")
+        behind = false
+        screen.invalidate()
+    }
 
     override fun onFlash() {
         // At once: the core's platform has already waited for the burst to end and for the pen to

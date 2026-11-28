@@ -252,6 +252,9 @@ const SHADOW_TOLD: u32 = 20;
 /// should tell.
 const TURNS_TOLD: u32 = 8;
 const TURN_WHOLES: u8 = 3;
+/// How long after a turn's first whole picture the core's whole pictures want no clean of their own
+/// (ms): its repeat of the turned screen comes within a second or two (the turns of 2026-11-28).
+const TURN_QUIET_MS: u32 = 2500;
 
 /// What `ink_rows` leaves in its output for a pixel it did not move: a fast frame's pixels are only
 /// ever 0 and 255.
@@ -442,6 +445,11 @@ pub(crate) struct Screen {
     /// redraws and flashes bring that copy's lines back as an afterimage until it is redrawn)
     relayer_due: bool,
     pub(crate) relayer_now: bool,
+    /// until when (now_ms) a whole gray picture wants no clean of its own: the turn's, whose clean
+    /// is the system's redraw of the shell's layer with that picture (the only one that clears the
+    /// old layout's afterimage, as the owner's tests of 2026-11-28 showed), and the core's repeat of
+    /// it in the moments after (TURN_QUIET_MS)
+    turn_quiet_until: u32,
     /// after a wake: the core's whole pictures still to be forced, and when the wake was (now_ms)
     waking: Waking,
     woke_at: u32,
@@ -786,6 +794,15 @@ impl Screen {
     /// that changes nothing).
     pub(crate) fn rotation(&self) -> i32 {
         self.rot
+    }
+
+    /// A whole picture just after a turn (`turn_quiet_until`): its clean is the system's redraw of
+    /// the shell's layer, not one of the core's.
+    fn turn_quiet(&self, r: Rect) -> bool {
+        self.turn_quiet_until != 0
+            && r.w == self.w
+            && r.h == self.h
+            && (self.turn_quiet_until.wrapping_sub(now_ms()) as i32) > 0
     }
 
     /// One of a turn's first whole gray pictures (`present`), into the log: which kind, how long
@@ -1890,6 +1907,7 @@ impl Screen {
             // (the turn's picture is on the panel: the shell's layer is to follow it now)
             if std::mem::take(&mut self.relayer_due) {
                 self.relayer_now = true;
+                self.turn_quiet_until = now_ms().wrapping_add(TURN_QUIET_MS).max(1);
             }
         }
         match result {
@@ -1899,6 +1917,9 @@ impl Screen {
                 // core asked them for, and the flash needs no new update.
                 if settling {
                     return self.settled();
+                }
+                if self.turn_quiet(r) {
+                    return Word::None;
                 }
                 return if matches!(mode, RefreshMode::Full | RefreshMode::Clean) { Word::Flash } else { Word::None };
             }
@@ -1977,7 +1998,7 @@ impl Screen {
         // the whole screen, which on its own devices leaves nothing behind and here leaves the
         // page before (the module's notes, 5). Not one nobody asked for (`flash_follows`).
         let half = r.w as i64 * r.h as i64 * 2 >= self.w as i64 * self.h as i64;
-        if flash_follows(fast, half, mode, unasked) {
+        if flash_follows(fast, half, mode, unasked) && !self.turn_quiet(r) {
             Word::Flash
         } else {
             Word::None
@@ -3650,6 +3671,35 @@ pub(crate) mod tests {
         s.set_rotation(0);
         s.present(&page, Rect { x: 0, y: 0, w: pw, h: ph }, RefreshMode::Full, false);
         assert!(s.relayer_now, "the turn back");
+    }
+
+    #[test]
+    fn a_turns_whole_pictures_want_no_clean_of_their_own_for_a_moment() {
+        let (pw, ph) = (64, 48);
+        let (mut s, _gray, _fast, _planes) = through_stand_ins(pw, ph, 0, 0);
+        let page = plain(pw, ph, 200);
+        let whole = Rect { x: 0, y: 0, w: pw, h: ph };
+        assert!(matches!(s.present(&page, whole, RefreshMode::Full, false), Word::Flash), "a Full wants its clean");
+        // the turn's whole picture, and the core's repeat of it just after: the system's redraw of
+        // the shell's layer is their clean
+        s.set_rotation(1);
+        let turned = plain(ph, pw, 150);
+        let twhole = Rect { x: 0, y: 0, w: ph, h: pw };
+        assert!(matches!(s.present(&turned, twhole, RefreshMode::Full, false), Word::None), "the turn's Full");
+        assert!(s.relayer_now);
+        let again = plain(ph, pw, 120);
+        assert!(matches!(s.present(&again, twhole, RefreshMode::Full, false), Word::None), "its repeat");
+        // (unchanged, it still wants none)
+        assert!(matches!(s.present(&again, twhole, RefreshMode::Full, false), Word::None), "its repeat, unchanged");
+        // a part of the screen of half or more is not the turn's picture: its clean as ever
+        let mut part = again.clone();
+        for v in part.px.iter_mut() {
+            *v = 90;
+        }
+        assert!(matches!(s.present(&part, Rect { x: 0, y: 0, w: ph, h: pw / 2 + 1 }, RefreshMode::Ui, false), Word::Flash));
+        // the moment over, a whole picture wants its clean again
+        s.turn_quiet_until = now_ms().wrapping_sub(1).max(1);
+        assert!(matches!(s.present(&turned, twhole, RefreshMode::Full, false), Word::Flash), "after the moment");
     }
 
     #[test]
