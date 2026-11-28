@@ -135,8 +135,18 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
 
     fun detach() { mapped = null; ink?.recycle(); ink = null }
 
+    /**
+     * Whether the layer holds the core's picture, or is left blank (ShellActivity, syncLayer and
+     * blankLayer). The system mixes this layer into the panel's own redraws and flashes, so a
+     * picture left in it after the layout moved (a turn) comes back as an afterimage of the old
+     * layout; blank, it brings nothing back. It holds the picture while something of the system's
+     * is over the app and across a sleep, where the system shows it.
+     */
+    var showsPicture = true
+
     override fun onDraw(canvas: Canvas) {
         canvas.drawColor(Color.WHITE)
+        if (!showsPicture) return
         val m = mapped ?: return
         val b = ink ?: return
         m.rewind()
