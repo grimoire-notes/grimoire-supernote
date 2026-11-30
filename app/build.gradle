@@ -12,9 +12,32 @@ android {
         // The tablet runs Android 11 (API 30).
         minSdk 30
         targetSdk 34
-        versionCode 44
-        versionName '0.44-dev+core23'
+        // The core's version, which the app's About says too; the port's own builds count in versionCode.
+        versionCode 45
+        versionName '2.3.0-beta.1'
         ndk { abiFilters 'arm64-v8a' }
+    }
+    // Release builds are signed with the project's release key, kept outside the repo: the Gradle property
+    // grimoireSigning names a properties file (storeFile, storePassword, keyAlias, keyPassword), set in
+    // ~/.gradle/gradle.properties on the machine that publishes. Without it a release build is unsigned.
+    signingConfigs {
+        release {
+            def props = project.findProperty('grimoireSigning')
+            if (props != null && file(props).exists()) {
+                def k = new Properties()
+                file(props).withInputStream { k.load(it) }
+                storeFile file(k.getProperty('storeFile'))
+                storePassword k.getProperty('storePassword')
+                keyAlias k.getProperty('keyAlias')
+                keyPassword k.getProperty('keyPassword')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (project.findProperty('grimoireSigning') != null) signingConfig signingConfigs.release
+        }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
