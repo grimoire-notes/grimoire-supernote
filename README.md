@@ -6,7 +6,8 @@ apps and widgets are Grimoire's own: this repo holds only the Android shell arou
 presenter and the Supernote's platform code, and builds against Grimoire's core as a dependency.
 
 **Status: beta.** 2.3.0-beta.1 is the first public release, built on Grimoire's own 2.3.0-beta.1.
-It is used daily on a Manta; it has not been tried on other Supernote models.
+
+**Supported devices:** the Supernote Manta. Support for the Supernote Nomad is coming soon.
 
 ## Installing
 
