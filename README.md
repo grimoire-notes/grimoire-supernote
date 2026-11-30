@@ -5,7 +5,7 @@ Kindle Scribe, running on the Supernote Manta. The notebooks, pens, papers, File
 apps and widgets are Grimoire's own: this repo holds only the Android shell around it, the e-ink
 presenter and the Supernote's platform code, and builds against Grimoire's core as a dependency.
 
-**Status: beta.** 2.3.0-beta.1 is the first public release, built on Grimoire's own 2.3.0-beta.1.
+**Status: beta.** The latest release is 2.3.0-beta.2, built on Grimoire's own 2.3.0-beta.2. The first public release was 2.3.0-beta.1.
 
 **Supported devices:** the Supernote Manta. Support for the Supernote Nomad is coming soon.
 
@@ -63,7 +63,7 @@ Problems and questions about the Supernote build go to this repo's issues; Grimo
 
 Grimoire's core is a dependency, never a copy: `core` is a submodule of
 [grimoire-notes/grimoire-scribe](https://github.com/grimoire-notes/grimoire-scribe), at its release
-tag (2.3.0-beta.1 here).
+tag (2.3.0-beta.2 here).
 
 ```
 git clone --recurse-submodules https://github.com/grimoire-notes/grimoire-supernote.git
