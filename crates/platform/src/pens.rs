@@ -8,7 +8,7 @@
 //! record is a frame of the contacts down, and the recognizer answers with the one-finger stream,
 //! the two-finger sessions (pinch, pan) and the gestures (two fingers down opens the Graph).
 
-use crate::flash::PenNow;
+use crate::flash::{Lifts, PenNow, EDGE_BAND_MM};
 use crate::penstats::PenStats;
 use crate::trace::{self, Trace};
 use crate::wire::{self, Record};
@@ -111,6 +111,9 @@ pub(crate) struct Pens {
     pen_at: u32,
     /// when a finger's last record came (now_ms)
     touch_at: u32,
+    /// when the last finger lifted and when the last touch at the right edge ended, by the times
+    /// their records were read: the flash's holds after them (flash.rs, the notes, 4)
+    pub(crate) lifts: Lifts,
     /// when the tip was last on the glass: its last down, move or up record (now_ms), 0 for never
     tip_at: u32,
     /// a finger is down: the last touch record was not the last lift or the system's cancel
@@ -143,6 +146,10 @@ pub(crate) struct Pens {
     /// moment, so nothing the display half or the flashes knew of it holds (lib.rs, panel_news).
     /// Until the exposure, a pause or a resume; never while away, where the wake draws it all.
     pub covered: bool,
+    /// a cover newly read, and an exposure, that lib.rs has not passed on to the flashes yet: the
+    /// cover's line, and the flash held under the window started again (lib.rs, panel_news)
+    pub cover_news: bool,
+    pub exposed_news: bool,
     /// the shell said the screen went away, or came back, since the display half last looked
     pub paused: bool,
     pub resumed: bool,
@@ -154,9 +161,10 @@ pub(crate) struct Pens {
     pub wifi: Option<bool>,
     pub bluetooth: Option<bool>,
     /// the side strip's keys so far (none of them is anything here: `take`), when the last came
-    /// (now_ms, 0 for never), and how many turns had the strip's state written down (`at_turn`)
+    /// (now_ms, 0 for never; the cover's line says it), and how many turns had the strip's state
+    /// written down (`at_turn`)
     pub strip_keys: u32,
-    strip_at: u32,
+    pub(crate) strip_at: u32,
     turns_told: u32,
     /// how many of the tip's downs had their lean written down (`LEANS_TOLD`)
     leans_told: u32,
@@ -185,6 +193,7 @@ impl Default for Pens {
             system_drew: false,
             pen_at: 0,
             touch_at: 0,
+            lifts: Lifts::default(),
             tip_at: 0,
             fingers: false,
             downs: Vec::new(),
@@ -203,6 +212,8 @@ impl Default for Pens {
             away: false,
             exposed: false,
             covered: false,
+            cover_news: false,
+            exposed_news: false,
             paused: false,
             resumed: false,
             lab: None,
@@ -500,13 +511,24 @@ impl Pens {
     pub(crate) fn pen_now(&self, now: u32) -> PenNow {
         // (a record read after `now` was taken may be a millisecond ahead of it)
         let ago = |at: u32| (at != 0).then(|| (now.wrapping_sub(at) as i32).max(0) as u32);
+        let (finger_ms, edge_ms) = self.lifts.since(now, self.fingers);
         PenNow {
             touching: self.tpen.touching,
             near: self.tpen.prox && !self.tpen.touching,
             finger: self.fingers,
             quiet_ms: ago(self.pen_at),
             touch_ms: ago(self.tip_at),
+            finger_ms,
+            edge_ms,
         }
+    }
+
+    /// A contact's x is in the right-edge band (flash.rs, EDGE_BAND_MM): the wire's x, in the
+    /// upright window's pixels, whatever the core's turn, since the side strip and the system's
+    /// side menu stay where they are when the tablet turns. 60 pixels at 300 dpi: x 1860 and up of
+    /// the Manta's 1920, 1344 and up of the Nomad's 1404.
+    fn in_edge_band(&self, x: f32) -> bool {
+        x >= self.w - (EDGE_BAND_MM * self.dpi / 25.4).round()
     }
 
     /// When the tip came down since this was last asked (now_ms, oldest first).
@@ -666,6 +688,10 @@ impl Pens {
         self.touch_at = now_ms();
         // (a further finger's lift leaves one down)
         self.fingers = !matches!(t.action, wire::TOUCH_UP | wire::TOUCH_CANCEL);
+        // The flash waits a while after the touch ends, longer when it was at the right edge: it
+        // may be the start of the system's side menu or status bar (flash.rs, the notes, 4).
+        let edge = t.fingers.iter().any(|f| self.in_edge_band(f.x));
+        self.lifts.touch(self.touch_at, t.action == wire::TOUCH_DOWN, edge, !self.fingers);
         let mut out = TgOut::default();
         if t.action == wire::TOUCH_CANCEL {
             // The system took the contacts away (its own palm rejection as the pen comes near):
@@ -767,9 +793,11 @@ impl Pens {
             Record::Life(wire::LIFE_EXPOSED) => {
                 self.exposed = true;
                 self.covered = false;
+                self.exposed_news |= !self.away;
             }
             Record::Life(wire::LIFE_COVERED) => {
                 if !self.away {
+                    self.cover_news |= !self.covered;
                     self.covered = true;
                     self.system_drew = true;
                 }
@@ -802,7 +830,10 @@ impl Pens {
                 // broadcast, whose action is not known yet (no copy of the launcher has been read),
                 // and the system's notes app reloads its page within a few milliseconds of each one
                 // (docs/PROBES.md). Until that action is heard (as the side bar's word is, in the
-                // shell), nothing here marks the slide up, and the record is kept through it.
+                // shell), nothing here marks the slide up, and the record is kept through it. Nor
+                // do the keys hold a flash (flash.rs, the notes, 4): a hand resting on the strip
+                // sends several a second, which would keep most flashes after writing to the cap.
+                // The cover's line says when the last came.
                 if from == wire::FROM_STRIP {
                     self.strip_key();
                 } else if repeat == 0 && scan > 0 {
@@ -929,6 +960,7 @@ impl Pens {
         touchgest_frame(&mut self.tg, &TgFrame { k_ms: now_ms(), ..TgFrame::default() }, &TgPen::default(), &mut out);
         self.tpen = TgPen::default();
         self.fingers = false;
+        self.lifts.reset();
     }
 
     pub(crate) fn close(&mut self) {
@@ -1329,6 +1361,95 @@ mod tests {
         p.reset();
         let g = p.pen_now(now());
         assert!(!g.finger && !g.touching && !g.near, "{g:?}");
+        // SAFETY: closing the two descriptors this test made.
+        unsafe { libc::close(r); libc::close(w); }
+    }
+
+    #[test]
+    fn a_fingers_lift_and_a_touch_at_the_right_edge_as_the_flashs_gate_sees_them() {
+        let f = |id, x: f32| Finger { id, x, y: 900.0, major: 60.0, pressure: 0.5 };
+        let touch = |action, index, fingers: Vec<Finger>| Record::Touch(Touch { action, index, t_ns: 5_000_000, fingers });
+        let tap = |x: f32| vec![touch(wire::TOUCH_DOWN, 0, vec![f(0, x)]), touch(wire::TOUCH_UP, 0, vec![f(0, x)])];
+        // Pens on an upright window `w` wide at `dpi`, after `records`: the gate's view, read now
+        let after = |w: f32, dpi: f32, records: &[Record]| {
+            let (r, wr) = pipe();
+            let mut p = Pens { fd: r, w, h: 2560.0, dpi, ..Pens::default() };
+            assert_eq!(p.open(), 0);
+            send(wr, records);
+            drain(&mut p);
+            // SAFETY: closing the two descriptors this closure made.
+            unsafe { libc::close(r); libc::close(wr); }
+            (p.pen_now(now_ms()), p)
+        };
+        // a tap mid-screen: the lift's time, no right edge's; counted on from when the lift was read
+        let (g, p) = after(1920.0, 300.0, &tap(960.0));
+        assert!(!g.finger && g.finger_ms.is_some() && g.edge_ms.is_none(), "{g:?}");
+        let (lifted, edge) = p.lifts.last().expect("the lift");
+        assert!(!edge);
+        assert_eq!(p.pen_now(lifted.wrapping_add(250)).finger_ms, Some(250));
+        // the band, 60 pixels at 300 dpi: x 1860 and up of 1920
+        for (x, edge) in [(1859.0, false), (1859.9, false), (1860.0, true), (1912.0, true), (1919.0, true)] {
+            let (g, p) = after(1920.0, 300.0, &tap(x));
+            assert_eq!((g.edge_ms.is_some(), p.lifts.last().map(|(_, e)| e)), (edge, Some(edge)), "x {x}: {g:?}");
+            assert!(g.finger_ms.is_some(), "x {x}: {g:?}");
+        }
+        // a Nomad's 1404 pixels: 1344 and up; and at a density of 320, 64 pixels
+        assert!(after(1404.0, 300.0, &tap(1344.0)).0.edge_ms.is_some());
+        assert!(after(1404.0, 300.0, &tap(1343.0)).0.edge_ms.is_none());
+        assert!(after(1920.0, 320.0, &tap(1856.0)).0.edge_ms.is_some());
+        assert!(after(1920.0, 320.0, &tap(1855.0)).0.edge_ms.is_none());
+        // a contact that only moves into the band counts (a slide's may land just short of it), a
+        // second finger there too, and the system's cancel ends such a touch as a lift does
+        let moved = [touch(wire::TOUCH_DOWN, 0, vec![f(0, 1200.0)]), touch(wire::TOUCH_MOVE, 0, vec![f(0, 1890.0)]), touch(wire::TOUCH_UP, 0, vec![f(0, 1890.0)])];
+        assert!(after(1920.0, 300.0, &moved).0.edge_ms.is_some());
+        let second = [
+            touch(wire::TOUCH_DOWN, 0, vec![f(0, 900.0)]),
+            touch(wire::TOUCH_MORE, 1, vec![f(0, 900.0), f(1, 1900.0)]),
+            touch(wire::TOUCH_UP, 0, vec![f(0, 900.0), f(1, 1900.0)]),
+        ];
+        assert!(after(1920.0, 300.0, &second).0.edge_ms.is_some());
+        let (g, _) = after(1920.0, 300.0, &[touch(wire::TOUCH_DOWN, 0, vec![f(0, 1900.0)]), touch(wire::TOUCH_CANCEL, 0, vec![])]);
+        assert!(!g.finger && g.finger_ms.is_some() && g.edge_ms.is_some(), "{g:?}");
+        // a finger down: its own hold and no lift's time; the right edge's from before stays, and a
+        // touch elsewhere after it does not end that one sooner
+        let (g, _) = after(1920.0, 300.0, &[tap(1900.0), vec![touch(wire::TOUCH_DOWN, 0, vec![f(0, 500.0)])]].concat());
+        assert!(g.finger && g.finger_ms.is_none() && g.edge_ms.is_some(), "{g:?}");
+        let (g, _) = after(1920.0, 300.0, &[tap(1900.0), tap(500.0)].concat());
+        assert!(g.edge_ms.is_some() && g.finger_ms.is_some(), "{g:?}");
+        // a hand resting on the side strip: neither
+        let keys: Vec<Record> = (0..40)
+            .flat_map(|_| [true, false])
+            .map(|down| Record::Key { down, from: wire::FROM_STRIP, repeat: 0, code: 309, scan: 199, t_ns: 1, device: 5 })
+            .collect();
+        let (g, p) = after(1920.0, 300.0, &keys);
+        assert_eq!((g.finger_ms, g.edge_ms, p.strip_keys), (None, None, 80));
+        // after a wake, a touch at the right edge from before the sleep is nobody's
+        let (_, mut p) = after(1920.0, 300.0, &[touch(wire::TOUCH_DOWN, 0, vec![f(0, 1900.0)])]);
+        p.reset();
+        let g = p.pen_now(now_ms());
+        assert!(!g.finger && g.edge_ms.is_none(), "{g:?}");
+    }
+
+    #[test]
+    fn a_cover_and_an_exposure_are_news_for_the_flashes_once() {
+        let (r, w) = pipe();
+        let mut p = Pens { fd: r, w: 100.0, h: 100.0, ..Pens::default() };
+        assert_eq!(p.open(), 0);
+        send(w, &[Record::Life(wire::LIFE_COVERED)]);
+        drain(&mut p);
+        assert!(p.cover_news && p.covered);
+        p.cover_news = false;
+        send(w, &[Record::Life(wire::LIFE_COVERED)]);
+        drain(&mut p);
+        assert!(!p.cover_news, "covered already: no news");
+        send(w, &[Record::Life(wire::LIFE_EXPOSED)]);
+        drain(&mut p);
+        assert!(p.exposed_news && !p.covered);
+        p.exposed_news = false;
+        // away, neither is news (the wake draws everything again)
+        send(w, &[Record::Life(wire::LIFE_PAUSE), Record::Life(wire::LIFE_COVERED), Record::Life(wire::LIFE_EXPOSED)]);
+        drain(&mut p);
+        assert!(!p.cover_news && !p.exposed_news);
         // SAFETY: closing the two descriptors this test made.
         unsafe { libc::close(r); libc::close(w); }
     }

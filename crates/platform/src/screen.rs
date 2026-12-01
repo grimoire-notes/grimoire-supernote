@@ -537,6 +537,9 @@ pub(crate) enum Cleaned {
     Busy,
     /// the driver refused it, or it cannot be had here
     Refused,
+    /// staged and stopped before the driver's call (`region_clean_with`): the area is kept, and the
+    /// record is not trusted, as for Busy
+    Stopped,
 }
 
 /// A region update of the panel's planes in a mode and flags the display lab may have picked:
@@ -1389,7 +1392,13 @@ impl Screen {
     /// A full queue gets the gray update's short wait. Each is written down. The record keeps the
     /// staged grays only in a mode and flags probe 0.9 saw show them (lab.rs, `keeps_grays`); after
     /// any other it is not known until a whole gray picture.
-    pub(crate) fn region_clean(&mut self) -> Cleaned {
+    ///
+    /// `go_on` is asked once the area is staged, just before the driver's call (lib.rs, clean_due):
+    /// staging the whole panel takes 79 to 149 ms on the Manta, and what came meanwhile may say the
+    /// clean must not go now (flash.rs, the notes, 4). Some(why) stops it there: no call, the area
+    /// kept for the next clean, and the record not trusted, as after a full queue (the plane holds
+    /// the staged grays, the panel what it showed before).
+    pub(crate) fn region_clean_with(&mut self, go_on: &mut dyn FnMut() -> Option<String>) -> Cleaned {
         let Some((mode, flags)) = self.lab.clean_mode() else { return Cleaned::Nothing };
         if !self.driver() {
             return Cleaned::Nothing;
@@ -1409,6 +1418,7 @@ impl Screen {
         let mut staged = false;
         let planes = self.planes.as_mut().unwrap();
         let (pstride, index) = (planes.stride, planes.binary_plane);
+        let staging = std::time::Instant::now();
         if let Some(shared) = self.shared.as_mut() {
             let ink = shared.bytes();
             let plane = planes.plane(index);
@@ -1430,6 +1440,16 @@ impl Screen {
             }
             staged = true;
         }
+        let staged_ms = staging.elapsed().as_millis();
+        if staged && !rect_is_empty(rect_intersect(area, Rect { x: self.w - 2, y: self.h - 1, w: 2, h: 1 })) {
+            // (the keep-awake's two pixels are the core's own gray now, as after a repaint)
+            self.warm_flipped = None;
+        }
+        if let Some(why) = go_on() {
+            self.shadow.forget_refused("a region clean stopped before the driver");
+            told(format!("staged in {staged_ms} ms, stopped before the driver ({why})"));
+            return Cleaned::Stopped;
+        }
         let began = std::time::Instant::now();
         let (l, t, r, b) = (area.x + self.x, area.y + self.y, area.x + area.w + self.x, area.y + area.h + self.y);
         let mut asked = lab_update(planes, l, t, r, b, index, mode, flags);
@@ -1440,10 +1460,6 @@ impl Screen {
             asked = lab_update(planes, l, t, r, b, index, mode, flags);
         }
         let ms = began.elapsed().as_millis();
-        if staged && !rect_is_empty(rect_intersect(area, Rect { x: self.w - 2, y: self.h - 1, w: 2, h: 1 })) {
-            // (the keep-awake's two pixels are the core's own gray now, as after a repaint)
-            self.warm_flipped = None;
-        }
         match asked {
             Ok(true) => {
                 self.presents += 1;
@@ -1460,7 +1476,10 @@ impl Screen {
                 } else if staged && area == whole {
                     self.shadow.learn();
                 }
-                told(format!("sent{} (the driver's call took {ms} ms)", if staged { ", from the shared screen" } else { ", the plane as it stood" }));
+                told(format!(
+                    "sent{} (staged in {staged_ms} ms, the driver's call took {ms} ms)",
+                    if staged { ", from the shared screen" } else { ", the plane as it stood" }
+                ));
                 Cleaned::Sent(area)
             }
             Ok(false) => {
@@ -1477,6 +1496,11 @@ impl Screen {
                 Cleaned::Refused
             }
         }
+    }
+    /// `region_clean_with` with nothing to stop it (the tests of this file).
+    #[cfg(test)]
+    pub(crate) fn region_clean(&mut self) -> Cleaned {
+        self.region_clean_with(&mut || None)
     }
     pub(crate) fn pen_mode(&self) -> bool {
         self.pen_mode
@@ -4188,6 +4212,55 @@ pub(crate) mod tests {
         // without the driver: nothing
         s.open = false;
         assert_eq!(s.region_clean(), Cleaned::Nothing);
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_region_clean_is_asked_again_once_staged_and_one_stopped_there_keeps_its_area() {
+        let (w, h) = (160, 120);
+        let (mut s, gray, _fast, planes) = through_one_plane(w, h, 8, 4);
+        let path = share(&mut s, "clean-stopped");
+        s.set_lab(Lab::default());
+        let c = numbered(w, h);
+        s.present(&c, Rect { x: 0, y: 0, w, h }, RefreshMode::Ui, false);
+        s.flashed();
+        let a = Rect { x: 10, y: 10, w: 30, h: 20 };
+        s.present(&c, a, RefreshMode::Ui, false);
+        assert!(s.shadow.known);
+        assert_eq!(s.clean_area, a);
+        // what live ink left in the plane inside the area: the staging puts the shared screen's gray
+        // back there before the clean is asked again
+        let at = ((4 + 15) * 1920 + 8 + 15) as usize;
+        s.planes.as_mut().unwrap().plane(0)[at] = 1;
+        let ink = s.shared.as_mut().unwrap().bytes()[(15 * w + 15) as usize];
+        let frames = took(planes).len();
+        let mut asked = 0;
+        let got = s.region_clean_with(&mut || {
+            asked += 1;
+            // SAFETY: as in took: the stand-in is leaked, and only this thread touches it.
+            let staged = unsafe { (&(*gray).buf)[at] };
+            assert_eq!(staged, (255 - ink) >> 4, "staged before it is asked");
+            assert_eq!(took(planes).len(), frames, "asked before the driver's call");
+            Some("the system's window came over the app".to_string())
+        });
+        // stopped there: no call, the area waits for the next clean, the record is not trusted
+        assert_eq!((got, asked), (Cleaned::Stopped, 1));
+        assert_eq!(took(planes).len(), frames);
+        assert_eq!(s.clean_area, a);
+        assert!(!s.shadow.known);
+        assert_eq!(s.shadow.lost_to, "a region clean stopped before the driver");
+        // the next one goes, over the same area
+        assert_eq!(s.region_clean_with(&mut || None), Cleaned::Sent(a));
+        assert_eq!(&took(planes)[frames..], &[(8 + a.x, 4 + a.y, 8 + a.x + a.w, 4 + a.y + a.h, 3)][..]);
+        // none to make (the lab's flash): not asked at all
+        s.set_lab(Lab { clean: lab::Clean::Flash, ..Lab::default() });
+        let mut asked = 0;
+        assert_eq!(s.region_clean_with(&mut || {
+            asked += 1;
+            None
+        }), Cleaned::Nothing);
+        assert_eq!(asked, 0);
         drop(s);
         let _ = std::fs::remove_file(&path);
     }

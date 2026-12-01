@@ -68,6 +68,14 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
 
     fun barsForgotten() { barsShowing = false }
 
+    /**
+     * Something of the system's is over the app as far as the shell knows: the core was told
+     * (`covered`), or the bar's own word says it shows. No flash is asked for then (ShellActivity,
+     * flash): the system's broadcast comes a moment before its window takes the focus, and a flash
+     * between the two would meet the system's drawing (crates/platform/src/flash.rs, note 4).
+     */
+    val systemOver: Boolean get() = covered || barsShowing
+
     /** A pen or finger that is the app's. */
     private fun uncover() = exposed("input is the app's again")
 
@@ -232,8 +240,17 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
                 } else if (!systems) touch(e, Wire.TOUCH_MORE)
             }
             MotionEvent.ACTION_MOVE -> if (!systems && fingerDown) touch(e, Wire.TOUCH_MOVE)
-            MotionEvent.ACTION_POINTER_UP -> if (!systems && fingerDown) touch(e, Wire.TOUCH_LESS)
-            MotionEvent.ACTION_UP -> { if (!systems && fingerDown) touch(e, Wire.TOUCH_UP); systems = false; fingerDown = false }
+            MotionEvent.ACTION_POINTER_UP -> {
+                // (the lifts beside the downs: the system's log times its gestures by both)
+                android.util.Log.i(Core.TAG, "shell: finger ${e.actionIndex + 1} of ${e.pointerCount} up at " +
+                    "${e.getX(e.actionIndex).toInt()},${e.getY(e.actionIndex).toInt()}")
+                if (!systems && fingerDown) touch(e, Wire.TOUCH_LESS)
+            }
+            MotionEvent.ACTION_UP -> {
+                android.util.Log.i(Core.TAG, "shell: finger up at ${e.x.toInt()},${e.y.toInt()}")
+                if (!systems && fingerDown) touch(e, Wire.TOUCH_UP)
+                systems = false; fingerDown = false
+            }
             MotionEvent.ACTION_CANCEL -> {
                 // The system took the fingers away: its own gesture (the toolbar), or the pen coming near.
                 android.util.Log.i(Core.TAG, "shell: the system cancelled a touch of ${e.pointerCount} finger(s) at y ${e.y.toInt()}")

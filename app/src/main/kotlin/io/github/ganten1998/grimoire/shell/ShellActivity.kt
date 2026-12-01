@@ -224,19 +224,30 @@ class ShellActivity : Activity(), Core.Listener {
             // read as "shows", a "gone" sent that way would cover the app until the next pause.
             // (Today's firmware puts a boolean: services.jar's sender does.)
             if (!intent.hasExtra("show")) {
-                lifeNote("shell: the system's side bar or status bar said something without its \"show\"; not heard")
+                barsNote("shell: the system's side bar or status bar said something without its \"show\"; not heard")
                 return
             }
             val show = intent.getBooleanExtra("show", false)
             val from = intent.getStringExtra("from")?.let { ", from $it" } ?: ""
-            lifeNote("shell: the system's side bar or status bar ${if (show) "shows" else "is gone"} (its own word$from)")
+            barsNote("shell: the system's side bar or status bar ${if (show) "shows" else "is gone"} (its own word$from)")
             if (show) {
-                syncLayer()
+                // (the core first: it stops trusting the panel, and holds its flash, before anything else)
                 screen.systemBarsShow()
+                syncLayer()
             } else screen.systemBarsGone()
         }
     }
     private var barsWatched = false
+
+    /**
+     * The side bar's and status bar's words, into the program's log: the first BARS_NOTES of each
+     * run (onReady counts afresh), apart from lifeNote's hundred, which were used up before two of
+     * the slides of 2026-12-01 that port issue #10 needed them for.
+     */
+    private fun barsNote(line: String) {
+        if (core.running && barsNotes++ < BARS_NOTES) core.note(line)
+    }
+    private var barsNotes = 0
 
     private fun watchSystemBars(on: Boolean) {
         if (on == barsWatched) return
@@ -343,6 +354,7 @@ class ShellActivity : Activity(), Core.Listener {
     // ---- the core's words -------------------------------------------------------------------
 
     override fun onReady(w: Int, h: Int, layerTurn: Int) {
+        barsNotes = 0
         if (layerTurn != 0) Log.i(Core.TAG, "shell: the shared screen is the panel's, turned $layerTurn quarter(s) under the view")
         screen.attach(screenFile, w, h, layerTurn)
         // A program just started knows nothing of how the tablet is held: the next reading tells it.
@@ -417,6 +429,12 @@ class ShellActivity : Activity(), Core.Listener {
         if (!hasWindowFocus() || lostFocus) {
             // (something of the system's is over the app: the repaint that follows it brings its own)
             lifeNote("shell: no flash asked for, the window has no focus")
+            return
+        }
+        if (screen.systemOver) {
+            // (the system's bar said it shows, and its window has not taken the focus yet: a word
+            // from the core read in that moment would flash over the system's drawing)
+            lifeNote("shell: no flash asked for, the system's window is over the app")
             return
         }
         try {
@@ -510,6 +528,8 @@ class ShellActivity : Activity(), Core.Listener {
         const val TRIGGER_LEFT = 0x2fe
         /** The system launcher's word that its side bar or status bar shows (extra "show", a boolean). */
         const val SYSTEM_BARS = "com.ratta.supernote.launcher.slidebarstatusbarstate"
+        /** The bars' words a run writes into the program's log (barsNote): two a slide. */
+        const val BARS_NOTES = 200
     }
 
     // ---- keyboards and controllers ------------------------------------------------------------------

@@ -34,6 +34,28 @@
 //!    test build has to show why no repair came. (Through ink1 any touch of the side strip let a
 //!    repair go, a resting hand's too: its keys say nothing of the system's drawing, pens.rs.)
 //!
+//! Beside his three, the port's own (issue #10, 2026-12-01):
+//!
+//! 4. **Not under the system's drawing.** A finger on the glass can be the start of a gesture of
+//!    the system's: a slide down the right edge opens its side menu, a swipe from the top edge its
+//!    status bar. The system decides a moment later and draws its window over the app, and its
+//!    word that the window shows reaches the app 2 to 5 ms after it decided (lib.rs, panel_ours).
+//!    A slide is a string of short contacts, and rule 2 held for a finger only while one was down:
+//!    a lift let a whole-panel region clean go 107 ms before the system decided on its side menu,
+//!    the two met on the panel, and it was left almost black. So a finger holds a flash (or a
+//!    clean) also for FINGER_AWAY_MS after the last finger lifts or the system cancels the touch,
+//!    and for EDGE_AWAY_MS after a touch with a contact in the right-edge band (EDGE_BAND_MM of the
+//!    upright window): on 2026-12-01 the system decided its status bar 53 to 103 ms after a finger
+//!    landed at the top edge, and its side menu 66 to 283 ms after the slide's first contact. Both
+//!    holds end at rule 2's HOVER_CAP_MS, as the finger's own does, and a later touch never makes
+//!    either end sooner (`Lifts`). The side strip's keys hold nothing (a hand resting on the strip
+//!    sends them all the time: pens.rs). A flash the system's window covers waits under it (lib.rs,
+//!    panel_ours) and starts its burst again when the window is gone (`exposed`), so it follows the
+//!    exposure's repaint instead of going out while the system takes its window away. A region
+//!    clean is asked again once it is staged, just before the driver's call (lib.rs, clean_due): the
+//!    system's word read meanwhile, or a finger that came, stops it there (`finger_since_said`,
+//!    `stopped`). And each cover read is written down with what was going on (`system_came`).
+//!
 //! Every flash said is written down with how long the pen held it and when the tip last touched,
 //! beside the shell's line for the call (same clock), so the log shows each of the gate's choices.
 //!
@@ -53,6 +75,20 @@ pub(crate) const FLASH_AFTER_MS: u32 = 300;
 pub(crate) const PEN_AWAY_MS: u32 = 1000;
 /// A pen near the glass, or a finger down, holds a flash this long at most (ms).
 pub(crate) const HOVER_CAP_MS: u32 = 5000;
+/// A finger counts as away this long after the last one lifted, or the system cancelled the touch
+/// (ms; the module's notes, 4): the system decided its status bar 53 to 103 ms after a finger
+/// landed at the top edge (nine of them, 2026-12-01), so after a finger that lifts at once, its
+/// word may reach the core about 115 ms later. A tap's own flash is wanted after its lift and waits
+/// FLASH_AFTER_MS for its burst anyway.
+pub(crate) const FINGER_AWAY_MS: u32 = 300;
+/// And this long after a touch with a contact in the right-edge band (ms): the system decided its
+/// side menu 66 to 283 ms after the slide's first contact (eight of them), and a slower slide is
+/// decided later still (once the strip has moved far enough), so this leaves room for one about
+/// 1.7 times slower than the slowest seen.
+pub(crate) const EDGE_AWAY_MS: u32 = 500;
+/// The right-edge band, in from the upright window's right edge (mm): 60 pixels at 300 dpi. The
+/// side-menu slides' contacts were 8 to 38 pixels in (x 1882 to 1912 of the Manta's 1920).
+pub(crate) const EDGE_BAND_MM: f32 = 5.08;
 /// Live ink this long before the word was said is still in the driver's queue when the flash
 /// comes (ms).
 pub(crate) const FLASH_EARLY_MS: u32 = 200;
@@ -63,11 +99,17 @@ pub(crate) const FLASH_SURE_MS: u32 = 2500;
 const REPAIRS_IN_A_ROW: u8 = 1;
 /// A repair waiting for the wake's pictures is looked at again this often (ms).
 const WAKING_LOOK_MS: u32 = 100;
-/// Hold lines for one flash, and for the whole run.
+/// Hold lines for one flash, and for the whole run (a run of the test build used 384 of 400 in two
+/// hours).
 const HOLDS_NOTED_EACH: u8 = 3;
-const HOLDS_NOTED: u32 = 400;
+const HOLDS_NOTED: u32 = 1000;
 /// Lines for what a sleep, a wake or the system's drawing let go, for the whole run.
 const LET_GO_NOTED: u32 = 200;
+/// Lines for the system's window coming over the app (`system_came`), for the whole run.
+const COVERS_NOTED: u32 = 200;
+/// A lift, a clean or a key of the side strip this recent is named in the said line and the cover
+/// line (ms).
+const NOTED_WITHIN_MS: u32 = 2000;
 /// The writing of the last FLASH_EARLY_MS is kept as at most this many times.
 const RECENT_MAX: usize = 256;
 
@@ -84,6 +126,11 @@ pub(crate) struct PenNow {
     pub quiet_ms: Option<u32>,
     /// since the tip last touched (ms); None for never
     pub touch_ms: Option<u32>,
+    /// since the last finger lifted, or the system cancelled the touch (ms); None while a finger is
+    /// down, or for never (`Lifts`)
+    pub finger_ms: Option<u32>,
+    /// since a touch with a contact in the right-edge band last ended so (ms); None for never
+    pub edge_ms: Option<u32>,
 }
 
 /// What holds a flash back.
@@ -94,6 +141,10 @@ pub(crate) enum Hold {
     /// the pen left this long ago (ms)
     Lifted(u32),
     Finger,
+    /// the last finger lifted this long ago (ms): the module's notes, 4
+    FingerLifted(u32),
+    /// a touch with a contact in the right-edge band ended this long ago (ms)
+    EdgeLifted(u32),
 }
 
 impl Hold {
@@ -104,19 +155,23 @@ impl Hold {
             Hold::Near => 2,
             Hold::Lifted(_) => 3,
             Hold::Finger => 4,
+            Hold::FingerLifted(_) => 5,
+            Hold::EdgeLifted(_) => 6,
         }
     }
-    fn why(self) -> String {
+    pub(crate) fn why(self) -> String {
         match self {
             Hold::Touching => "touching".to_string(),
             Hold::Near => "near".to_string(),
             Hold::Lifted(ms) => format!("lifted {ms} ms"),
             Hold::Finger => "finger".to_string(),
+            Hold::FingerLifted(ms) => format!("finger lifted {ms} ms"),
+            Hold::EdgeLifted(ms) => format!("finger lifted at the right edge {ms} ms"),
         }
     }
 }
 
-/// The gate (the module's notes, 2): what holds a flash back now, or None when it may go.
+/// The gate (the module's notes, 2 and 4): what holds a flash back now, or None when it may go.
 /// `waited_ms` is how long it has been held against the pen near or a finger: since its first word,
 /// or since the pen's last touch when that is later.
 pub(crate) fn gate(pen: &PenNow, waited_ms: u32) -> Option<Hold> {
@@ -132,11 +187,81 @@ pub(crate) fn gate(pen: &PenNow, waited_ms: u32) -> Option<Hold> {
         Some(Hold::Near)
     } else if pen.finger {
         Some(Hold::Finger)
+    } else if let Some(q) = pen.quiet_ms.filter(|&q| q < PEN_AWAY_MS) {
+        Some(Hold::Lifted(q))
+    } else if let Some(e) = pen.edge_ms.filter(|&e| e < EDGE_AWAY_MS) {
+        Some(Hold::EdgeLifted(e))
     } else {
-        match pen.quiet_ms {
-            Some(q) if q < PEN_AWAY_MS => Some(Hold::Lifted(q)),
-            _ => None,
+        pen.finger_ms.filter(|&l| l < FINGER_AWAY_MS).map(Hold::FingerLifted)
+    }
+}
+
+/// When the last finger lifted and when the last touch at the right edge ended, for the gate's
+/// holds after them (the module's notes, 4). pens.rs keeps one with the times its records were
+/// read; a test walks one with times of its own. A touch runs from its first finger down to its last
+/// lift or the system's cancel, and is the right edge's when any contact of any of its records was
+/// in the band (one that only moves there too: a slide's contact may land just short of it). Both
+/// times only ever move later, so a later touch elsewhere never ends the right edge's hold sooner.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Lifts {
+    /// the touch going on has had a contact in the band
+    edge_touch: bool,
+    /// when the last finger lifted, or the system cancelled the touch (now_ms), 0 for never
+    lift_at: u32,
+    /// when the last touch at the right edge ended so (now_ms), 0 for never
+    edge_at: u32,
+}
+
+impl Lifts {
+    /// A touch record read at `now`: `first`, its first finger came down (TOUCH_DOWN); `edge`, a
+    /// contact of it is in the band; `ended`, the last finger lifted or the system cancelled it.
+    pub(crate) fn touch(&mut self, now: u32, first: bool, edge: bool, ended: bool) {
+        let now = now.max(1);
+        if first && std::mem::take(&mut self.edge_touch) {
+            // (a touch at the right edge that never had its end: over when the next one began)
+            self.edge_at = later(self.edge_at, now);
         }
+        self.edge_touch |= edge;
+        if ended {
+            self.lift_at = later(self.lift_at, now);
+            if std::mem::take(&mut self.edge_touch) {
+                self.edge_at = later(self.edge_at, now);
+            }
+        }
+    }
+    /// PenNow's `finger_ms` and `edge_ms` at `now`; `down`: a finger is down now. A time read a
+    /// moment after `now` was taken is 0 ms ago; one from before the clock's last half turn (24.8
+    /// days and more) is none, not a lift just now: no touch at the right edge for that long must
+    /// not hold every flash to the cap.
+    pub(crate) fn since(&self, now: u32, down: bool) -> (Option<u32>, Option<u32>) {
+        let since = |at: u32| {
+            let ms = now.wrapping_sub(at) as i32;
+            match at {
+                0 => None,
+                _ if ms >= 0 => Some(ms as u32),
+                _ if ms > -1000 => Some(0),
+                _ => None,
+            }
+        };
+        (if down { None } else { since(self.lift_at) }, since(self.edge_at))
+    }
+    /// After a wake: a touch from before the sleep never gets its end, and is nobody's now.
+    pub(crate) fn reset(&mut self) {
+        self.edge_touch = false;
+    }
+    /// When the last finger lifted (now_ms), and whether that touch was the right edge's (the
+    /// cover line, `system_came`).
+    pub(crate) fn last(&self) -> Option<(u32, bool)> {
+        (self.lift_at != 0).then_some((self.lift_at, self.edge_at == self.lift_at))
+    }
+}
+
+/// The later of two times of now_ms (0 for never), over the clock's wrap.
+fn later(a: u32, b: u32) -> u32 {
+    if a == 0 || (b.wrapping_sub(a) as i32) > 0 {
+        b
+    } else {
+        a
     }
 }
 
@@ -147,7 +272,7 @@ fn ago(now: u32, then: u32) -> u32 {
 }
 
 /// A flash wanted and not yet said.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Pending {
     /// the burst's first word and its last (now_ms)
     first_at: u32,
@@ -242,18 +367,37 @@ pub(crate) struct Flashes {
     last_said: Option<LastSaid>,
     holds_noted: u32,
     let_go_noted: u32,
+    /// when a clean or the flash's word last went out (now_ms, 0 for never), and which (`went_out`)
+    out_at: u32,
+    out_what: &'static str,
+    covers_noted: u32,
     /// lines for the log: the caller takes them
     pub notes: Vec<String>,
 }
 
 /// The word `poll` just gave: its line in the notes, its place in a row of repairs, the line's
-/// end (the time, the hold, the last touch), and the window it replaced.
+/// end (the time, the hold, the last touch), the window it replaced, and the flash it was (put
+/// back when the clean is stopped before the driver: `stopped`).
 #[derive(Debug)]
 struct LastSaid {
     line: String,
     repair: u8,
     rest: String,
     before: Option<Window>,
+    pending: Pending,
+}
+
+/// What the said line adds of the fingers (the module's notes, 4): the last lift, when it was
+/// lately, and whether that touch was the right edge's, or when the right edge's last ended.
+fn lifts_noted(pen: &PenNow) -> String {
+    let mut out = String::new();
+    if let Some(l) = pen.finger_ms.filter(|&l| l < NOTED_WITHIN_MS) {
+        out += &format!("; the last finger lifted {l} ms before{}", if pen.edge_ms == Some(l) { ", at the right edge" } else { "" });
+    }
+    if let Some(e) = pen.edge_ms.filter(|&e| e < NOTED_WITHIN_MS && pen.finger_ms != Some(e)) {
+        out += &format!("; a touch at the right edge ended {e} ms before");
+    }
+    out
 }
 
 impl Flashes {
@@ -330,7 +474,12 @@ impl Flashes {
         let what = if p.repair > 0 { format!("repair flash said ({} in a row)", p.repair) } else { "a flash said".to_string() };
         let waited = p.held_at.map_or(0, |held| ago(now, held));
         let touched = pen.touch_ms.map_or("never".to_string(), |t| format!("{t} ms ago"));
-        let rest = format!("at {now} ms after waiting {waited} ms for the pen; last touch {touched}");
+        let mut rest = format!("at {now} ms after waiting {waited} ms for the pen; last touch {touched}");
+        rest += &lifts_noted(pen);
+        // (only the cap opened the gate: what it let go, so a flash that met a finger shows why)
+        if let Some(hold) = gate(pen, 0) {
+            rest += &format!("; let go by the {HOVER_CAP_MS} ms cap ({})", hold.why());
+        }
         let line = format!("display: {what} {rest}");
         self.notes.push(line.clone());
         // The window opens with the writing just before the word, and replaces one still open: this
@@ -342,8 +491,109 @@ impl Flashes {
             }
         }
         let before = self.window.replace(w);
-        self.last_said = Some(LastSaid { line, repair: p.repair, rest, before });
+        self.last_said = Some(LastSaid { line, repair: p.repair, rest, before, pending: p });
         true
+    }
+
+    /// The word `poll` just gave, asked again once its region clean is staged, just before the
+    /// driver's call (lib.rs, clean_due; the module's notes, 4): what of the fingers holds it now,
+    /// with its wait counted as `poll` counts it (so the cap still ends it, and a hand resting on
+    /// the glass cannot keep a clean staged and stopped over and over). A finger that came down in
+    /// the staging may be the start of the system's side menu or status bar. The pen is not asked:
+    /// a region clean meets it without harm (the module's last note), and a clean stopped there
+    /// costs the panel's record (screen.rs, `region_clean_with`), which live ink by the rule needs.
+    pub(crate) fn finger_since_said(&self, now: u32, pen: &PenNow) -> Option<Hold> {
+        let said = self.last_said.as_ref()?;
+        let fingers = PenNow { touching: false, near: false, quiet_ms: None, ..*pen };
+        gate(&fingers, said.pending.waited(now, pen))
+    }
+
+    /// What `poll` just said went nowhere: the region clean was staged and stopped before the
+    /// driver's call (lib.rs, clean_due; `why`, for the log), at `now`. The word is taken back: the
+    /// window it replaced is back, it is not counted, its line says so, and the flash waits again
+    /// as it was, with its first word and the time it was first held, for the gate's next opening
+    /// (or the exposure, under the system's window: `exposed`).
+    pub(crate) fn stopped(&mut self, now: u32, why: &str) {
+        let Some(said) = self.last_said.take() else { return };
+        self.window = said.before;
+        self.said = self.said.saturating_sub(1);
+        let what = if said.repair > 0 {
+            format!("repair region clean ({} in a row) stopped before the driver ({why})", said.repair)
+        } else {
+            format!("a region clean stopped before the driver ({why})")
+        };
+        if let Some(line) = self.notes.iter_mut().rev().find(|l| **l == said.line) {
+            *line = format!("display: {what} {}", said.rest);
+        }
+        let mut p = said.pending;
+        p.held_at.get_or_insert(now);
+        // (the hold that comes next is written down, as a new one)
+        p.held_by = 0;
+        self.pending = Some(match self.pending.take() {
+            // (nothing wants a flash between the word and the driver's call; one that did would be
+            // this one, from its first word)
+            Some(mut newer) => {
+                newer.first_at = p.first_at;
+                newer
+            }
+            None => p,
+        });
+    }
+
+    /// The system's window over the app is gone (lib.rs, panel_news, as the exposure is read): a
+    /// flash the core wanted, held under it, starts its burst again from `now`, as the exposure's
+    /// own (the module's notes, 4). It goes FLASH_AFTER_MS after the exposure's repaint, which
+    /// wants one too (lib.rs, input_poll), under the gate and a cap counted afresh. Before, it went
+    /// in the piece that read the exposure, while the system was taking its window away and before
+    /// that repaint. A repair is never owed here (`stale_all` let it go).
+    pub(crate) fn exposed(&mut self, now: u32) {
+        let Some(p) = self.pending.as_mut().filter(|p| p.repair == 0) else { return };
+        *p = Pending::new(now, 0);
+        if self.let_go_noted < LET_GO_NOTED {
+            self.let_go_noted += 1;
+            self.notes.push(format!("display: the flash held under the system's window waits {FLASH_AFTER_MS} ms from the exposure"));
+        }
+    }
+
+    /// A clean went to the driver, or the flash's word to the shell (lib.rs, clean_due), at `now`:
+    /// the cover line says how long before the system's window came.
+    pub(crate) fn went_out(&mut self, now: u32, what: &'static str) {
+        (self.out_at, self.out_what) = (now.max(1), what);
+    }
+
+    /// The system's window came over the app (lib.rs, panel_news, as a cover is newly read), at
+    /// `now`: one line for the first COVERS_NOTED of a run, with the last clean that went out, the
+    /// flash waiting and what holds it, the last finger's lift (`last_lift`: when, and whether at the
+    /// right edge) and the side strip's last key (`strip_at`, now_ms, 0 for never). A device check
+    /// reads by it whether a clean met the system's drawing, and how close one came.
+    pub(crate) fn system_came(&mut self, now: u32, pen: &PenNow, last_lift: Option<(u32, bool)>, strip_at: u32) {
+        if self.covers_noted >= COVERS_NOTED {
+            return;
+        }
+        self.covers_noted += 1;
+        let lately = |at: u32| (at != 0).then(|| ago(now, at)).filter(|&ms| ms < NOTED_WITHIN_MS);
+        let clean = match lately(self.out_at) {
+            Some(ms) => format!("the last clean went out {ms} ms before ({})", self.out_what),
+            None => format!("no clean in the last {NOTED_WITHIN_MS} ms"),
+        };
+        let waits = match self.pending.as_ref() {
+            None => "nothing waits".to_string(),
+            Some(p) if p.burst_left(now) > 0 => "a flash waits for its burst".to_string(),
+            Some(p) => match gate(pen, p.waited(now, pen)) {
+                Some(hold) => format!("a flash waits for the pen ({})", hold.why()),
+                None => "a flash waits, held by nothing now".to_string(),
+            },
+        };
+        let lift = match last_lift.and_then(|(at, edge)| lately(at).map(|ms| (ms, edge))) {
+            _ if pen.finger => "a finger is down".to_string(),
+            Some((ms, edge)) => format!("the last finger lifted {ms} ms before{}", if edge { ", at the right edge" } else { "" }),
+            None => format!("no finger lifted in the last {NOTED_WITHIN_MS} ms"),
+        };
+        let strip = match lately(strip_at) {
+            Some(ms) => format!("the side strip's last key came {ms} ms before"),
+            None => format!("no side-strip key in the last {NOTED_WITHIN_MS} ms"),
+        };
+        self.notes.push(format!("display: the system's window came over the app: {clean}; {waits}; {lift}; {strip}"));
     }
 
     /// What went out for the word `poll` just gave was no flash: the display lab's region update
@@ -382,9 +632,13 @@ impl Flashes {
             } else {
                 let waited = p.waited(now, pen);
                 let cap = HOVER_CAP_MS.saturating_sub(waited);
+                // (no record comes when a hold after a lift runs out: the loop looks again then,
+                // and the next poll names the next hold, if any)
                 match gate(pen, waited) {
                     Some(Hold::Touching) => {}
                     Some(Hold::Lifted(q)) => by(cap.min(PEN_AWAY_MS - q)),
+                    Some(Hold::EdgeLifted(e)) => by(cap.min(EDGE_AWAY_MS - e)),
+                    Some(Hold::FingerLifted(l)) => by(cap.min(FINGER_AWAY_MS - l)),
                     Some(Hold::Near) | Some(Hold::Finger) => by(cap),
                     None => by(0),
                 }
@@ -409,7 +663,8 @@ impl Flashes {
     }
     /// Something of the system's is over the app (lib.rs, panel_news: at every look while it is
     /// there): a repair owed is let go, and the window's writing with it. A flash the core asked for
-    /// still goes out once the panel is the app's again.
+    /// still goes out once the panel is the app's again, its burst started again at the exposure
+    /// (`exposed`).
     pub(crate) fn stale_all(&mut self) {
         self.let_go("the system's window is over the app", true);
         if self.pending.as_ref().is_some_and(|p| p.repair > 0) {
@@ -453,7 +708,7 @@ mod tests {
         PenNow { quiet_ms: Some(60_000), touch_ms: Some(60_000), ..PenNow::default() }
     }
     fn touching() -> PenNow {
-        PenNow { touching: true, near: false, finger: false, quiet_ms: Some(0), touch_ms: Some(0) }
+        PenNow { touching: true, near: false, finger: false, quiet_ms: Some(0), touch_ms: Some(0), ..PenNow::default() }
     }
     /// Near since the tip lifted `touch_ms` ago.
     fn near(touch_ms: u32) -> PenNow {
@@ -789,7 +1044,7 @@ mod tests {
     fn hold_lines_are_few() {
         let mut f = Flashes::default();
         let mut t = 8_000_000;
-        for _ in 0..200 {
+        for _ in 0..400 {
             f.want(t);
             for i in 0..10 {
                 let pen = if i % 2 == 0 { touching() } else { near(10) };
@@ -853,5 +1108,473 @@ mod tests {
         assert_eq!(f.notes, ["display: something else"]);
         f.not_a_flash();
         assert!(f.window.is_none());
+    }
+
+    // ---- not under the system's drawing (the module's notes, 4; port issue #10) ----
+
+    /// The pen away, and the last finger lifted `ms` ago: elsewhere, or at the right edge.
+    fn finger_lifted(ms: u32) -> PenNow {
+        PenNow { finger_ms: Some(ms), ..away() }
+    }
+    fn edge_lifted(ms: u32) -> PenNow {
+        PenNow { finger_ms: Some(ms), edge_ms: Some(ms), ..away() }
+    }
+
+    #[test]
+    fn the_gate_holds_after_a_fingers_lift_and_longer_after_a_touch_at_the_right_edge_under_the_same_cap() {
+        // the last finger's lift, or the system's cancel: FINGER_AWAY_MS
+        assert_eq!(gate(&finger_lifted(0), 0), Some(Hold::FingerLifted(0)));
+        assert_eq!(gate(&finger_lifted(FINGER_AWAY_MS - 1), 0), Some(Hold::FingerLifted(FINGER_AWAY_MS - 1)));
+        assert_eq!(gate(&finger_lifted(FINGER_AWAY_MS), 0), None);
+        // a touch at the right edge: EDGE_AWAY_MS
+        assert_eq!(gate(&edge_lifted(0), 0), Some(Hold::EdgeLifted(0)));
+        assert_eq!(gate(&edge_lifted(EDGE_AWAY_MS - 1), 0), Some(Hold::EdgeLifted(EDGE_AWAY_MS - 1)));
+        assert_eq!(gate(&edge_lifted(EDGE_AWAY_MS), 0), None);
+        // a later touch elsewhere: the right edge's still holds and is named, then the lift's
+        assert_eq!(gate(&PenNow { finger_ms: Some(10), edge_ms: Some(400), ..away() }, 0), Some(Hold::EdgeLifted(400)));
+        assert_eq!(gate(&PenNow { finger_ms: Some(10), edge_ms: Some(EDGE_AWAY_MS), ..away() }, 0), Some(Hold::FingerLifted(10)));
+        // the cap of a finger down, for both; a touching pen holds whatever the wait
+        for pen in [finger_lifted(0), edge_lifted(0), PenNow { finger: true, ..away() }] {
+            assert!(gate(&pen, HOVER_CAP_MS - 1).is_some(), "{pen:?}");
+            assert_eq!(gate(&pen, HOVER_CAP_MS), None, "{pen:?}");
+        }
+        assert_eq!(gate(&PenNow { touching: true, ..edge_lifted(0) }, 10 * HOVER_CAP_MS), Some(Hold::Touching));
+        // named first: near, a finger down, the pen gone a moment
+        assert_eq!(gate(&PenNow { near: true, ..edge_lifted(0) }, 0), Some(Hold::Near));
+        assert_eq!(gate(&PenNow { finger: true, finger_ms: None, ..edge_lifted(0) }, 0), Some(Hold::Finger));
+        assert_eq!(gate(&PenNow { quiet_ms: Some(200), ..edge_lifted(0) }, 0), Some(Hold::Lifted(200)));
+        // as the log has them
+        assert_eq!(Hold::FingerLifted(42).why(), "finger lifted 42 ms");
+        assert_eq!(Hold::EdgeLifted(7).why(), "finger lifted at the right edge 7 ms");
+        // the owner's numbers stand
+        assert_eq!((FLASH_AFTER_MS, PEN_AWAY_MS, HOVER_CAP_MS, REPAIRS_IN_A_ROW), (300, 1000, 5000, 1));
+    }
+
+    #[test]
+    fn a_touchs_end_and_the_right_edges_only_ever_move_later() {
+        let mut l = Lifts::default();
+        assert_eq!((l.since(1000, false), l.last()), ((None, None), None), "no touch yet");
+        // a touch elsewhere: nothing while it is down, then from its lift
+        l.touch(900, true, false, false);
+        l.touch(950, false, false, false);
+        assert_eq!(l.since(960, true), (None, None));
+        l.touch(1000, false, false, true);
+        assert_eq!(l.since(1000, false), (Some(0), None));
+        assert_eq!(l.since(1299, false), (Some(299), None));
+        // one with a contact in the band, also one that only moved there: both from its end
+        l.touch(2000, true, false, false);
+        l.touch(2050, false, true, false);
+        l.touch(2080, false, false, false);
+        l.touch(2100, false, false, true);
+        assert_eq!(l.since(2101, false), (Some(1), Some(1)));
+        assert_eq!(l.last(), Some((2100, true)));
+        // a touch elsewhere after it: the lift's time moves on, and the right edge's hold does not
+        // end any sooner
+        l.touch(2200, true, false, false);
+        l.touch(2300, false, false, true);
+        assert_eq!(l.since(2301, false), (Some(1), Some(201)));
+        assert_eq!(l.last(), Some((2300, false)));
+        // the system's cancel ends a touch as its last lift does
+        l.touch(3000, true, true, false);
+        l.touch(3010, false, false, true);
+        assert_eq!(l.since(3010, false), (Some(0), Some(0)));
+        // a touch at the right edge that never had its end is over when the next one begins
+        l.touch(4000, true, true, false);
+        l.touch(4500, true, false, false);
+        assert_eq!(l.since(4600, true), (None, Some(100)));
+        l.touch(4600, false, false, true);
+        // after a wake, a touch from before the sleep is no touch at the right edge
+        l.touch(5000, true, true, false);
+        l.reset();
+        l.touch(5100, false, false, true);
+        assert_eq!(l.since(5100, false), (Some(0), Some(600)));
+        // a record read a moment after `now` was taken is now; one from before the clock's last
+        // half turn is none (a right edge untouched for 25 days must not hold every flash)
+        assert_eq!(l.since(5099, false), (Some(0), Some(599)));
+        assert_eq!(l.since(5100u32.wrapping_add(1 << 31), false), (None, None));
+        // over the clock's wrap, and its 0 kept as a time
+        let mut l = Lifts::default();
+        l.touch(u32::MAX - 5, true, true, false);
+        l.touch(u32::MAX - 1, false, false, true);
+        assert_eq!(l.since(3, false), (Some(5), Some(5)));
+        l.touch(0, true, false, false);
+        l.touch(0, false, false, true);
+        assert_eq!(l.since(2, false), (Some(1), Some(4)));
+    }
+
+    #[test]
+    fn a_flash_held_after_a_lift_looks_again_when_that_hold_ends() {
+        let mut f = Flashes::default();
+        let t = 9_000;
+        f.want(t);
+        let at = t + FLASH_AFTER_MS;
+        assert!(!f.poll(at, &finger_lifted(100), false));
+        assert_eq!(f.wake_in(at, &finger_lifted(100), false), Some(FINGER_AWAY_MS - 100));
+        assert_eq!(f.wake_in(at, &edge_lifted(100), false), Some(EDGE_AWAY_MS - 100));
+        // the right edge's after a later lift elsewhere: when the right edge's ends (the next poll
+        // names what is left: nothing here)
+        assert_eq!(f.wake_in(at, &PenNow { finger_ms: Some(10), edge_ms: Some(450), ..away() }, false), Some(EDGE_AWAY_MS - 450));
+        // the pen gone a moment and a lift at the edge: the pen's first
+        assert_eq!(f.wake_in(at, &PenNow { quiet_ms: Some(900), ..edge_lifted(10) }, false), Some(PEN_AWAY_MS - 900));
+        // never past the cap
+        assert_eq!(f.wake_in(t + HOVER_CAP_MS - 20, &edge_lifted(0), false), Some(20));
+        // looked at again when it ends, it goes, and its line names the lift
+        assert!(!f.poll(at + 399, &edge_lifted(499), false));
+        assert!(f.poll(at + 400, &edge_lifted(500), false));
+        assert_eq!(
+            f.notes.last().unwrap(),
+            &format!("display: a flash said at {} ms after waiting 400 ms for the pen; last touch 60000 ms ago; the last finger lifted 500 ms before, at the right edge", at + 400)
+        );
+    }
+
+    #[test]
+    fn a_flash_the_cap_lets_go_says_what_still_held_it() {
+        let mut f = Flashes::default();
+        let t = 11_000;
+        f.want(t);
+        let finger = PenNow { finger: true, ..away() };
+        assert!(!f.poll(t + FLASH_AFTER_MS, &finger, false));
+        assert!(f.poll(t + HOVER_CAP_MS, &finger, false));
+        assert_eq!(
+            f.notes.last().unwrap(),
+            &format!("display: a flash said at {} ms after waiting {} ms for the pen; last touch 60000 ms ago; let go by the 5000 ms cap (finger)", t + HOVER_CAP_MS, HOVER_CAP_MS - FLASH_AFTER_MS)
+        );
+        // a hold after a lift, with the lift named
+        f.want(t + 10_000);
+        assert!(f.poll(t + 10_000 + HOVER_CAP_MS, &edge_lifted(30), false));
+        assert_eq!(
+            f.notes.last().unwrap(),
+            &format!(
+                "display: a flash said at {} ms after waiting 0 ms for the pen; last touch 60000 ms ago; the last finger lifted 30 ms before, at the right edge; let go by the 5000 ms cap (finger lifted at the right edge 30 ms)",
+                t + 10_000 + HOVER_CAP_MS
+            )
+        );
+    }
+
+    /// Port issue #10's slide (2026-12-01 12:23:21), as the system's log and Grimoire's have it, in
+    /// ms from P, the gate's opening that day (now_ms 520414776, 107 ms before the system decided on
+    /// its side menu). The flash was wanted at P-331 (its burst over at P-31). The slide's first
+    /// contact landed at the right edge (x 1912) at P-119 and lifted at P-1; the second (x 1884) came
+    /// down at P+23 and lifted at P+76. The launcher's broadcast reached the shell at P+111 (13 ms
+    /// after that day's clean left the driver) and its cover at P+112, which the core read at about
+    /// P+122. The pen was away, its last touch 124434 ms before P. Each record is read 1 ms after it
+    /// happened and the gate asked every millisecond until the cover; `holds` false is the gate
+    /// through 2.3.0-beta.2+nomad.1, which knew no lifts. (When it was said, if it was; the
+    /// flashes.)
+    fn issue_10(holds: bool) -> (Option<u32>, Flashes) {
+        const P: u32 = 520_414_776;
+        // (read at, from P; x; its first finger down; its end)
+        let records = [(-118, 1912.0, true, false), (0, 1912.0, false, true), (24, 1884.0, true, false), (77, 1884.0, false, true)];
+        let band = |x: f32| x >= 1920.0 - (EDGE_BAND_MM * 300.0 / 25.4).round();
+        let mut f = Flashes::default();
+        let mut l = Lifts::default();
+        let mut down = false;
+        f.want(P - 331);
+        for ms in -331..122 {
+            let now = P.wrapping_add_signed(ms);
+            for &(at, x, first, ended) in &records {
+                if at == ms {
+                    l.touch(now, first, band(x), ended);
+                    down = !ended;
+                }
+            }
+            let (finger_ms, edge_ms) = l.since(now, down);
+            let gone = 124_434u32.wrapping_add_signed(ms);
+            let pen = PenNow {
+                finger: down,
+                quiet_ms: Some(gone),
+                touch_ms: Some(gone),
+                finger_ms: finger_ms.filter(|_| holds),
+                edge_ms: edge_ms.filter(|_| holds),
+                ..PenNow::default()
+            };
+            if f.poll(now, &pen, false) {
+                // (the display lab's region clean: lib.rs, clean_due)
+                f.not_a_flash();
+                return (Some(now), f);
+            }
+        }
+        (None, f)
+    }
+
+    #[test]
+    fn issue_10_the_gate_said_the_clean_at_the_slides_first_lift_and_now_holds_it_past_the_cover() {
+        const P: u32 = 520_414_776;
+        // through 2.3.0-beta.2+nomad.1, as its log has it, word for word: one flash, held by the
+        // first contact and let go at its lift (the said line is written after the clean's staging
+        // and the driver's call, so the log's clock has it 98 ms later)
+        let (said, f) = issue_10(false);
+        assert_eq!(said, Some(P));
+        assert_eq!(
+            f.notes,
+            [
+                "display: a flash waits for the pen (finger)",
+                "display: a region clean said, no flash at 520414776 ms after waiting 31 ms for the pen; last touch 124434 ms ago",
+            ]
+        );
+        // now: nothing before the system's cover is read
+        let (said, mut f) = issue_10(true);
+        assert_eq!(said, None);
+        assert_eq!(
+            f.notes,
+            [
+                "display: a flash waits for the pen (finger)",
+                "display: a flash waits for the pen (finger lifted at the right edge 0 ms)",
+                "display: a flash waits for the pen (finger)",
+            ]
+        );
+        // the cover read (P+122), with the side strip's key 310 read at P-45: its line, and the
+        // flash stays under the window
+        f.notes.clear();
+        let at_cover = PenNow { quiet_ms: Some(124_556), touch_ms: Some(124_556), finger_ms: Some(45), edge_ms: Some(45), ..PenNow::default() };
+        f.system_came(P + 122, &at_cover, Some((P + 77, true)), P - 45);
+        assert_eq!(
+            f.notes,
+            ["display: the system's window came over the app: no clean in the last 2000 ms; a flash waits for the pen (finger lifted at the right edge 45 ms); the last finger lifted 45 ms before, at the right edge; the side strip's last key came 167 ms before"]
+        );
+        f.stale_all();
+        assert!(f.pending.is_some());
+        // gone at P+1500 (the focus back): its burst starts again there, and it goes once, 300 ms on
+        f.exposed(P + 1500);
+        let later = |ms: u32| PenNow { quiet_ms: Some(124_434 + ms), touch_ms: Some(124_434 + ms), finger_ms: Some(ms - 77), edge_ms: Some(ms - 77), ..PenNow::default() };
+        assert!(!f.poll(P + 1500 + FLASH_AFTER_MS - 1, &later(1500 + FLASH_AFTER_MS - 1), false));
+        assert!(f.poll(P + 1500 + FLASH_AFTER_MS, &later(1500 + FLASH_AFTER_MS), false));
+        assert!(f.notes.last().unwrap().starts_with(&format!("display: a flash said at {} ms after waiting 0 ms for the pen", P + 1800)), "{:?}", f.notes);
+        assert_eq!(f.said, 1);
+    }
+
+    /// One of the system's slides of 2026-12-01 with Grimoire in front and its lines in the log
+    /// (port issue #10's evidence), in ms from the system's decision: each contact's x, down and up
+    /// (an up the log did not keep is taken 1 ms after its down, the worst case; i32::MAX: none
+    /// before the cover), the slide's own first contact (10:25:50 began with a swipe the system did
+    /// not take), and when the core read the system's cover: the shell's cover line, 10 ms on, or
+    /// for two fingers from the top the shell's own cover, which comes with the touch's cancel.
+    struct Slide {
+        name: &'static str,
+        side_menu: bool,
+        contacts: &'static [(f32, i32, i32)],
+        first: i32,
+        cover: i32,
+        shell_cover: bool,
+    }
+
+    const SLIDES: [Slide; 14] = [
+        Slide { name: "10:25:42 side menu", side_menu: true, contacts: &[(1910.0, -219, -218)], first: -219, cover: 14, shell_cover: false },
+        Slide { name: "10:25:50 side menu", side_menu: true, contacts: &[(1915.0, -1504, -1503), (1885.0, -1466, -1465), (1882.0, -66, -65)], first: -66, cover: 14, shell_cover: false },
+        Slide { name: "10:26:10 side menu", side_menu: true, contacts: &[(1902.0, -275, -274)], first: -275, cover: 14, shell_cover: false },
+        Slide { name: "12:22:22 side menu", side_menu: true, contacts: &[(1912.0, -283, -179)], first: -283, cover: 15, shell_cover: false },
+        Slide { name: "12:23:21 side menu", side_menu: true, contacts: &[(1912.0, -226, -108), (1884.0, -84, -31)], first: -226, cover: 15, shell_cover: false },
+        Slide { name: "08:32:28 status bar", side_menu: false, contacts: &[(1329.0, -103, -102)], first: -103, cover: 12, shell_cover: false },
+        Slide { name: "10:17:15 status bar", side_menu: false, contacts: &[(1673.0, -63, -62)], first: -63, cover: 14, shell_cover: false },
+        Slide { name: "11:07:25 status bar", side_menu: false, contacts: &[(1215.0, -77, -76)], first: -77, cover: 14, shell_cover: false },
+        Slide { name: "12:09:12 status bar", side_menu: false, contacts: &[(1377.0, -53, -52)], first: -53, cover: 14, shell_cover: false },
+        Slide { name: "12:09:28 status bar", side_menu: false, contacts: &[(1342.0, -79, -78)], first: -79, cover: 13, shell_cover: false },
+        Slide { name: "12:09:39 status bar", side_menu: false, contacts: &[(1535.0, -89, -88)], first: -89, cover: 13, shell_cover: false },
+        Slide { name: "12:09:41 status bar", side_menu: false, contacts: &[(1500.0, -92, -91)], first: -92, cover: 14, shell_cover: false },
+        Slide { name: "10:51:54 two fingers", side_menu: false, contacts: &[(1808.0, -78, i32::MAX)], first: -78, cover: -76, shell_cover: true },
+        Slide { name: "11:31:51 two fingers", side_menu: false, contacts: &[(1052.0, -86, i32::MAX)], first: -86, cover: -84, shell_cover: true },
+    ];
+
+    /// A flash wanted at `want` (ms from the decision) through slide `s`: each record read 1 ms after
+    /// it happened, the gate asked every millisecond until the cover is read, the pen long away.
+    /// `lifts`: the gate knows the lifts (else only a finger down, as through 2.3.0-beta.2+nomad.1);
+    /// `edge`: and the right edge's. (When it was said, if it was before the cover; and what was
+    /// left of the holds after the lifts when the cover was read.)
+    fn walk(s: &Slide, want: i32, lifts: bool, edge: bool) -> (Option<i32>, i32) {
+        let at = |ms: i32| 10_000_000u32.wrapping_add_signed(ms);
+        let band = |x: f32| x >= 1920.0 - (EDGE_BAND_MM * 300.0 / 25.4).round();
+        let mut f = Flashes::default();
+        let mut l = Lifts::default();
+        let mut down = false;
+        let mut said = None;
+        for ms in want.min(s.contacts[0].1)..s.cover {
+            for &(x, d, u) in s.contacts {
+                if ms == d + 1 {
+                    l.touch(at(ms), true, band(x), false);
+                    down = true;
+                }
+                if u != i32::MAX && ms == u + 1 {
+                    l.touch(at(ms), false, band(x), true);
+                    down = false;
+                }
+            }
+            if ms == want {
+                f.want(at(ms));
+            }
+            let (finger_ms, edge_ms) = l.since(at(ms), down);
+            let pen = PenNow {
+                finger: down,
+                quiet_ms: Some(60_000),
+                touch_ms: Some(60_000),
+                finger_ms: finger_ms.filter(|_| lifts),
+                edge_ms: edge_ms.filter(|_| lifts && edge),
+                ..PenNow::default()
+            };
+            if said.is_none() && f.poll(at(ms), &pen, false) {
+                said = Some(ms);
+            }
+        }
+        if s.shell_cover {
+            l.touch(at(s.cover), false, false, true);
+            down = false;
+        }
+        let (finger_ms, edge_ms) = l.since(at(s.cover), down);
+        let left = |hold: u32, since: Option<u32>| since.map_or(0, |ms| hold as i32 - ms as i32);
+        (said, left(FINGER_AWAY_MS, finger_ms).max(if edge { left(EDGE_AWAY_MS, edge_ms) } else { 0 }))
+    }
+
+    #[test]
+    fn todays_slides_get_no_clean_from_their_first_contact_to_their_cover() {
+        // (from the read of the slide's first contact to the read of its cover: what no hold can
+        // reach is a clean said before the core heard of the slide at all)
+        let under = |s: &Slide, said: Option<i32>| said.is_some_and(|t| t > s.first && t < s.cover);
+        let mut unguarded = Vec::new();
+        for s in &SLIDES {
+            // with the holds: never, wherever in the 2.5 s before the decision the flash was wanted
+            for want in -2500..=0 {
+                let (said, _) = walk(s, want, true, true);
+                assert!(!under(s, said), "{}: wanted at {want}, said at {said:?}", s.name);
+            }
+            // through 2.3.0-beta.2+nomad.1: a flash wanted at the wrong moment went out under it
+            if (-2500..=0).step_by(5).any(|want| under(s, walk(s, want, false, false).0)) {
+                unguarded.push(s.name);
+            }
+        }
+        // only the two-finger pulls were safe, by the shell's own cover
+        let others: Vec<&str> = SLIDES.iter().filter(|s| !s.shell_cover).map(|s| s.name).collect();
+        assert_eq!(unguarded, others);
+        // what was left of the holds when the cover was read: the smallest margins, side menus
+        // (10:26:10) and one-finger status bars (08:32:28)
+        let least = |side: bool, edge: bool| SLIDES.iter().filter(|s| s.side_menu == side && !s.shell_cover).map(|s| walk(s, 1, true, edge).1).min();
+        assert_eq!((least(true, true), least(false, true)), (Some(213), Some(187)));
+        // the lift's hold alone kept today's side menus too, but 10:26:10 by 13 ms
+        assert_eq!(least(true, false), Some(13));
+    }
+
+    #[test]
+    fn the_exposure_starts_the_burst_of_a_flash_held_under_the_systems_window_again() {
+        let t = 20_000;
+        let finger = PenNow { finger: true, ..away() };
+        // wanted, the system's window over the app for 10 s (no round while it is there: lib.rs,
+        // panel_ours), then gone
+        let mut f = Flashes::default();
+        f.want(t);
+        f.stale_all();
+        f.exposed(t + 10_000);
+        assert_eq!(f.notes, ["display: the flash held under the system's window waits 300 ms from the exposure"]);
+        assert!(!f.poll(t + 10_000 + FLASH_AFTER_MS - 1, &away(), false), "its burst again");
+        assert!(f.poll(t + 10_000 + FLASH_AFTER_MS, &away(), false));
+        // under a cap counted afresh: a finger on the glass then holds it, where its first word
+        // 10 s back let it go under the finger (as the exposure's repaint's word alone does)
+        let mut f = Flashes::default();
+        f.want(t);
+        f.stale_all();
+        f.exposed(t + 10_000);
+        f.want(t + 10_020);
+        assert!(!f.poll(t + 10_400, &finger, false));
+        let mut before = Flashes::default();
+        before.want(t);
+        before.stale_all();
+        before.want(t + 10_020);
+        assert!(before.poll(t + 10_400, &finger, false), "without the restart: let go by the cap under the finger");
+        // nothing waiting: nothing wanted, and no line
+        let mut f = Flashes::default();
+        f.exposed(t);
+        assert!(f.notes.is_empty() && f.wake_in(t, &away(), false).is_none());
+        // a repair owed is not the core's flash: left as it is
+        let mut f = Flashes::default();
+        let said = say_one(&mut f, t);
+        f.writing(said + 10, false);
+        assert!(!f.poll(said + FLASH_SURE_MS + 1, &touching(), false));
+        f.notes.clear();
+        f.exposed(said + FLASH_SURE_MS + 5);
+        assert!(f.notes.is_empty());
+        assert!(f.pending.as_ref().is_some_and(|p| p.repair == 1 && p.first_at == said + FLASH_SURE_MS + 1));
+    }
+
+    #[test]
+    fn a_clean_stopped_before_the_driver_waits_again_as_it_was() {
+        let t = 30_000;
+        let down = PenNow { finger: true, ..away() };
+        let mut f = Flashes::default();
+        // an earlier flash's window, still open: the stop leaves it as it was
+        let flashed = say_one(&mut f, t);
+        f.writing(flashed + 100, true);
+        let window = f.window.clone();
+        // the core's next word, held by a finger, said 300 ms after its lift
+        f.want(t + 1000);
+        assert!(!f.poll(t + 1300, &down, false));
+        let said = t + 2000;
+        assert!(f.poll(said, &finger_lifted(FINGER_AWAY_MS), false));
+        assert_eq!(f.said, 2);
+        // asked again once staged: a finger that came down meanwhile holds it, and so does a tap's
+        // lift; the pen is not asked
+        assert_eq!(f.finger_since_said(said + 80, &down), Some(Hold::Finger));
+        assert_eq!(f.finger_since_said(said + 80, &edge_lifted(3)), Some(Hold::EdgeLifted(3)));
+        for pen in [touching(), near(0), lifted(0), finger_lifted(FINGER_AWAY_MS), away()] {
+            assert_eq!(f.finger_since_said(said + 80, &pen), None, "{pen:?}");
+        }
+        f.stopped(said + 80, "finger");
+        assert_eq!(f.said, 1);
+        assert_eq!(f.window, window, "the earlier flash's window is back");
+        assert_eq!(
+            f.notes.last().unwrap(),
+            &format!("display: a region clean stopped before the driver (finger) at {said} ms after waiting 700 ms for the pen; last touch 60000 ms ago; the last finger lifted 300 ms before")
+        );
+        // it waits again from its first word (the cap counts from it) and its hold's start
+        assert!(!f.poll(said + 100, &down, false));
+        assert_eq!(f.notes.last().unwrap(), "display: a flash waits for the pen (finger)");
+        assert!(!f.poll(said + 200 + FINGER_AWAY_MS - 1, &finger_lifted(FINGER_AWAY_MS - 1), false));
+        assert!(f.poll(said + 200 + FINGER_AWAY_MS, &finger_lifted(FINGER_AWAY_MS), false));
+        assert!(
+            f.notes.last().unwrap().starts_with(&format!("display: a flash said at {} ms after waiting {} ms for the pen", said + 200 + FINGER_AWAY_MS, said + 200 + FINGER_AWAY_MS - (t + 1300))),
+            "{:?}",
+            f.notes
+        );
+        // the cap: a hand resting on the glass cannot keep a clean staged and stopped for ever
+        f.want(t + 10_000);
+        assert!(f.poll(t + 10_000 + HOVER_CAP_MS, &down, false), "the gate's cap");
+        assert_eq!(f.finger_since_said(t + 10_000 + HOVER_CAP_MS + 80, &down), None, "and the second look's");
+        // nothing said: nothing to ask, nothing to take back
+        let mut f = Flashes::default();
+        assert_eq!(f.finger_since_said(t, &down), None);
+        f.stopped(t, "finger");
+        assert!(f.pending.is_none() && f.notes.is_empty());
+    }
+
+    #[test]
+    fn a_cover_is_written_down_with_what_was_going_on_and_such_lines_are_few() {
+        let t = 40_000;
+        let mut f = Flashes::default();
+        // the issue's moment: a region clean left 13 ms before the system's word was read, the
+        // slide's last contact lifted at the right edge 46 ms before, a strip key 20 ms before
+        f.went_out(t - 13, "a region clean");
+        f.system_came(t, &edge_lifted(46), Some((t - 46, true)), t - 20);
+        assert_eq!(
+            f.notes.last().unwrap(),
+            "display: the system's window came over the app: the last clean went out 13 ms before (a region clean); nothing waits; the last finger lifted 46 ms before, at the right edge; the side strip's last key came 20 ms before"
+        );
+        // a flash waiting for its burst, then for a lift; a finger down; nothing lately
+        f.want(t + 100);
+        f.system_came(t + 200, &PenNow { finger: true, ..away() }, Some((t - 46, true)), 0);
+        assert_eq!(
+            f.notes.last().unwrap(),
+            "display: the system's window came over the app: the last clean went out 213 ms before (a region clean); a flash waits for its burst; a finger is down; no side-strip key in the last 2000 ms"
+        );
+        f.system_came(t + 3000, &finger_lifted(150), Some((t + 2850, false)), t + 2999);
+        assert_eq!(
+            f.notes.last().unwrap(),
+            "display: the system's window came over the app: no clean in the last 2000 ms; a flash waits for the pen (finger lifted 150 ms); the last finger lifted 150 ms before; the side strip's last key came 1 ms before"
+        );
+        f.system_came(t + 9000, &away(), Some((t + 2850, false)), t + 2999);
+        assert_eq!(
+            f.notes.last().unwrap(),
+            "display: the system's window came over the app: no clean in the last 2000 ms; a flash waits, held by nothing now; no finger lifted in the last 2000 ms; no side-strip key in the last 2000 ms"
+        );
+        // the first COVERS_NOTED of a run
+        for i in 0..2 * COVERS_NOTED {
+            f.system_came(t + 10_000 + i, &away(), None, 0);
+        }
+        assert_eq!(f.notes.iter().filter(|l| l.starts_with("display: the system's window came")).count(), COVERS_NOTED as usize);
     }
 }
