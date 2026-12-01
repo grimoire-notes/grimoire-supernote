@@ -1575,19 +1575,21 @@ mod tests {
         for (what, (x, y), staged) in cases {
             let (mut s, w, r, _gray, planes, path) = through_the_driver("capped");
             let mut ev = InEvent::default();
-            // the hand down (read before the flash was wanted: the loop's round would poll it)
+            // the hand down (read before the flash was wanted: the loop's round would poll it), and
+            // resting there EDGE_DOWN_MS on (one at an edge down for less may be a slide's first
+            // contact, and holds past the cap: flash.rs, the notes, 4)
             send(w, &[finger_at(wire::TOUCH_DOWN, x, y)]);
             read_all(&mut s, &mut ev);
             let cleans = took(planes).len();
             // wanted 5.4 s ago, never touched by the tip: the cap lets it go under the hand
-            let now = now_ms();
+            let now = now_ms().wrapping_add(flash::EDGE_DOWN_MS);
             s.flashes.want(now.wrapping_sub(flash::HOVER_CAP_MS + 400));
             let pen = s.pens.pen_now(now);
             assert!(pen.finger, "{what}");
             assert!(s.flashes.poll(now, &pen, false), "{what}: the cap");
             // the tip lands while it is staged
             send(w, &staged);
-            clean_due(&mut s, now_ms());
+            clean_due(&mut s, now);
             assert_eq!(took(planes).len(), cleans + 1, "{what}: sent ({:?})", s.flashes.notes);
             assert!(s.screen.picture_known(), "{what}: the record holds");
             drop(s);
@@ -1634,8 +1636,8 @@ mod tests {
     #[test]
     fn a_finger_at_an_edge_since_the_word_stops_a_clean_the_cap_let_go() {
         // Port issue #10's review: past the cap the second look asked nothing of a finger, so a
-        // slide begun in the staging of a clean the cap let go met it. A touch at an edge that began
-        // since the word is no hand the cap let it go under.
+        // slide begun in the staging of a clean the cap let go met it. A touch at an edge down for
+        // less than EDGE_DOWN_MS, or just ended, holds it there as at the gate.
         use screen::tests::took;
         let hover = wire::Record::Pen(wire::Pen { action: wire::PEN_HOVER, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 900.0, y: 1500.0, pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, t_ns: 2 });
         let cases: [(&str, Vec<wire::Record>, &str); 3] = [
@@ -1662,6 +1664,188 @@ mod tests {
             assert_eq!(took(planes).len(), cleans, "{what}: no driver call");
             let line = format!("display: a region clean stopped before the driver ({why}");
             assert!(s.flashes.notes.iter().any(|l| l.starts_with(&line)), "{what}: {:?}", s.flashes.notes);
+            drop(s);
+            let _ = std::fs::remove_file(&path);
+            close(r);
+            close(w);
+        }
+    }
+
+    /// `through_the_driver` with the pen held over the glass (near, never touching), as while
+    /// reading: rule 2 holds a flash HOVER_CAP_MS, and the cap lets it go.
+    #[allow(clippy::type_complexity)]
+    fn hovering(name: &str) -> (State, i32, i32, *mut screen::tests::StandIn, std::path::PathBuf, InEvent) {
+        let (mut s, w, r, _gray, planes, path) = through_the_driver(name);
+        let mut ev = InEvent::default();
+        let hover = wire::Record::Pen(wire::Pen { action: wire::PEN_HOVER, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 900.0, y: 1500.0, pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, t_ns: 2 });
+        send(w, &[hover]);
+        read_all(&mut s, &mut ev);
+        assert!(s.pens.pen_now(now_ms()).near);
+        (s, w, r, planes, path, ev)
+    }
+
+    /// When the touch going on at an edge came down (now_ms: when its first record was read).
+    fn edge_touch_began(s: &State) -> u32 {
+        let now = now_ms();
+        let edges = s.pens.at_edges(now);
+        assert!(edges.down, "{edges:?}");
+        now.wrapping_sub(edges.began_ms.unwrap())
+    }
+
+    #[test]
+    fn a_slide_begun_in_the_staging_of_a_clean_the_cap_let_go_holds_it_to_its_own_end() {
+        // Port issue #10's verification: past the cap, the second look stopped a clean for a slide's
+        // first contact, and the next round said it again at once (the gate held only for a touch's
+        // end past the cap), and its second look took the contact for one from before the word: the
+        // clean went to the driver in the middle of the slide. The gate lets it go 400 ms past the
+        // cap, or 900 ms past it, as when an earlier touch's hold kept it till then (the stop then
+        // counts the bound past the cap from itself: from the cap, 100 ms of it would be left).
+        use screen::tests::took;
+        for past in [400, 900] {
+            let (mut s, w, r, planes, path, mut ev) = hovering("staged-slide");
+            let cleans = took(planes).len();
+            let now = now_ms();
+            s.flashes.want(now.wrapping_sub(flash::HOVER_CAP_MS + past));
+            let pen = s.pens.pen_now(now);
+            assert!(s.flashes.poll(now, &pen, false), "{past}: the cap");
+            // the slide's first contact lands at the right edge while the clean is staged (a moment
+            // after the word, as the staging takes): stopped
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            send(w, &[finger_at(wire::TOUCH_DOWN, 1912.0, 673.0)]);
+            clean_due(&mut s, now_ms());
+            assert_eq!(took(planes).len(), cleans, "{past}: stopped");
+            assert!(s.flashes.notes.iter().any(|l| l.starts_with("display: a region clean stopped before the driver (a finger at the right edge or the top edge)")), "{past}: {:?}", s.flashes.notes);
+            // the rounds while it is down: nothing goes
+            let landed = edge_touch_began(&s);
+            for ms in [1, 100, 200, 300] {
+                flash_round_at(&mut s, landed.wrapping_add(ms));
+                assert_eq!(took(planes).len(), cleans, "{past}: the contact down {ms} ms ({:?})", s.flashes.notes);
+            }
+            // it lifts: EDGE_AWAY_MS on, the clean goes, once
+            send(w, &[finger_at(wire::TOUCH_UP, 1912.0, 1100.0)]);
+            read_all(&mut s, &mut ev);
+            let (lifted, edge) = s.pens.lifts.last().unwrap();
+            assert!(edge);
+            flash_round_at(&mut s, lifted.wrapping_add(flash::EDGE_AWAY_MS - 1));
+            assert_eq!(took(planes).len(), cleans, "{past}");
+            flash_round_at(&mut s, lifted.wrapping_add(flash::EDGE_AWAY_MS));
+            assert_eq!(took(planes).len(), cleans + 1, "{past}: {:?}", s.flashes.notes);
+            flash_round_at(&mut s, lifted.wrapping_add(flash::EDGE_AWAY_MS + 100));
+            assert_eq!(took(planes).len(), cleans + 1, "{past}: once");
+            drop(s);
+            let _ = std::fs::remove_file(&path);
+            close(r);
+            close(w);
+        }
+    }
+
+    #[test]
+    fn a_slide_starting_just_before_the_cap_holds_the_clean_through_its_contacts() {
+        // Port issue #10's verification: the cap ended a finger's hold, and a touch's end had not
+        // come, so a slide's first contact still down at the cap held nothing: the clean was said
+        // there, and its second look let it go into the slide. 12:23:21's two contacts (118 and 53
+        // ms, 24 ms apart), the first landing 40 ms before the cap.
+        use screen::tests::took;
+        let (mut s, w, r, planes, path, mut ev) = hovering("before-cap-down");
+        let cleans = took(planes).len();
+        send(w, &[finger_at(wire::TOUCH_DOWN, 1912.0, 674.0)]);
+        read_all(&mut s, &mut ev);
+        let landed = edge_touch_began(&s);
+        let at_cap = landed.wrapping_add(40);
+        s.flashes.want(at_cap.wrapping_sub(flash::HOVER_CAP_MS));
+        for ms in [40, 41, 117] {
+            flash_round_at(&mut s, landed.wrapping_add(ms));
+            assert_eq!(took(planes).len(), cleans, "the first contact down {ms} ms ({:?})", s.flashes.notes);
+        }
+        send(w, &[finger_at(wire::TOUCH_UP, 1912.0, 700.0)]);
+        read_all(&mut s, &mut ev);
+        let (lifted, _) = s.pens.lifts.last().unwrap();
+        flash_round_at(&mut s, lifted.wrapping_add(23));
+        assert_eq!(took(planes).len(), cleans, "between the contacts");
+        send(w, &[finger_at(wire::TOUCH_DOWN, 1884.0, 999.0)]);
+        read_all(&mut s, &mut ev);
+        let landed = edge_touch_began(&s);
+        flash_round_at(&mut s, landed.wrapping_add(52));
+        assert_eq!(took(planes).len(), cleans, "the second contact down");
+        send(w, &[finger_at(wire::TOUCH_UP, 1884.0, 1050.0)]);
+        read_all(&mut s, &mut ev);
+        let (lifted, edge) = s.pens.lifts.last().unwrap();
+        assert!(edge);
+        flash_round_at(&mut s, lifted.wrapping_add(flash::EDGE_AWAY_MS - 1));
+        assert_eq!(took(planes).len(), cleans);
+        flash_round_at(&mut s, lifted.wrapping_add(flash::EDGE_AWAY_MS));
+        assert_eq!(took(planes).len(), cleans + 1, "{:?}", s.flashes.notes);
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+        close(r);
+        close(w);
+    }
+
+    #[test]
+    fn a_slide_whose_contact_is_down_across_the_cap_holds_the_clean_to_its_lift_and_past_it() {
+        // Port issue #10's verification: a slow slide's one contact at the right edge, from 100 ms
+        // before the cap to 300 ms after it (its staging's second look too saw it down, begun before
+        // the word, and let the clean go).
+        use screen::tests::took;
+        let (mut s, w, r, planes, path, mut ev) = hovering("across-cap");
+        let cleans = took(planes).len();
+        send(w, &[finger_at(wire::TOUCH_DOWN, 1900.0, 800.0)]);
+        read_all(&mut s, &mut ev);
+        let landed = edge_touch_began(&s);
+        s.flashes.want(landed.wrapping_add(100).wrapping_sub(flash::HOVER_CAP_MS));
+        for ms in [99, 100, 101, 250, 399] {
+            flash_round_at(&mut s, landed.wrapping_add(ms));
+            assert_eq!(took(planes).len(), cleans, "the contact down {ms} ms ({:?})", s.flashes.notes);
+        }
+        send(w, &[finger_at(wire::TOUCH_UP, 1900.0, 1300.0)]);
+        read_all(&mut s, &mut ev);
+        let (lifted, edge) = s.pens.lifts.last().unwrap();
+        assert!(edge);
+        flash_round_at(&mut s, lifted.wrapping_add(flash::EDGE_AWAY_MS - 1));
+        assert_eq!(took(planes).len(), cleans);
+        flash_round_at(&mut s, lifted.wrapping_add(flash::EDGE_AWAY_MS));
+        assert_eq!(took(planes).len(), cleans + 1, "{:?}", s.flashes.notes);
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+        close(r);
+        close(w);
+    }
+
+    #[test]
+    fn a_hand_come_to_rest_at_the_right_edge_holds_a_clean_past_the_cap_edge_down_ms_at_most() {
+        // A touch at the right edge down for less than EDGE_DOWN_MS may be a slide's first contact,
+        // and holds a clean past the cap (flash.rs, the notes, 4); one down longer is a hand resting
+        // there, and the clean goes with it still down: the bound. The hand lands 50 ms before the
+        // cap, or while the clean the cap let go is staged, and stays.
+        use screen::tests::took;
+        for staged in [false, true] {
+            let (mut s, w, r, planes, path, mut ev) = hovering("resting-edge");
+            let cleans = took(planes).len();
+            if staged {
+                let now = now_ms();
+                s.flashes.want(now.wrapping_sub(flash::HOVER_CAP_MS + 400));
+                let pen = s.pens.pen_now(now);
+                assert!(s.flashes.poll(now, &pen, false), "the cap");
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                send(w, &[finger_at(wire::TOUCH_DOWN, 1900.0, 1300.0)]);
+                clean_due(&mut s, now_ms());
+                assert_eq!(took(planes).len(), cleans, "stopped");
+            } else {
+                send(w, &[finger_at(wire::TOUCH_DOWN, 1900.0, 1300.0)]);
+                read_all(&mut s, &mut ev);
+                let landed = edge_touch_began(&s);
+                s.flashes.want(landed.wrapping_add(50).wrapping_sub(flash::HOVER_CAP_MS));
+                flash_round_at(&mut s, landed.wrapping_add(50));
+                assert_eq!(took(planes).len(), cleans, "at the cap");
+            }
+            let landed = edge_touch_began(&s);
+            for ms in [100, flash::EDGE_DOWN_MS - 1] {
+                flash_round_at(&mut s, landed.wrapping_add(ms));
+                assert_eq!(took(planes).len(), cleans, "staged {staged}: the hand down {ms} ms ({:?})", s.flashes.notes);
+            }
+            flash_round_at(&mut s, landed.wrapping_add(flash::EDGE_DOWN_MS));
+            assert_eq!(took(planes).len(), cleans + 1, "staged {staged}: {:?}", s.flashes.notes);
+            assert!(s.pens.at_edges(now_ms()).down, "the hand still down");
             drop(s);
             let _ = std::fs::remove_file(&path);
             close(r);

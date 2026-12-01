@@ -111,8 +111,9 @@ pub(crate) struct Pens {
     pen_at: u32,
     /// when a finger's last record came (now_ms)
     touch_at: u32,
-    /// when the last finger lifted and when the last touch at the right edge ended, by the times
-    /// their records were read: the flash's holds after them (flash.rs, the notes, 4)
+    /// when the last finger lifted and when the last touch at the right edge ended, and the touch
+    /// going on at an edge, by the times their records were read: the flash's holds after them and
+    /// while one is down (flash.rs, the notes, 4)
     pub(crate) lifts: Lifts,
     /// when the tip was last on the glass: its last down, move or up record (now_ms), 0 for never
     tip_at: u32,
@@ -520,6 +521,7 @@ impl Pens {
             touch_ms: ago(self.tip_at),
             finger_ms,
             edge_ms,
+            edge_down_ms: self.at_edges(now).down_ms(),
         }
     }
 
@@ -703,7 +705,8 @@ impl Pens {
         self.fingers = !matches!(t.action, wire::TOUCH_UP | wire::TOUCH_CANCEL);
         // The flash waits a while after the touch ends, longer when it was at the right edge: it
         // may be the start of the system's side menu or status bar (flash.rs, the notes, 4). A
-        // touch there, or at the top edge, stops a staged clean too.
+        // touch there, or at the top edge, holds it past the cap while it is down too, and stops a
+        // staged clean.
         let edge = t.fingers.iter().any(|f| self.in_edge_band(f.x));
         let top = t.fingers.iter().any(|f| self.in_top_band(f.y));
         self.lifts.touch(self.touch_at, t.action == wire::TOUCH_DOWN, edge, top, !self.fingers);
