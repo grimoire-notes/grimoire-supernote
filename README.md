@@ -109,8 +109,8 @@ record); without one, the card shows the page's address and its QR code instead.
 
 Renaming or moving the repository: GitHub's API then names every release's page under the new place
 (its old address still answers, by redirect, with the new pages), and a build refuses pages under no
-start of its `RELEASE_PAGES`: its Settings > Updates says it couldn't check, and its log names the
-pages it passed over. So, before the move, publish a release whose `RELEASE_PAGES` (`crates/platform`)
+start of its `RELEASE_PAGES`: its Settings > Updates says it couldn't check, and its log says how many
+releases it passed over and names the first one's page, which shows the new place. So, before the move, publish a release whose `RELEASE_PAGES` (`crates/platform`)
 and `Links.PAGES` (`Links.kt`, held equal by `the_shell_lists_the_same_release_pages`) list the new
 place beside the current one; its owners then see the releases after the move. A later release can drop
 the old place. Builds older than that release are updated by hand from the new release page.
