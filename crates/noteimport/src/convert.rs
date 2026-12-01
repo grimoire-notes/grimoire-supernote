@@ -76,9 +76,10 @@ impl Fit {
         ((self.ox + x * self.s) as f32, (self.oy + y * self.s) as f32)
     }
     /// A rectangle in the file's page pixels on the notebook's page.
-    /// Each edge is kept within -10000 to 30000 first, so no value the file holds overflows the rectangle.
+    /// Each edge is kept within -10000 to 30000 first, so no value the file holds overflows the rectangle (an
+    /// infinite edge goes to its bound; NaN, which no clamp moves, casts to 0).
     pub fn rect(&self, x: f64, y: f64, w: f64, h: f64) -> Rect {
-        let at = |v: f64| if v.is_finite() { v.round().clamp(-10000.0, 30000.0) as i32 } else { 0 };
+        let at = |v: f64| v.round().clamp(-10000.0, 30000.0) as i32;
         let (x0, y0) = (at(self.ox + x * self.s), at(self.oy + y * self.s));
         let (x1, y1) = (at(self.ox + (x + w) * self.s), at(self.oy + (y + h) * self.s));
         Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
@@ -268,7 +269,7 @@ pub struct Report {
     pub keywords_unused: usize,
     /// titles, keywords and links past the 10000 of each the file is read for (note.rs): not read
     pub marks_left_out: usize,
-    /// titles, keywords and links whose block does not read (note.rs): not read
+    /// titles, keywords and links whose entry does not read (note.rs): not read
     pub marks_unreadable: usize,
 }
 
@@ -315,7 +316,7 @@ impl fmt::Display for Report {
             writeln!(f, "keywords left out of their page's name, which holds 95 bytes: {}", self.keywords_unused)?;
         }
         if self.marks_left_out + self.marks_unreadable > 0 {
-            writeln!(f, "not read: {} titles, keywords and links past the 10000 of each, {} whose block does not read", self.marks_left_out, self.marks_unreadable)?;
+            writeln!(f, "not read: {} titles, keywords and links past the 10000 of each, {} whose entry does not read (an offset past the file or none, a key that names no page)", self.marks_left_out, self.marks_unreadable)?;
         }
         if self.other_layers > 0 {
             writeln!(f, "pages with layers past the main one: {} (their strokes are drawn with the main layer's)", self.other_layers)?;
@@ -459,7 +460,8 @@ impl<'f, 'a> Conversion<'f, 'a> {
         if ["LAYER1", "LAYER2", "LAYER3"].iter().any(|k| pb.layer(k).is_some_and(|l| l.num("LAYERBITMAP").unwrap_or(0) != 0)) {
             self.report.other_layers += 1;
         }
-        let names_path = pb.meta.num("TOTALPATH").is_some_and(|a| a != 0);
+        // (any value but 0 names a block: one that is no number, or past the file, is a block that does not read)
+        let names_path = pb.meta.get("TOTALPATH").is_some_and(|v| v.trim() != "0");
         let records = match self.file.block_named(&pb.meta, "TOTALPATH").map(parse_totalpath) {
             Some(Ok((recs, bad))) => {
                 self.report.unreadable_records += bad;
@@ -486,8 +488,11 @@ impl<'f, 'a> Conversion<'f, 'a> {
         if horizontal(pb) || style.starts_with("style_white") {
             return PaperRef::Blank;
         }
+        // (a page whose own block, or whose background layer's block, does not read is counted as that already)
         let Some(bg) = pb.layer("BGLAYER") else {
-            *self.report.templates_left_out.entry("the page has no background layer".into()).or_default() += 1;
+            if !pb.unreadable && pb.meta.get("BGLAYER").is_none_or(|v| v.trim() == "0") {
+                *self.report.templates_left_out.entry("the page has no background layer".into()).or_default() += 1;
+            }
             return PaperRef::Blank;
         };
         if background_hidden(pb) {

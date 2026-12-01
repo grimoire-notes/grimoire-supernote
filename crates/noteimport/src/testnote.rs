@@ -49,6 +49,8 @@ pub struct TPage {
     pub path_of: Option<usize>,
     /// a strokes' offset past the end of the file, as a damaged file has
     pub bad_path: bool,
+    /// the strokes' value as written, in place of its offset (a damaged file's: `12x`)
+    pub path_text: Option<String>,
     /// a LAYER1 offset past the end of the file
     pub bad_layer: bool,
     /// the page's LAYERINFO (the tablet's JSON with '#' for ':')
@@ -313,7 +315,7 @@ impl TNote {
                 None => b.block(&tp),
             };
             path_addrs.push(tpa);
-            let tpa = if p.bad_path { 999_999_999 } else { tpa };
+            let tpa = if p.bad_path { "999999999".to_string() } else { p.path_text.clone().unwrap_or_else(|| tpa.to_string()) };
             let layer1 = if p.bad_layer { 999_999_999 } else { 0 };
             let info = p.layerinfo.as_ref().map(|i| format!("<LAYERINFO:{i}>")).unwrap_or_default();
             let orientation = if p.orientation.is_empty() { "1000" } else { &p.orientation };

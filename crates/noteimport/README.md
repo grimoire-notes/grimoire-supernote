@@ -145,15 +145,18 @@ made the next time it reads its list (as it comes in front again, or opens a fol
 
 Each import is recorded in `import/.note-marks/<hash of the file's path>`, in the core's mark form: `making`
 with the notebook's id once its work folder is whole, `done` once the notebook is in place, removed once the
-file is in `done/` (a `done` mark with `page=1` says a move to `done/` failed). A file with a mark for it as it
-is (its size and time) is not made a notebook again: a whole work folder not yet in place is put in place, and
-the file is moved when it can be. That holds when the move fails (a name too long for `done/`), when the child is
-stopped after the mark, and when the owner deletes the notebook made of it; to import such a file again, rename
-it or copy it in anew. A later start starts a child for a marked file until one move fails; after that the file
-stays in `import/`, and a child started for another file, or `noteimport --scan`, tries the move again. One
-window is left: a child stopped in the milliseconds between its work folder becoming whole and its `making` mark
-being written leaves a whole work folder with no mark, which the core puts in place, and the next start makes
-the file a notebook once more.
+file is in `done/` (a `done` mark with `page=1` says a move to `done/` failed). A mark is for one path and the
+file's size and time there (whole seconds): a copy at that path with the same size and time counts as the same
+file, and only a file of another size or time, or one at another path, is a new one. A file with a `done` mark is
+not made a notebook again, also when its move fails (a name too long for `done/`) and when the owner deletes the
+notebook made of it; to import it again, rename it. A file with a `making` mark has its work folder put in place
+if it was not; when its notebook is found neither in place nor whole in its work folder, none was finished (or the
+owner deleted it before the next look), and the file is imported afresh. Either way the file is moved when it can
+be. A later start starts a child for a marked file until one move fails; after that the file stays in `import/`,
+and a child started for another file, or `noteimport --scan`, tries the move again. One window is left: a child
+stopped in the milliseconds between its work folder becoming whole and its `making` mark being written leaves a
+whole work folder with no mark, which the core puts in place, and the next start makes the file a notebook once
+more.
 
 A file dropped while Grimoire runs is made a notebook at its next start. A folder of `import/` that also holds
 page pictures is the core's picture import's: the core makes its pictures a notebook and moves the whole folder
@@ -179,12 +182,12 @@ a hidden background, titles, keywords, links. `tests/convert.rs` also covers fil
 that would parse in quadratic time, one block named by 12,000 entries, two pages on one block of strokes, a
 header that does not read (each refused); a title, keyword or link whose block does not read, a page whose
 strokes or whose own block does not read, a layer that does not read (each left out and counted, the notebook
-made); keyword names and caps, web link caps, a page id on two pages, link areas and records with numbers too
-big for the page. `tests/cli.rs` runs the CLI and opens what it wrote with the core, and runs the drop folder:
-the core's lock where `GRIMOIRE_LOCKS` puts it (held: nothing imported, and said), a file that cannot move to
-`done/` (made once, and not made again after its notebook is deleted), an import cut off after its notebook was
-made (finished, not made again), a done mark left before the move (a later start moves it), `done/` in any
-letter case. `tests/memory.rs` measures the memory of a 40-page import.
+made, and counted once); a page value or a strokes value that is no number; keyword names and caps, web link
+caps, a page id on two pages, link areas and records with numbers too big for the page. `tests/cli.rs` runs the CLI and opens what it wrote with the core, and runs the drop folder:
+the core's lock where `GRIMOIRE_LOCKS` puts it (held: nothing imported, said once in the child's log), a file
+that cannot move to `done/` (made once, and not made again after its notebook is deleted), an import cut off
+after its notebook was made (finished, not made again), a `making` mark whose notebook is gone (imported
+afresh), a done mark left before the move (a later start moves it), `done/` in any letter case. `tests/memory.rs` measures the memory of a 40-page import.
 
 ## Credits
 

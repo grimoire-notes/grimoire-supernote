@@ -17,16 +17,19 @@
 //!
 //! Each import is recorded in `import/.note-marks/<hash of the file's path>`, in the core's mark form
 //! (pdfimport.rs): `making` with the notebook's id once its work folder is whole, `done` once it is in place,
-//! removed once the file is in `done/`; a `done` mark with `page=1` says a move to `done/` failed. A file with a
-//! mark for it as it is (its size and time) is never made a notebook again: its work folder is put in place if
-//! it was not, and the file is moved when it can be. That holds when the move fails (a name too long for
-//! `done/`), when the child is stopped after the mark, and when the owner deletes the notebook made of it. A
-//! later start starts a child for a marked file until a move fails once; after that, only a child started for
-//! another file, or `noteimport --scan`, tries the move again. One window is left: a child stopped in the
-//! milliseconds between its work folder becoming whole and its `making` mark being written leaves a whole work
-//! folder with no mark, which the core puts in place, and the next start makes the file a notebook once more.
-//! Another file at the same path (a new size or time) is a new file. The marks are kept apart from the core's own
-//! (`import/.marks`), which the core lists and acts on.
+//! removed once the file is in `done/`; a `done` mark with `page=1` says a move to `done/` failed. A mark is for
+//! one path and the file's size and time there (whole seconds): a copy at that path with the same size and time
+//! counts as the same file, and only a file of another size or time, or one at another path, is a new one. A file
+//! with a `done` mark is not made a notebook again, also when its move fails (a name too long for `done/`) and when
+//! the owner deletes the notebook made of it; to import it again, rename it. A file with a `making` mark has its
+//! work folder put in place if it was not; when its notebook is found neither in place nor whole in its work
+//! folder, none was finished (or the owner deleted it before the next look), and the file is imported afresh.
+//! Either way the file is moved when it can be. A later start starts a child for a marked file until a move fails
+//! once; after that, only a child started for another file, or `noteimport --scan`, tries the move again. One
+//! window is left: a child stopped in the milliseconds between its work folder becoming whole and its `making`
+//! mark being written leaves a whole work folder with no mark, which the core puts in place, and the next start
+//! makes the file a notebook once more. The marks are kept apart from the core's own (`import/.marks`), which the
+//! core lists and acts on.
 
 use crate::convert::Target;
 use crate::note::NOTE_MAX_BYTES;
@@ -203,17 +206,22 @@ fn file_away(root: &str, d: &Dropped, was: Option<&std::fs::Metadata>) -> Result
 }
 
 /// A file with a mark for it as it is: its notebook was made (`done`), or its work folder was whole (`making`).
-/// It is never made again. A whole work folder not yet in place goes into place; the mark becomes `done`; the
-/// file moves to done/ when it can, and a move that fails is recorded (`page=1`) and counted. A notebook found
-/// neither in place nor in its work folder was made and deleted since: the file is left as imported.
-fn finish_marked(root: &str, d: &Dropped, m: &Mark, out: &mut Look) {
+/// A whole work folder not yet in place goes into place; the mark becomes `done`; the file moves to done/ when it
+/// can, and a move that fails is recorded (`page=1`) and counted. A `done` file is never made again, even when
+/// its notebook was deleted since. A `making` mark whose notebook is found neither in place nor whole in its work
+/// folder may be of an import that never finished (its rename failed, the child was stopped before the mark
+/// went): false, and the file is imported afresh.
+fn finish_marked(root: &str, d: &Dropped, m: &Mark, out: &mut Look) -> bool {
     let mut dir = String::new();
     let placed = store_notebook_dir(&m.id, &mut dir, 600) == 0 && Path::new(&dir).join("notebook.ini").is_file();
-    if m.state == MarkState::Making && !placed && !dir.is_empty() {
+    if m.state == MarkState::Making && !placed {
         let work = format!("{root}/notebooks/.import-{}", m.id);
-        if Path::new(&work).join("notebook.ini").is_file() && !Path::new(&dir).exists() && std::fs::rename(&work, &dir).is_ok() {
-            eprintln!("noteimport: put in place notebook {} a cut-off import had finished", m.id);
+        let whole = !dir.is_empty() && Path::new(&work).join("notebook.ini").is_file() && !Path::new(&dir).exists();
+        if !(whole && std::fs::rename(&work, &dir).is_ok()) {
+            mark_drop(root, d);
+            return false;
         }
+        eprintln!("noteimport: put in place notebook {} a cut-off import had finished", m.id);
     }
     match file_away(root, d, None) {
         Ok(_) => mark_drop(root, d),
@@ -224,6 +232,7 @@ fn finish_marked(root: &str, d: &Dropped, m: &Mark, out: &mut Look) {
             }
         }
     }
+    true
 }
 
 /// One look at `root/import/`, under the core's import lock: every dropped file that has held still made into a
@@ -251,8 +260,7 @@ pub fn look(root: &str, target: Option<Target>, now: SystemTime) -> Look {
             continue;
         }
         if let Some(m) = mark_of(root, d) {
-            if matches!(m.state, MarkState::Done | MarkState::Making) {
-                finish_marked(root, d, &m, &mut out);
+            if matches!(m.state, MarkState::Done | MarkState::Making) && finish_marked(root, d, &m, &mut out) {
                 continue;
             }
         }
@@ -350,25 +358,31 @@ pub fn run_child() -> i32 {
     if let Some(t) = target {
         store_set_device(t.dpi, t.w, t.h);
     }
+    looks(&root, target, 24, Duration::from_secs(5), &mut std::io::stderr());
+    0
+}
+
+/// The child's looks: at most `tries`, `pause` apart, until nothing waits; a lock held by another import is said
+/// once, and one that cannot be taken at all is said and ends them. The lines go to `log` (the child's: grimoire.log).
+pub fn looks(root: &str, target: Option<Target>, tries: u32, pause: Duration, log: &mut dyn std::io::Write) {
     let mut said = false;
-    for _ in 0..24 {
-        let l = look(&root, target, SystemTime::now());
+    for _ in 0..tries {
+        let l = look(root, target, SystemTime::now());
         match l.busy {
             Some(e) if e != libc::EWOULDBLOCK => {
-                eprintln!("noteimport: the import lock cannot be taken ({}): the .note files wait for a later start", strerror(e));
+                let _ = writeln!(log, "noteimport: the import lock cannot be taken ({}): the .note files wait for a later start", strerror(e));
                 break;
             }
             Some(_) if !said => {
                 said = true;
-                eprintln!("noteimport: another import holds the import lock: the .note files wait (looking again for 2 minutes)");
+                let _ = writeln!(log, "noteimport: another import holds the import lock: the .note files wait (looking again for 2 minutes)");
             }
             Some(_) => {}
             None if l.waiting == 0 => break,
             None => {}
         }
-        std::thread::sleep(Duration::from_secs(5));
+        std::thread::sleep(pause);
     }
-    0
 }
 
 /// At the program's start: when a `.note` waits in GRIMOIRE_ROOT's `import/`, starts `exe --note-import` beside

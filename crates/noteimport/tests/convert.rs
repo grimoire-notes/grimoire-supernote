@@ -411,7 +411,7 @@ fn a_title_keyword_or_link_whose_block_does_not_read_is_left_out_and_the_noteboo
     let c = convert(&f, Target { w: 1920, h: 2560, dpi: 300.0 });
     assert_eq!(c.sections, vec![(0, "Title 1".to_string()), (1, "Kept".to_string())]);
     assert_eq!(c.report.marks_unreadable, 5);
-    assert!(c.report.to_string().contains("5 whose block does not read"), "{}", c.report);
+    assert!(c.report.to_string().contains("5 whose entry does not read"), "{}", c.report);
 }
 
 #[test]
@@ -442,6 +442,22 @@ fn a_page_or_layer_whose_block_does_not_read_is_left_out_and_counted() {
     assert!(c.pages[2].page.strokes.is_empty() && c.pages[2].picture.is_none(), "brought in blank");
     assert_eq!(c.pages[1].page.strokes.len(), 2, "the page with a damaged layer keeps its strokes");
     assert_eq!((c.report.pages_unreadable, c.report.layers_unreadable), (1, 1));
+    assert!(c.report.templates_left_out.is_empty(), "each counted once: {:?}", c.report.templates_left_out);
+}
+
+#[test]
+fn a_page_or_strokes_value_that_is_no_number_is_counted_and_the_pages_keep_their_places() {
+    // page 2's strokes value is no number; page 3's value is no offset and page 4's lies past the file: each page
+    // comes in (blank, or without its strokes), counted, and none moves to another page's place
+    let mut n2 = two_pages();
+    n2.pages[1].path_text = Some("12x".into());
+    n2.extra_footer = "<PAGE3:12x><PAGE4:999999999>".into();
+    let bytes2 = n2.bytes();
+    let f2 = note::parse(&bytes2).unwrap();
+    assert_eq!((f2.pages.len(), f2.pages_unreadable), (4, 2));
+    let c = convert(&f2, Target { w: 1920, h: 2560, dpi: 300.0 });
+    assert!(c.pages[1].page.strokes.is_empty());
+    assert_eq!((c.report.unreadable_pages, c.report.pages_unreadable), (1, 2));
 }
 
 #[test]

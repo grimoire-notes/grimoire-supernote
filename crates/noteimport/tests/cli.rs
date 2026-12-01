@@ -223,7 +223,7 @@ fn the_import_waits_for_the_cores_lock_where_grimoire_locks_puts_it() {
     assert_eq!(lock_files.len(), 1, "{lock_files:?}");
     // the log names no file and no notebook
     assert!(!err.contains("Private") && !err.contains("diary"), "{err}");
-    // the core holds its import lock (its file in GRIMOIRE_LOCKS): a file dropped now waits, and the log says why
+    // the core holds its import lock (its file in GRIMOIRE_LOCKS): a file dropped now waits, and the CLI says why
     let second = import.join("Second.note");
     std::fs::write(&second, &bytes).unwrap();
     age(&second, 60);
@@ -413,7 +413,7 @@ fn a_done_mark_left_before_the_move_starts_a_child_that_moves_it() {
 }
 
 #[test]
-fn a_making_mark_whose_notebook_is_gone_is_not_made_again() {
+fn a_making_mark_whose_notebook_is_gone_is_imported_afresh() {
     let _g = STORE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tmp("makinggone");
     let root = dir.join("root");
@@ -424,11 +424,38 @@ fn a_making_mark_whose_notebook_is_gone_is_not_made_again() {
     let note = import.join("Gone.note");
     std::fs::write(&note, sample().bytes()).unwrap();
     age(&note, 60);
-    // its work folder was whole (the mark says so), the core put it in place, and the owner deleted it since
+    // a making mark naming a notebook found neither in place nor in its work folder: its rename into place may
+    // have failed (the work folder then goes) before the mark could go, so nothing may have been made
     let (w, _) = noteimport::import_bytes(&std::fs::read(&note).unwrap(), "Gone", "", None, &mut |_, _| {}).unwrap();
     assert_eq!(store_delete(&w.id), 0);
     write_mark(&r, &note, grimoire::pdfimport::MarkState::Making, &w.id, false);
     let l = noteimport::scan::look(&r, None, SystemTime::now());
-    assert_eq!((l.imported.len(), count_notebooks()), (0, 0));
-    assert!(!note.exists(), "filed away as imported");
+    assert_eq!((l.imported.len(), count_notebooks()), (1, 1), "imported afresh, never filed away unmade");
+    assert!(!note.exists());
+}
+
+#[test]
+fn the_child_says_a_held_lock_once_in_its_log() {
+    let _g = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp("saylock");
+    let root = dir.join("root");
+    let import = root.join("import");
+    std::fs::create_dir_all(&import).unwrap();
+    let note = import.join("Waits.note");
+    std::fs::write(&note, sample().bytes()).unwrap();
+    age(&note, 60);
+    let r = root.to_string_lossy().into_owned();
+    assert_eq!(store_init(&r), 0);
+    let held = std::fs::File::create(grimoire::util::lock_file_path(&format!("{r}/import/.lock"))).unwrap();
+    // SAFETY: flock on a descriptor this test owns; the lock goes when the file closes.
+    assert_eq!(unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&held), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    let mut log = Vec::new();
+    noteimport::scan::looks(&r, None, 3, std::time::Duration::from_millis(1), &mut log);
+    let log = String::from_utf8(log).unwrap();
+    assert_eq!(log.matches("another import holds the import lock").count(), 1, "{log}");
+    assert!(note.is_file());
+    drop(held);
+    let mut log = Vec::new();
+    noteimport::scan::looks(&r, None, 3, std::time::Duration::from_millis(1), &mut log);
+    assert!(log.is_empty() && !note.exists());
 }

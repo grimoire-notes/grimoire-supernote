@@ -118,6 +118,8 @@ pub struct PageBlock {
     pub meta: Meta,
     /// (one of LAYER_KEYS, the layer's block) for each layer the page names at a non-zero offset
     pub layers: Vec<(&'static str, Meta)>,
+    /// its own block does not read: it comes in blank (counted in NoteFile::pages_unreadable)
+    pub unreadable: bool,
 }
 
 impl PageBlock {
@@ -169,7 +171,8 @@ pub struct NoteFile<'a> {
     pub links: Vec<LinkBlock>,
     /// titles, keywords and links past NOTE_MAX_MARKS each: not read
     pub marks_left_out: usize,
-    /// titles, keywords and links whose block does not read (or whose key names no page): left out
+    /// titles, keywords and links whose entry does not read (a value that is no offset, a key that names no page,
+    /// a block that does not read): left out
     pub marks_unreadable: usize,
     /// pages whose block does not read: brought in blank
     pub pages_unreadable: usize,
@@ -279,8 +282,10 @@ pub fn parse(data: &[u8]) -> Result<NoteFile<'_>, NoteError> {
     let mut numbered: Vec<(u32, u64)> = Vec::new();
     for (k, v) in &footer.0 {
         let Some(rest) = k.strip_prefix("PAGE") else { continue };
-        let (Ok(num), Ok(addr)) = (rest.parse::<u32>(), v.trim().parse::<u64>()) else { continue };
-        numbered.push((num, addr));
+        let Ok(num) = rest.parse::<u32>() else { continue };
+        // (a value that is no offset reads as none: the page comes in blank, counted, and the pages after it keep
+        // their places, which titles, keywords and links name)
+        numbered.push((num, v.trim().parse::<u64>().unwrap_or(0)));
     }
     numbered.sort_by_key(|&(num, _)| num);
     numbered.dedup_by_key(|p| p.0);
@@ -296,19 +301,19 @@ pub fn parse(data: &[u8]) -> Result<NoteFile<'_>, NoteError> {
         // (a page whose block does not read comes in blank, counted; a layer that does not read is left out)
         let Some(meta) = metas.at(addr)? else {
             pages_unreadable += 1;
-            pages.push(PageBlock { number: num, ..Default::default() });
+            pages.push(PageBlock { number: num, unreadable: true, ..Default::default() });
             continue;
         };
         let mut layers = Vec::new();
         for key in LAYER_KEYS {
-            if let Some(a) = meta.num(key).filter(|&a| a != 0) {
-                match metas.at(a)? {
-                    Some(l) => layers.push((key, l)),
-                    None => layers_unreadable += 1,
-                }
+            // (0 names no layer; a value that is no number names one that does not read)
+            let Some(v) = meta.get(key).map(str::trim).filter(|v| *v != "0") else { continue };
+            match metas.at(v.parse::<u64>().unwrap_or(0))? {
+                Some(l) => layers.push((key, l)),
+                None => layers_unreadable += 1,
             }
         }
-        pages.push(PageBlock { number: num, meta, layers });
+        pages.push(PageBlock { number: num, meta, layers, unreadable: false });
     }
     // Each page's strokes are its own: two pages naming one block, or blocks that overlap, are no notebook the
     // tablet wrote, and would make the strokes read more than the file holds.
@@ -346,11 +351,17 @@ pub fn parse(data: &[u8]) -> Result<NoteFile<'_>, NoteError> {
             marks_left_out += 1;
             continue;
         }
-        // (a mark whose block does not read, or whose key names no page, is left out and counted)
+        // (a mark whose key names no page, or whose block does not read, is left out and counted; a key that
+        // names no page is not read further)
+        let page = key_page(k);
+        if kind != 1 && page.is_none() {
+            marks_unreadable += 1;
+            continue;
+        }
         match kind {
-            0 => match (key_page(k), metas.at(addr)?) {
-                (Some(page), Some(meta)) => titles.push(TitleBlock { page, meta }),
-                _ => marks_unreadable += 1,
+            0 => match metas.at(addr)? {
+                Some(meta) => titles.push(TitleBlock { page: page.unwrap_or(0), meta }),
+                None => marks_unreadable += 1,
             },
             1 => {
                 let Some(meta) = metas.at(addr)? else {
@@ -367,9 +378,9 @@ pub fn parse(data: &[u8]) -> Result<NoteFile<'_>, NoteError> {
                 let page = meta.num("KEYWORDPAGE").and_then(|p| u32::try_from(p).ok()).filter(|&p| p >= 1).unwrap_or(0);
                 keywords.push(KeywordBlock { page, text, meta });
             }
-            _ => match (key_page(k), metas.at(addr)?) {
-                (Some(page), Some(meta)) => links.push(LinkBlock { page, meta }),
-                _ => marks_unreadable += 1,
+            _ => match metas.at(addr)? {
+                Some(meta) => links.push(LinkBlock { page: page.unwrap_or(0), meta }),
+                None => marks_unreadable += 1,
             },
         }
     }
