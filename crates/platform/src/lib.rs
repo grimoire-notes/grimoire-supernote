@@ -958,7 +958,10 @@ mod tests {
             // (an https page anywhere else: what a planted cache in the shared storage would name)
             "https://elsewhere.example/grimoire.apk", "https://github.com/someone/grimoire-supernote/releases/tag/v9",
             "https://github.com/grimoire-notes/grimoire-supernote/releases/", "http://github.com/grimoire-notes/grimoire-supernote/releases/tag/v9",
-            "https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v9 x", "https://github.com.evil.example/grimoire-notes/grimoire-supernote/releases/tag/v9"] {
+            "https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v9 x", "https://github.com.evil.example/grimoire-notes/grimoire-supernote/releases/tag/v9",
+            // (a path a browser would read as a page above the releases)
+            "https://github.com/grimoire-notes/grimoire-supernote/releases/../../evil/app",
+            "https://github.com/grimoire-notes/grimoire-supernote/releases/%2e%2e/%2e%2e/evil/app"] {
             assert_eq!(link_word(bad), None, "{bad:?}");
         }
         assert!(link_word(&format!("{RELEASE_PAGES}{}", "x".repeat(200))).is_none());

@@ -21,10 +21,15 @@ object Links {
     /** The longest address the shell opens (the core's RELEASE_PAGE_MAX). */
     const val MAX = 200
 
-    /** An address the shell opens: a page of the port's releases (PAGES and more after it), printable
-     *  ASCII with no space, at most MAX characters. */
-    fun openable(url: String): Boolean =
-        url.length > PAGES.length && url.length <= MAX && url.startsWith(PAGES) && url.all { it in '!'..'~' }
+    /** An address the shell opens: a page of the port's releases, at most MAX characters: PAGES, then a
+     *  plain path (letters, digits and . - _ ~ + / only, with no "." or ".." segment and no escape, so no
+     *  browser reads it as a page above PAGES), as the core's update_page_in has it. */
+    fun openable(url: String): Boolean {
+        if (url.length > MAX || !url.startsWith(PAGES)) return false
+        val rest = url.substring(PAGES.length)
+        return rest.isNotEmpty() && rest.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "._-~+/" } &&
+            rest.split('/').none { it == "." || it == ".." }
+    }
 
     private fun view(url: String) =
         Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)
