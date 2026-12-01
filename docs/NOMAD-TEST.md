@@ -16,7 +16,7 @@ you delete it.
 3. Hold the tablet upright and start Grimoire. The first time, it asks for access to all files:
    allow it.
 
-## Checks (about 15 minutes)
+## Checks (about 20 minutes)
 
 Use a finger for menus until step 3 is done. Note what you see at each step.
 
@@ -34,11 +34,19 @@ Use a finger for menus until step 3 is done. Note what you see at each step.
 7. **Around the app.** Look through Settings, the pen picker on the toolbar, and the notebook's
    page list. Is anything cut off, overlapping, or too small to use? Grimoire was made for larger
    screens, so this is its first look at the Nomad's.
+8. **Palm and fingers.** In a notebook, with the pen put down out of reach:
+   - rest the side of your hand on the glass for a few seconds, as when writing, then let it slide
+     a little;
+   - then drag the page with two fingers, and pinch.
+
+   Did the page move while only your hand was on it? Do the two-finger drag and the pinch work?
+   The log notes how large each touch was, which tells a palm from a fingertip.
 
 ## What to send back
 
 - The files `grimoire.log` and `grimoire.log.1` from `Document/Grimoire` (copy them over USB).
-  They are the app's own notes on what it did: how it drove the screen and how the pen leaned.
+  They are the app's own notes on what it did: how it drove the screen, how the pen leaned, and how
+  large the first touches were.
   They may name notebooks you made. They hold nothing that identifies your tablet.
 - A photo of anything that looks wrong, with its step number.
 - A line per step on what you saw ("fine" is a good answer).
