@@ -362,7 +362,8 @@ class ShellActivity : Activity(), Core.Listener {
 
     // Settings > Updates' Open: the browser comes in front with the release's page, and the core hears
     // of the pause and the resume as of any other app's. When it did not open, the core hears there is no
-    // browser, so the next Open falls to the address and its QR code (until a resume finds one again).
+    // browser, so the next Open falls to the address and its QR code; the card keeps them until Updates is
+    // opened again, and offers Open then when a resume has found a browser since.
     override fun onOpen(url: String) {
         if (!Links.open(this, url) && core.running) { wire.links(false); core.send(wire) }
     }

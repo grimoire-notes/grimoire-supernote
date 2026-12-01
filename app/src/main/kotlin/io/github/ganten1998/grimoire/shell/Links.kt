@@ -14,20 +14,20 @@ import android.util.Log
  * (Wire.LINKS), so the core shows the address and its QR code where there is none.
  */
 object Links {
-    /** What every page of the port's releases starts with (the platform's RELEASE_PAGES): the only pages
-     *  the shell opens, so a word from anywhere else (a cached answer planted in the shared storage)
-     *  reaches no other address. */
-    const val PAGES = "https://github.com/grimoire-notes/grimoire-supernote/releases/"
+    /** What the pages of the port's releases start with, the platform's RELEASE_PAGES (a platform test
+     *  holds the two lists together): the only pages the shell opens, so a word from anywhere else (a
+     *  cached answer planted in the shared storage) reaches no other address. */
+    val PAGES = listOf("https://github.com/grimoire-notes/grimoire-supernote/releases/")
     /** The longest address the shell opens (the core's RELEASE_PAGE_MAX). */
     const val MAX = 200
 
-    /** An address the shell opens: a page of the port's releases, at most MAX characters: PAGES, then a
-     *  plain path (letters, digits and . - _ ~ + / only, with no "." or ".." segment and no escape, so no
-     *  browser reads it as a page above PAGES), as the core's update_page_in has it. */
-    fun openable(url: String): Boolean {
-        if (url.length > MAX || !url.startsWith(PAGES)) return false
-        val rest = url.substring(PAGES.length)
-        return rest.isNotEmpty() && rest.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "._-~+/" } &&
+    /** An address the shell opens: a page of the port's releases, at most MAX characters: one of PAGES,
+     *  then a plain path (letters, digits and . - _ ~ + / only, with no "." or ".." segment and no escape,
+     *  so no browser reads it as a page above it), as the core's update_page_in has it. */
+    fun openable(url: String): Boolean = url.length <= MAX && PAGES.any { start ->
+        val rest = url.removePrefix(start)
+        url.startsWith(start) && rest.isNotEmpty() &&
+            rest.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "._-~+/" } &&
             rest.split('/').none { it == "." || it == ".." }
     }
 

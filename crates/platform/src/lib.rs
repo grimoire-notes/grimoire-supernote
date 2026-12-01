@@ -326,17 +326,21 @@ pub fn configure(c: Config) {
 /// betas between two releases; the unauthenticated API takes 60 requests an hour from one address.
 pub const RELEASE_FEED: &str = "https://api.github.com/repos/grimoire-notes/grimoire-supernote/releases?per_page=20";
 
-/// What every page of the port's releases starts with: the only pages Settings > Updates shows or opens
-/// (`ReleaseFeed::pages`; the shell's Links.kt holds the same). The core keeps the feed's last answer in
-/// the data folder, which USB and other apps can write, and passes over any release elsewhere.
-pub const RELEASE_PAGES: &str = "https://github.com/grimoire-notes/grimoire-supernote/releases/";
+/// What the pages of the port's releases start with: the only pages Settings > Updates shows or opens
+/// (`ReleaseFeed::pages`; the shell's Links.kt lists the same, and a test holds the two together). The
+/// core keeps the feed's last answer in the data folder, which USB and other apps can write, and passes
+/// over any release elsewhere. GitHub's API names the repository's current place only (the releases'
+/// pages read through its old ganten1998 address are under grimoire-notes), so the old place is not
+/// listed. Before the repository moves again, a release lists the new place here beside this one
+/// (README, Renaming or moving the repository).
+pub const RELEASE_PAGES: &[&str] = &["https://github.com/grimoire-notes/grimoire-supernote/releases/"];
 
 /// The word that asks the shell to open `url` in the system's browser ("open https://..."), or None
-/// for an address the shell must not be handed: anything but a page of the port's releases
-/// (RELEASE_PAGES and more after it, printable ASCII with no space: a word is one line, split at its
-/// spaces; at most the core's 200 bytes).
+/// for an address the shell must not be handed: anything but a page of the port's releases (under one
+/// of RELEASE_PAGES, a plain path after it: the core's update_page_in; at most its 200 bytes, so one
+/// line with no space).
 fn link_word(url: &str) -> Option<String> {
-    grimoire::update::update_page_in(RELEASE_PAGES, url).then(|| format!("open {url}"))
+    RELEASE_PAGES.iter().any(|start| grimoire::update::update_page_in(start, url)).then(|| format!("open {url}"))
 }
 
 /// Whether the system has a browser: what the shell said at the last resume (LINKS), else at the start.
@@ -964,7 +968,7 @@ mod tests {
             "https://github.com/grimoire-notes/grimoire-supernote/releases/%2e%2e/%2e%2e/evil/app"] {
             assert_eq!(link_word(bad), None, "{bad:?}");
         }
-        assert!(link_word(&format!("{RELEASE_PAGES}{}", "x".repeat(200))).is_none());
+        assert!(link_word(&format!("{}{}", RELEASE_PAGES[0], "x".repeat(200))).is_none());
         let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (r, w) = pipe();
         // SAFETY: getpid has no preconditions.
@@ -995,6 +999,16 @@ mod tests {
         close(w);
     }
 
+    /// The shell opens only what the platform hands it, by the same list (Links.kt, PAGES): each start of
+    /// RELEASE_PAGES is in it, and it has no other.
+    #[test]
+    fn the_shell_lists_the_same_release_pages() {
+        let shell = include_str!("../../../app/src/main/kotlin/io/github/ganten1998/grimoire/shell/Links.kt");
+        let list = shell.split_once("val PAGES = listOf(").and_then(|(_, rest)| rest.split_once(')')).map(|(l, _)| l).expect("Links.PAGES");
+        let starts: Vec<&str> = list.split(',').map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty()).collect();
+        assert_eq!(starts, RELEASE_PAGES, "Links.kt's PAGES and RELEASE_PAGES must name the same places");
+    }
+
     #[test]
     fn the_release_feed_is_the_repositorys_releases_over_https() {
         let feed = TABLET.sys_release_feed().expect("a feed");
@@ -1005,7 +1019,7 @@ mod tests {
         assert!(!TABLET.sys_services().updates);
         // The core reads an answer in the API's shape (a trimmed one): the newest beta and release.
         let answer = br#"[{"tag_name":"v2.4.0-beta.1","draft":false,"prerelease":true,"html_url":"https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v2.4.0-beta.1","body":"The first beta of 2.4.","assets":[{"name":"grimoire-supernote-2.4.0-beta.1.apk"}]},{"tag_name":"v2.3.0","draft":false,"prerelease":false,"html_url":"https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v2.3.0","body":"**Grimoire for Supernote** 2.3.0."}]"#;
-        let got = grimoire::update::update_feed_read(answer, RELEASE_PAGES).expect("a list of releases");
+        let got = grimoire::update::update_feed_read(answer, feed).expect("a list of releases");
         assert_eq!(got.newest(true).map(|r| r.version.as_str()), Some("2.4.0-beta.1"));
         let stable = got.newest(false).cloned().unwrap_or_default();
         assert_eq!((stable.version.as_str(), stable.notes.as_str()), ("2.3.0", "Grimoire for Supernote 2.3.0."));

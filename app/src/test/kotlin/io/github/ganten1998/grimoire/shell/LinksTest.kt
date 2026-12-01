@@ -24,7 +24,8 @@ class LinksTest {
                 "https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v9?next=https://elsewhere.example/")) {
             assertFalse(bad, Links.openable(bad))
         }
-        assertTrue(Links.openable(Links.PAGES + "x".repeat(Links.MAX - Links.PAGES.length)))
-        assertFalse(Links.openable(Links.PAGES + "x".repeat(Links.MAX - Links.PAGES.length + 1)))
+        val start = Links.PAGES[0]
+        assertTrue(Links.openable(start + "x".repeat(Links.MAX - start.length)))
+        assertFalse(Links.openable(start + "x".repeat(Links.MAX - start.length + 1)))
     }
 }
