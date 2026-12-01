@@ -2,8 +2,13 @@
 //! keywords and links. Every block is a u32 length (little-endian) and that many bytes, named by its
 //! offset from the file's start; the metadata blocks are runs of `<KEY:VALUE>` (README.md, The file).
 //!
-//! Nothing here allocates more than the file's own size, and every offset is checked against it.
+//! The file is untrusted: every offset is checked against it, each metadata block is read once however many
+//! entries name it, and the work and memory of a file are bounded by the limits below, whatever it holds.
+//! Metadata parses in time linear in its length; the metadata read from one file is at most META_BYTES_MAX
+//! bytes in META_PAIRS_MAX pairs; two pages never share or overlap their strokes' block, so the strokes read
+//! are at most the file's own bytes.
 
+use std::collections::HashMap;
 use std::fmt;
 
 /// A file bigger than this is not read (it is held in memory whole; the tablet's own notebooks are far
@@ -11,6 +16,18 @@ use std::fmt;
 pub const NOTE_MAX_BYTES: usize = 256 << 20;
 /// A notebook has at most this many pages here, as a Grimoire notebook does (store.rs, STORE_MAX_PAGES).
 pub const NOTE_MAX_PAGES: usize = 2000;
+
+/// A metadata block longer than this is not read (the tablet's own are a few KiB; a footer naming 2000 pages
+/// and thousands of titles and links stays under 1 MiB).
+pub const META_BLOCK_MAX: usize = 4 << 20;
+/// The metadata one file may make: bytes read, counted each time a block is used, and pairs kept. A notebook of
+/// 2000 pages uses about a fifth of each.
+pub const META_BYTES_MAX: usize = 32 << 20;
+pub const META_PAIRS_MAX: usize = 400_000;
+/// Titles, keywords and links read from one file, each (the rest are left out and counted).
+pub const NOTE_MAX_MARKS: usize = 10_000;
+/// The longest keyword text read (a section's name holds 95 bytes).
+const KEYWORD_TEXT_MAX: usize = 1024;
 
 /// The layers of a page, in the page block's own names, top to bottom in the tablet's default order.
 pub const LAYER_KEYS: [&str; 5] = ["MAINLAYER", "LAYER1", "LAYER2", "LAYER3", "BGLAYER"];
@@ -35,10 +52,13 @@ pub struct Meta(pub Vec<(String, String)>);
 
 impl Meta {
     /// The pairs of `text`: a `<`, a key of one or more characters other than `:`, `<` and `>`, a `:`, then the
-    /// value up to the first `>`, on one line. Anything else between pairs is passed over.
+    /// value up to the first `>`, all on one line. Anything else between pairs is passed over.
     pub fn parse(text: &[u8]) -> Meta {
         let mut out = Vec::new();
         let mut i = 0;
+        // Linear: a scan that fails moves `i` to where it stopped. No pair can start between the two: neither a key
+        // nor a value crosses a line, a key ends at ':', '<' or '>' and a value at '>', so a pair starting at a
+        // later '<' meets the same end that the failed scan met.
         while i < text.len() {
             if text[i] != b'<' {
                 i += 1;
@@ -46,11 +66,11 @@ impl Meta {
             }
             let k0 = i + 1;
             let mut j = k0;
-            while j < text.len() && !matches!(text[j], b':' | b'<' | b'>') {
+            while j < text.len() && !matches!(text[j], b':' | b'<' | b'>' | b'\n') {
                 j += 1;
             }
             if j == k0 || j >= text.len() || text[j] != b':' {
-                i += 1;
+                i = j.max(k0);
                 continue;
             }
             let v0 = j + 1;
@@ -59,7 +79,7 @@ impl Meta {
                 e += 1;
             }
             if e >= text.len() || text[e] != b'>' {
-                i += 1;
+                i = e;
                 continue;
             }
             out.push((String::from_utf8_lossy(&text[k0..j]).into_owned(), String::from_utf8_lossy(&text[v0..e]).into_owned()));
@@ -134,6 +154,8 @@ pub struct NoteFile<'a> {
     pub titles: Vec<TitleBlock>,
     pub keywords: Vec<KeywordBlock>,
     pub links: Vec<LinkBlock>,
+    /// titles, keywords and links past NOTE_MAX_MARKS each: not read
+    pub marks_left_out: usize,
 }
 
 /// The block at `addr`: its length (u32) and that many bytes, all inside `data`.
@@ -150,8 +172,42 @@ pub fn block(data: &[u8], addr: u64) -> Result<&[u8], NoteError> {
     Ok(&data[a + 4..end])
 }
 
-fn meta_at(data: &[u8], addr: u64) -> Result<Meta, NoteError> {
-    Ok(Meta::parse(block(data, addr)?))
+/// The metadata blocks of one file: each read once, and all of them within the file's budget.
+struct Metas<'a> {
+    data: &'a [u8],
+    seen: HashMap<u64, Meta>,
+    bytes: usize,
+    pairs: usize,
+}
+
+impl<'a> Metas<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Metas { data, seen: HashMap::new(), bytes: 0, pairs: 0 }
+    }
+    /// The block at `addr` as metadata: parsed the first time, the same pairs again after; either way counted.
+    fn at(&mut self, addr: u64) -> Result<Meta, NoteError> {
+        let b = block(self.data, addr)?;
+        if b.len() > META_BLOCK_MAX {
+            return err("a metadata block bigger than 4 MB");
+        }
+        self.bytes += b.len();
+        if self.bytes > META_BYTES_MAX {
+            return err("more metadata than a notebook holds (its blocks named again and again?)");
+        }
+        let m = match self.seen.get(&addr) {
+            Some(m) => m.clone(),
+            None => {
+                let m = Meta::parse(b);
+                self.seen.insert(addr, m.clone());
+                m
+            }
+        };
+        self.pairs += m.0.len();
+        if self.pairs > META_PAIRS_MAX {
+            return err("more metadata than a notebook holds (its blocks named again and again?)");
+        }
+        Ok(m)
+    }
 }
 
 /// The page number in a footer key such as `TITLE_00030123...` or `LINKO_0002...`: the four digits after the
@@ -184,11 +240,16 @@ pub fn parse(data: &[u8]) -> Result<NoteFile<'_>, NoteError> {
     let version: u32 = signature[12..].parse().unwrap_or(0);
     let n = data.len();
     let faddr = u32::from_le_bytes([data[n - 4], data[n - 3], data[n - 2], data[n - 1]]) as u64;
-    let footer = meta_at(data, faddr).map_err(|_| NoteError("its index (the footer) is not there: a file cut short?".into()))?;
+    let mut metas = Metas::new(data);
+    let footer = match metas.at(faddr) {
+        Ok(f) => f,
+        Err(e) if e.0.starts_with("a block") => return err("its index (the footer) is not there: a file cut short?"),
+        Err(e) => return Err(e),
+    };
     let Some(haddr) = footer.num("FILE_FEATURE") else {
         return err("its index names no header");
     };
-    let header = meta_at(data, haddr)?;
+    let header = metas.at(haddr)?;
     if header.get("FILE_TYPE").is_some_and(|t| t != "NOTE") {
         return err("not a notebook (its header says another kind of file)");
     }
@@ -208,43 +269,74 @@ pub fn parse(data: &[u8]) -> Result<NoteFile<'_>, NoteError> {
     }
     let mut pages = Vec::with_capacity(numbered.len());
     for (num, addr) in numbered {
-        let meta = meta_at(data, addr)?;
+        let meta = metas.at(addr)?;
         let mut layers = Vec::new();
         for key in LAYER_KEYS {
             if let Some(a) = meta.num(key).filter(|&a| a != 0) {
-                layers.push((key, meta_at(data, a)?));
+                layers.push((key, metas.at(a)?));
             }
         }
         pages.push(PageBlock { number: num, meta, layers });
     }
+    // Each page's strokes are its own: two pages naming one block, or blocks that overlap, are no notebook the
+    // tablet wrote, and would make the strokes read more than the file holds.
+    let mut paths: Vec<(usize, usize)> = Vec::new();
+    for p in &pages {
+        if let Some(a) = p.meta.num("TOTALPATH").filter(|&a| a != 0) {
+            let b = block(data, a)?;
+            let start = b.as_ptr() as usize - data.as_ptr() as usize;
+            paths.push((start - 4, start + b.len()));
+        }
+    }
+    paths.sort_unstable();
+    if paths.windows(2).any(|w| w[1].0 < w[0].1) {
+        return err("two pages name one block of strokes");
+    }
     let mut titles = Vec::new();
     let mut keywords = Vec::new();
     let mut links = Vec::new();
+    let mut marks_left_out = 0;
     for (k, v) in &footer.0 {
-        let Ok(addr) = v.trim().parse::<u64>() else { continue };
-        if k.starts_with("TITLE_") {
-            if let (Some(page), Ok(meta)) = (key_page(k), meta_at(data, addr)) {
-                titles.push(TitleBlock { page, meta });
-            }
+        let kind = if k.starts_with("TITLE_") {
+            0
         } else if k.starts_with("KEYWORD_") {
-            if let Ok(meta) = meta_at(data, addr) {
+            1
+        } else if k.starts_with("LINK") {
+            2
+        } else {
+            continue;
+        };
+        let Ok(addr) = v.trim().parse::<u64>() else { continue };
+        if [titles.len(), keywords.len(), links.len()][kind] >= NOTE_MAX_MARKS {
+            marks_left_out += 1;
+            continue;
+        }
+        match kind {
+            0 => {
+                if let Some(page) = key_page(k) {
+                    titles.push(TitleBlock { page, meta: metas.at(addr)? });
+                }
+            }
+            1 => {
+                let meta = metas.at(addr)?;
                 // (the text is the block at KEYWORDSITE: the block's own KEYWORD value may be cut at a '>')
                 let text = meta
                     .num("KEYWORDSITE")
                     .and_then(|a| block(data, a).ok())
-                    .map(|b| String::from_utf8_lossy(b).into_owned())
-                    .or_else(|| meta.get("KEYWORD").map(str::to_string))
+                    .map(|b| String::from_utf8_lossy(&b[..b.len().min(KEYWORD_TEXT_MAX)]).into_owned())
+                    .or_else(|| meta.get("KEYWORD").map(|t| t.chars().take(KEYWORD_TEXT_MAX).collect()))
                     .unwrap_or_default();
                 let page = meta.num("KEYWORDPAGE").and_then(|p| u32::try_from(p).ok()).filter(|&p| p >= 1).unwrap_or(0);
                 keywords.push(KeywordBlock { page, text, meta });
             }
-        } else if k.starts_with("LINK") {
-            if let (Some(page), Ok(meta)) = (key_page(k), meta_at(data, addr)) {
-                links.push(LinkBlock { page, meta });
+            _ => {
+                if let Some(page) = key_page(k) {
+                    links.push(LinkBlock { page, meta: metas.at(addr)? });
+                }
             }
         }
     }
-    Ok(NoteFile { data, signature, version, header, footer, pages, titles, keywords, links })
+    Ok(NoteFile { data, signature, version, header, footer, pages, titles, keywords, links, marks_left_out })
 }
 
 impl<'a> NoteFile<'a> {

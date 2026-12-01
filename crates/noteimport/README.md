@@ -100,26 +100,50 @@ erase stroke over them, as wide as its size reads (unverified: no file has shown
 | web links | web links (`weblinks.ini`) where the address is one Grimoire keeps |
 
 Left out, and counted in the report: erased and deleted strokes, eraser and lasso records (but an eraser
-over strokes still on the page), links to other files, links coming in (each is kept at its start), titles on
-a page named already, the template of a sideways page (its strokes are kept as written: unverified), layer
-visibility (a hidden layer's strokes are drawn), recognized text, the cover, and points' timing (the file
-keeps none: 4 ms apart).
+over strokes still on the page), links to other files, links coming in (each is kept at its start), links
+past what the core keeps (4000 to its own pages; 256 web links a page and 4000 in all), titles on a page named
+already, keywords past the 16 that name a page, titles, keywords and links past 10000 of each, the template of
+a sideways page (its strokes are kept as written: unverified), a hidden background (Blank).
+
+Left out and not counted: the visibility of the other layers (a hidden layer's strokes are drawn), recognized
+text, the cover, and points' timing (the file keeps none: 4 ms apart).
+
+## A file that is not what the tablet writes
+
+A dropped file is read as untrusted. Metadata parses in time linear in its length, a block is parsed once
+however many entries name it, a metadata block over 4 MB is refused, and one file's metadata is held to 32 MB
+read and 400,000 pairs (a 2000-page notebook uses about a fifth of each). Two pages naming one block of strokes,
+or blocks that overlap, refuse the file, so the strokes read are at most the file's own bytes. Pages are
+converted and written one at a time, and a template's picture is made once for all the pages on it: the
+memory of an import is that of one page and one picture (14.7 MB for 40 Manta pages on one template, measured
+in `tests/memory.rs`). On the tablet the child also carries the core's caps for a background child
+(`oom_score_adj` 500 and an address-space limit, childcaps.rs).
 
 ## The way in on the tablet
 
 `src/scan.rs`. The tablet's program, at its start and before the core's main loop, starts a child of its
 own (`libgrimoire.so --note-import`) when a `.note` waits in `import/`. The child looks at `import/` and its
-folders one level down (but `done/`), takes the core's import lock (`import/.lock`, as the core's PDF and
-picture imports do), and makes each file that has held still for 5 seconds a notebook at the device's page:
-built in `notebooks/.import-<id>/`, `notebook.ini` last, renamed into place. The file then moves to
-`import/done/<name>-<YYYYMMDD-HHMMSS>.note`. A file in `import/<Folder>/` goes into Library folder
-`<Folder>`. A file being copied waits (the child looks again every 5 seconds for 2 minutes); one that does
-not read stays where it is, and `grimoire.log` says why. The core is not changed: it skips `.note` files
-in `import/`, and the Library lists each notebook made the next time it reads its list (as it comes in front
-again, or opens a folder).
+folders one level down (but `done/`, in any letter case), takes the core's import lock with the core's own
+`pdfimport::lock_take` (where `GRIMOIRE_LOCKS` names a folder, as the tablet's shell does because the shared
+storage has no file locks, the lock is the core's file in that folder), and makes each file that has held still
+for 5 seconds a notebook at the device's page: built in `notebooks/.import-<id>/`, `notebook.ini` last,
+renamed into place. The file then moves to `import/done/<name>-<YYYYMMDD-HHMMSS>.note`. A file in
+`import/<Folder>/` goes into Library folder `<Folder>`. A file being copied waits (the child looks again every
+5 seconds for 2 minutes). A lock held by another import, a lock that cannot be taken, and a file that does not
+read are said in `grimoire.log`, which names no file and no notebook (ids, counts and reasons, as the core's
+own lines). The core is not changed: it skips `.note` files in `import/`, and the Library lists each notebook
+made the next time it reads its list (as it comes in front again, or opens a folder).
 
-A file dropped while Grimoire runs is made a notebook at its next start. If the child is stopped between
-putting a notebook in place and moving its file to `done/`, the next start makes the file a notebook again.
+Each import is recorded in `import/.note-marks/<hash of the file's path>`, in the core's mark form: `making`
+with the notebook's id once its work folder is whole, `done` once the notebook is in place, removed once the
+file is in `done/`. So a file is never made a notebook twice: one whose move to `done/` fails (a name too long
+for it) stays in `import/` with its `done` mark and no child starts for it again; one whose child was stopped
+after its notebook was finished is filed away at the next start, the work folder put in place first when
+needed. A mark is for the file as it was (its size and time): another file at that name is a new file.
+
+A file dropped while Grimoire runs is made a notebook at its next start. A folder of `import/` that also holds
+page pictures is the core's picture import's: the core makes its pictures a notebook and moves the whole folder
+to `done/`, a `.note` in it too, which is then not imported. Keep `.note` files out of folders of pictures.
 
 ## The CLI
 
@@ -136,8 +160,14 @@ side-by-side look; the report says how many of the points made lie on the page's
 
 `cargo test -p grimoire-noteimport`. The `.note` files they read are made by `src/testnote.rs` from the
 format as described here: strokes with pressure and lean, both models, two pages, erased and lassoed strokes,
-an eraser over a stroke still on the page, white and gray ink, a ruled template and a custom one, titles,
-keywords, links. `tests/cli.rs` runs the CLI and opens what it wrote with the core.
+an eraser over a stroke still on the page, white and gray ink, a ruled template, a shared one and a custom one,
+titles, keywords, links. `tests/convert.rs` also covers files no tablet writes: metadata that would parse in
+quadratic time, one block named by 12,000 entries, two pages on one block of strokes, caps on keywords and web
+links, a record whose size and points would make the CLI's check endless. `tests/cli.rs` runs the CLI and opens
+what it wrote with the core, and runs the drop folder: the core's lock where `GRIMOIRE_LOCKS` puts it (held:
+nothing imported, and said), a file that cannot move to `done/` (made once), an import cut off after its
+notebook was made (finished, not made again), `done/` in any letter case. `tests/memory.rs` measures the memory
+of a 40-page import.
 
 ## Credits
 

@@ -20,11 +20,13 @@ pub struct TStroke {
     pub state: i32,
     /// an eraser's: the numbers of the strokes it took (a stroke's number is its place on the page, from 1)
     pub erased: Vec<u32>,
+    /// the digitizer's range the record names, None for the model's
+    pub range: Option<(u32, u32)>,
 }
 
 impl TStroke {
     pub fn new(pen: u32, size: u32, points: Vec<(f32, f32)>) -> TStroke {
-        TStroke { pen, colour: 0, size, kind: "others".into(), points, pressures: Vec::new(), tilts: Vec::new(), state: 0, erased: Vec::new() }
+        TStroke { pen, colour: 0, size, kind: "others".into(), points, pressures: Vec::new(), tilts: Vec::new(), state: 0, erased: Vec::new(), range: None }
     }
 }
 
@@ -40,6 +42,11 @@ pub struct TPage {
     pub strokes: Vec<TStroke>,
     pub id: String,
     pub orientation: String,
+    /// on the note's shared template (TNote::template): its background layer names that one bitmap block, as a
+    /// real file's pages on one template name its STYLE_ block
+    pub on_template: bool,
+    /// the strokes' block of an earlier page (by index) in place of its own: no file the tablet writes does this
+    pub path_of: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -71,11 +78,22 @@ pub struct TNote {
     /// (page from 1, text)
     pub keywords: Vec<(u32, String)>,
     pub links: Vec<TLink>,
+    /// the template's codes (w x h) the pages `on_template` share, written once
+    pub template: Option<Vec<u8>>,
 }
 
 impl TNote {
     pub fn new(equipment: &str) -> TNote {
-        TNote { equipment: equipment.into(), version: 20260016, file_id: "F20261201000000000000testfile0001".into(), pages: Vec::new(), titles: Vec::new(), keywords: Vec::new(), links: Vec::new() }
+        TNote {
+            equipment: equipment.into(),
+            version: 20260016,
+            file_id: "F20261201000000000000testfile0001".into(),
+            pages: Vec::new(),
+            titles: Vec::new(),
+            keywords: Vec::new(),
+            links: Vec::new(),
+            template: None,
+        }
     }
     pub fn size(&self) -> (u32, u32) {
         if self.equipment == "N5" {
@@ -176,7 +194,7 @@ fn b64(data: &[u8]) -> String {
 /// One stroke's record.
 pub fn record(note: &TNote, s: &TStroke, number: u32) -> Vec<u8> {
     let (w, h) = note.size();
-    let (ra, rb) = note.range();
+    let (ra, rb) = s.range.unwrap_or(note.range());
     let pts: Vec<(u32, u32)> =
         s.points.iter().map(|&(x, y)| (((y as f64) * ra as f64 / h as f64).round().max(0.0) as u32, (((w as f64) - x as f64) * rb as f64 / w as f64).round().max(0.0) as u32)).collect();
     let k = pts.len() as u32;
@@ -191,7 +209,7 @@ pub fn record(note: &TNote, s: &TStroke, number: u32) -> Vec<u8> {
         x1 = x1.max(x as i32);
         y1 = y1.max(y as i32);
     }
-    for v in [x0, y0, (x0 + x1) / 2, (y0 + y1) / 2, x1, y1] {
+    for v in [x0, y0, ((x0 as i64 + x1 as i64) / 2) as i32, ((y0 as i64 + y1 as i64) / 2) as i32, x1, y1] {
         r.extend_from_slice(&v.to_le_bytes());
     }
     u32s(&mut r, &[26, ra, rb]);
@@ -243,6 +261,11 @@ impl TNote {
         let haddr = b.block(header.as_bytes());
         let mut footer = String::new();
         let mut page_addrs = Vec::new();
+        let mut path_addrs: Vec<u32> = Vec::new();
+        let shared = self.template.as_ref().map(|codes| b.block(&rle_encode(codes)));
+        if let Some(a) = shared {
+            footer.push_str(&format!("<STYLE_style_test:{a}>"));
+        }
         for p in &self.pages {
             let layer = |b: &mut Buf, name: &str, bitmap: u32| {
                 b.block(
@@ -250,6 +273,7 @@ impl TNote {
                 )
             };
             let bg = match (&p.background_png, &p.background) {
+                _ if p.on_template && shared.is_some() => layer(&mut b, "BGLAYER", shared.unwrap_or(0)),
                 (Some(png), _) => {
                     let bm = b.block(png);
                     layer(&mut b, "BGLAYER", bm)
@@ -270,7 +294,11 @@ impl TNote {
                 u32s(&mut tp, &[r.len() as u32]);
                 tp.extend_from_slice(&r);
             }
-            let tpa = b.block(&tp);
+            let tpa = match p.path_of {
+                Some(k) => path_addrs[k],
+                None => b.block(&tp),
+            };
+            path_addrs.push(tpa);
             let orientation = if p.orientation.is_empty() { "1000" } else { &p.orientation };
             let style = if p.style.is_empty() { "style_white" } else { &p.style };
             let pa = b.block(

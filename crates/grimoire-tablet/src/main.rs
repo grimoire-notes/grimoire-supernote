@@ -27,8 +27,8 @@
 //!
 //! When a Supernote `.note` waits in the data root's `import/`, the program starts itself again with
 //! `--note-import` beside the core (crates/noteimport, src/scan.rs): that child makes each such file a
-//! notebook, under the core's import lock, and moves it to `import/done/`. It needs only GRIMOIRE_ROOT,
-//! GRIMOIRE_PANEL and GRIMOIRE_DPI.
+//! notebook, under the core's import lock (taken the core's way, in GRIMOIRE_LOCKS), and moves it to
+//! `import/done/`. It reads GRIMOIRE_ROOT, GRIMOIRE_LOCKS, GRIMOIRE_PANEL and GRIMOIRE_DPI.
 
 use grimoire_platform::{configure, flush_log, Config, TABLET};
 

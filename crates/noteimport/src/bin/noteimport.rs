@@ -78,8 +78,13 @@ fn main() -> ExitCode {
         for (p, why) in &l.failed {
             println!("{}: {why}", p.display());
         }
-        if l.busy {
-            println!("the import lock is held elsewhere: nothing was looked at");
+        match l.busy {
+            Some(e) if e == libc::EWOULDBLOCK => println!("another import holds the import lock: nothing was looked at"),
+            Some(e) => println!("the import lock cannot be taken ({}): nothing was looked at", strerror(e)),
+            None => {}
+        }
+        if l.stuck > 0 {
+            println!("{} files made notebooks before still cannot be moved to import/done/: they stay, and are not made again", l.stuck);
         }
         if l.waiting > 0 {
             println!("{} files may still be being copied: they wait", l.waiting);
@@ -108,11 +113,10 @@ fn main() -> ExitCode {
         let t = page.map(|(w, h)| Target { w, h, dpi: 300.0 }).unwrap_or_else(|| Target::of(&model));
         store_set_device(t.dpi, t.w, t.h);
         let given = name.clone().unwrap_or_else(|| noteimport::name_of(path));
-        let mut conv = noteimport::convert(&file, t);
-        match noteimport::write_notebook(&mut conv, &given, &folder) {
-            Ok(w) => {
+        match noteimport::write_notebook(&file, t, &given, &folder, &mut |_, _| {}) {
+            Ok((w, report)) => {
                 println!("{}: notebook {} \"{}\" in {}", path.display(), w.id, w.name, w.dir);
-                print!("{}", conv.report);
+                print!("{report}");
             }
             Err(e) => {
                 eprintln!("{}: {e}", path.display());

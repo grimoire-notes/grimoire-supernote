@@ -278,3 +278,118 @@ fn damaged_files_are_refused_and_damaged_records_counted() {
     let c = convert(&f, Target { w: 1920, h: 2560, dpi: 300.0 });
     assert_eq!((c.pages[0].page.strokes.len(), c.report.unreadable_records), (1, 1));
 }
+
+// ---- a file that is not what the tablet writes ----
+
+#[test]
+fn metadata_parses_in_time_linear_in_its_length() {
+    // a block of "<a:" with no '>' made every '<' scan to its end: 2 MB took minutes
+    let block = b"<a:".repeat(700_000);
+    let t = std::time::Instant::now();
+    let m = note::Meta::parse(&block);
+    assert!(m.0.is_empty());
+    assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+    // a key that crosses a line is no key, so the scan that skips ahead misses nothing a line holds
+    let m = note::Meta::parse(b"<a:xx<bb\nc:v><d:1>");
+    assert_eq!(m.0, vec![("d".to_string(), "1".to_string())]);
+}
+
+/// "note" + signature, the blocks given (each written as a u32 length and its bytes, at the offsets returned),
+/// then the footer `footer(offsets)` and "tail".
+fn raw_note(blocks: &[Vec<u8>], footer: impl Fn(&[u32]) -> String) -> Vec<u8> {
+    let mut d = b"noteSN_FILE_VER_20260016".to_vec();
+    let mut at = Vec::new();
+    for b in blocks {
+        at.push(d.len() as u32);
+        d.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        d.extend_from_slice(b);
+    }
+    let f = footer(&at);
+    let fa = d.len() as u32;
+    d.extend_from_slice(&(f.len() as u32).to_le_bytes());
+    d.extend_from_slice(f.as_bytes());
+    d.extend_from_slice(b"tail");
+    d.extend_from_slice(&fa.to_le_bytes());
+    d
+}
+
+#[test]
+fn one_block_named_by_every_page_and_layer_is_refused_without_reading_it_again_and_again() {
+    // block 1 (the second, at a known offset): a page whose five layers are itself, and a long value
+    let header = b"<FILE_TYPE:NOTE><APPLY_EQUIPMENT:N5>".to_vec();
+    let a = 24 + 4 + header.len() as u32;
+    let mut page = format!("<MAINLAYER:{a}><LAYER1:{a}><LAYER2:{a}><LAYER3:{a}><BGLAYER:{a}><X:").into_bytes();
+    page.extend(std::iter::repeat_n(b'x', 200_000));
+    page.push(b'>');
+    let d = raw_note(&[header, page], |at| {
+        assert_eq!(at[1], a);
+        let mut f = format!("<FILE_FEATURE:{}>", at[0]);
+        for n in 1..=2000 {
+            f.push_str(&format!("<PAGE{n}:{a}>"));
+        }
+        f
+    });
+    // 12,000 uses of a 200 KB block: refused once the metadata passes its budget, long before 2.4 GB of copies
+    let t = std::time::Instant::now();
+    let e = note::parse(&d).unwrap_err();
+    assert!(e.0.contains("more metadata than a notebook holds"), "{e}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn two_pages_naming_one_block_of_strokes_are_refused() {
+    let mut n = TNote::new("N5");
+    n.pages.push(TPage { strokes: vec![TStroke::new(PEN_INK, 600, line(1.0, 1.0, 50.0, 50.0, 4))], id: "P1".into(), ..Default::default() });
+    n.pages.push(TPage { id: "P2".into(), path_of: Some(0), ..Default::default() });
+    let e = note::parse(&n.bytes()).unwrap_err();
+    assert!(e.0.contains("two pages name one block of strokes"), "{e}");
+}
+
+#[test]
+fn titles_keywords_and_links_are_read_up_to_their_caps() {
+    let mut n = TNote::new("N5");
+    n.pages.push(TPage { id: "P1".into(), ..Default::default() });
+    n.keywords = (0..note::NOTE_MAX_MARKS + 1).map(|k| (1, format!("word {k}"))).collect();
+    let bytes = n.bytes();
+    let f = note::parse(&bytes).unwrap();
+    assert_eq!((f.keywords.len(), f.marks_left_out), (note::NOTE_MAX_MARKS, 1));
+    let t = std::time::Instant::now();
+    let c = convert(&f, Target { w: 1920, h: 2560, dpi: 300.0 });
+    assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(c.report.keywords, 16, "a page is named by 16 keywords at most");
+    assert_eq!(c.report.keywords_unused, note::NOTE_MAX_MARKS - 16);
+    assert_eq!(c.report.marks_left_out, 1);
+}
+
+#[test]
+fn web_links_past_what_the_core_keeps_are_left_out_and_counted() {
+    let mut n = TNote::new("N5");
+    n.pages.push(TPage { id: "P1".into(), ..Default::default() });
+    n.links = (0..257)
+        .map(|k| TLink { page: 1, kind: 4, inout: 0, rect: (10, 10 + k, 100, 5), page_id: String::new(), file_id: "none".into(), url: format!("https://example.com/{k}") })
+        .collect();
+    let bytes = n.bytes();
+    let f = note::parse(&bytes).unwrap();
+    let c = convert(&f, Target { w: 1920, h: 2560, dpi: 300.0 });
+    assert_eq!(c.weblinks.len(), 256);
+    assert_eq!(c.report.links_left_out.get("past the 256 web links a page keeps"), Some(&1));
+}
+
+#[test]
+fn the_cli_check_stays_short_whatever_a_record_says() {
+    // a size of 2e9 made the check mark a square 2e7 pixels a side for each point; a point far off the page
+    // made its coordinates overflow
+    let mut n = TNote::new("N5");
+    let mut big = TStroke::new(PEN_NEEDLE, 2_000_000_000, vec![(500.0, 500.0), (510.0, 500.0)]);
+    big.pressures = vec![1000, 1000];
+    // (a range of 1000 units: a point 1e10 pixels down the page, past what an i32 holds)
+    let mut far = TStroke::new(PEN_INK, 600, vec![(100.0, 1.0e10)]);
+    far.range = Some((1000, 1000));
+    n.pages.push(TPage { strokes: vec![big, far], id: "P1".into(), ..Default::default() });
+    let bytes = n.bytes();
+    let f = note::parse(&bytes).unwrap();
+    let t = std::time::Instant::now();
+    let c = noteimport::convert::check_page(&f, &f.pages[0]).unwrap();
+    assert!(t.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(c.made_points, 3);
+}

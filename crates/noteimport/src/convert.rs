@@ -1,7 +1,10 @@
 //! A read `.note` into Grimoire pages: every stroke on the page as a Grimoire stroke (its points in the
 //! notebook's page pixels, its pressure through the tablet's pressure fit, its lean, the closest tool and
 //! width), erased strokes left out, the page's template as a picture paper (or Blank), titles and keywords
-//! as named sections, links to its own pages and web links. Everything left out is counted in the Report.
+//! as named sections, links to its own pages and web links. What is left out is counted in the Report, but for
+//! the few things README.md lists as left out and not counted (recognized text, the cover, other layers'
+//! visibility, timing). `Conversion` goes a page at a time, as the writer needs; `convert` makes every page at
+//! once, for the tests.
 
 use crate::note::{NoteFile, PageBlock};
 use crate::path::*;
@@ -254,6 +257,12 @@ pub struct Report {
     /// layers other than the main one and the background that hold a bitmap (their strokes are drawn as the
     /// main layer's: README.md, Layers)
     pub other_layers: usize,
+    /// pages whose background layer is hidden: Blank
+    pub hidden_backgrounds: usize,
+    /// keywords past the 16 that name a page
+    pub keywords_unused: usize,
+    /// titles, keywords and links past the 10000 of each the file is read for (note.rs)
+    pub marks_left_out: usize,
 }
 
 impl fmt::Display for Report {
@@ -289,6 +298,12 @@ impl fmt::Display for Report {
         if self.horizontal_pages > 0 {
             writeln!(f, "horizontal pages: {} (strokes as written, the template left out)", self.horizontal_pages)?;
         }
+        if self.hidden_backgrounds > 0 {
+            writeln!(f, "pages with a hidden background: {} (Blank)", self.hidden_backgrounds)?;
+        }
+        if self.keywords_unused + self.marks_left_out > 0 {
+            writeln!(f, "not read: {} keywords past the 16 that name a page, {} titles, keywords and links past the 10000 of each", self.keywords_unused, self.marks_left_out)?;
+        }
         if self.other_layers > 0 {
             writeln!(f, "pages with layers past the main one: {} (their strokes are drawn with the main layer's)", self.other_layers)?;
         }
@@ -301,7 +316,8 @@ impl fmt::Display for Report {
     }
 }
 
-/// The notebook to be: its pages, names and links.
+/// The notebook made in memory, every page at once (`convert`): for the tests and for looking at a small file.
+/// The import itself writes a page at a time (`Conversion`, write.rs).
 pub struct Converted {
     pub target: Target,
     pub pages: Vec<ConvertedPage>,
@@ -317,6 +333,9 @@ pub struct Converted {
 pub const INK_SEED: u32 = 0x534E_0000;
 pub const LINK_SEED: u32 = 0x4C4E_0001;
 
+/// The keywords that name one page's section (more do not fit its 95 bytes).
+const KEYWORDS_A_PAGE: usize = 16;
+
 /// Whether the page is turned sideways (ORIENTATION 1090 or 1270).
 pub fn horizontal(pb: &PageBlock) -> bool {
     matches!(pb.meta.get("ORIENTATION"), Some("1090") | Some("1270"))
@@ -328,57 +347,14 @@ fn background_hidden(pb: &PageBlock) -> bool {
     info.split('}').any(|o| o.contains("\"isBackgroundLayer\"#true") && o.contains("\"isVisible\"#false"))
 }
 
-/// The page's template as a paper: Blank, or a picture of the notebook's page size.
-fn paper_of(file: &NoteFile, pb: &PageBlock, model: &Model, t: &Target, pool: &mut PicPool, r: &mut Report) -> Option<BgPicture> {
-    let style = pb.meta.get("PAGESTYLE").unwrap_or("");
-    let mut left_out = |why: &str| {
-        *r.templates_left_out.entry(why.to_string()).or_default() += 1;
-        None
-    };
-    if horizontal(pb) {
-        return None;
-    }
-    if style.starts_with("style_white") {
-        return None;
-    }
-    let Some(bg) = pb.layer("BGLAYER") else {
-        return left_out("the page has no background layer");
-    };
-    if background_hidden(pb) {
-        return None;
-    }
-    let Some(bitmap) = file.block_named(bg, "LAYERBITMAP") else {
-        return left_out("its background layer holds no picture");
-    };
-    if style.starts_with("user_") || bitmap.starts_with(b"\x89PNG\r\n\x1a\n") {
-        // a template of the owner's own: a PNG, read by the core's picture reader (its sandboxed worker where
-        // the device has one) and fitted to the page as a template is
-        return match pool.decode(bitmap, false, t.w, t.h) {
-            PicOut::Pic { fit, .. } => Some(fit),
-            PicOut::Bad(why) | PicOut::Retry(why) | PicOut::Dead(why) | PicOut::NoWorker(why) => left_out(why),
-            PicOut::Info { .. } => left_out("its picture did not read"),
-        };
-    }
-    if bg.get("LAYERPROTOCOL").is_some_and(|p| p != "RATTA_RLE") {
-        return left_out("its background is in a form this import does not read");
-    }
-    let (fw, fh) = (model.w as usize, model.h as usize);
-    let Some(codes) = rle::decode(bitmap, fw, fh, false) else {
-        return left_out("its background's bitmap does not read");
-    };
-    let gray = rle::to_gray(&codes, file.version >= 20230015);
-    if gray.iter().all(|&g| g >= 250) {
-        return None;
-    }
-    let src = BgPicture { px: gray, w: fw as i32, h: fh as i32, ch: 1 };
-    if src.w == t.w && src.h == t.h {
-        return Some(src);
-    }
-    let mut out = BgPicture::default();
-    if bgimage_normalize(&src, t.w, t.h, &mut out) != 0 {
-        return left_out("its picture could not be fitted to the page (no memory)");
-    }
-    Some(out)
+/// Where a page's paper comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaperRef {
+    /// Blank: a white template, a sideways page, a hidden background, or no background to draw
+    Blank,
+    /// a picture of the page's background: the bitmap block at this offset of the file (pages on one template
+    /// name one block, so the writer makes its picture once)
+    Template { block: usize },
 }
 
 fn clean_name(s: &str) -> String {
@@ -419,54 +395,258 @@ fn b64(s: &str) -> Option<Vec<u8>> {
 
 fn rect_of(text: &str) -> Option<(f64, f64, f64, f64)> {
     let v: Vec<f64> = text.split(',').map(|p| p.trim().parse::<f64>()).collect::<Result<_, _>>().ok()?;
-    (v.len() == 4 && v[2] > 0.0 && v[3] > 0.0).then(|| (v[0], v[1], v[2], v[3]))
+    (v.len() == 4 && v.iter().all(|x| x.is_finite()) && v[2] > 0.0 && v[3] > 0.0).then(|| (v[0], v[1], v[2], v[3]))
 }
 
 /// The area clamped to the page, as links.ini and weblinks.ini take one; None when nothing is left.
 fn area_on(r: Rect, t: &Target) -> Option<Rect> {
     let (x0, y0) = (r.x.clamp(0, t.w), r.y.clamp(0, t.h));
-    let (x1, y1) = ((r.x + r.w).clamp(0, t.w), (r.y + r.h).clamp(0, t.h));
+    let (x1, y1) = (r.x.saturating_add(r.w).clamp(0, t.w), r.y.saturating_add(r.h).clamp(0, t.h));
     (x1 > x0 && y1 > y0 && x1 <= 6000 && y1 <= 6000).then_some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
 }
 
-/// The notebook made of `file` at the notebook page `t`.
-pub fn convert(file: &NoteFile, t: Target) -> Converted {
-    let model = model_of(file);
-    let fit = Fit::new(&model, &t);
-    let mut r = Report { model: model.name.clone(), signature: file.signature.clone(), pages: file.pages.len(), page_size: (t.w, t.h), ..Default::default() };
-    let mut pool = PicPool::new();
-    let mut pages = Vec::with_capacity(file.pages.len());
-    for pb in &file.pages {
+/// One file's conversion, a page at a time: what the writer calls for each page in turn (write.rs), so a page's
+/// strokes and its picture are written and let go before the next is made.
+pub struct Conversion<'f, 'a> {
+    file: &'f NoteFile<'a>,
+    pub model: Model,
+    pub fit: Fit,
+    pub target: Target,
+    pub report: Report,
+    pool: PicPool,
+}
+
+impl<'f, 'a> Conversion<'f, 'a> {
+    pub fn new(file: &'f NoteFile<'a>, t: Target) -> Self {
+        let model = model_of(file);
+        let fit = Fit::new(&model, &t);
+        let report = Report { model: model.name.clone(), signature: file.signature.clone(), pages: file.pages.len(), page_size: (t.w, t.h), marks_left_out: file.marks_left_out, ..Default::default() };
+        Conversion { file, model, fit, target: t, report, pool: PicPool::new() }
+    }
+
+    pub fn pages(&self) -> usize {
+        self.file.pages.len()
+    }
+
+    /// Page `i`'s strokes on a Blank page, and where its paper comes from.
+    pub fn page(&mut self, i: usize) -> (Box<Page>, PaperRef) {
+        let pb = &self.file.pages[i];
+        let t = self.target;
         let mut page = page_new(t.w, t.h, PAPER_BLANK);
         if horizontal(pb) {
-            r.horizontal_pages += 1;
+            self.report.horizontal_pages += 1;
         }
         if ["LAYER1", "LAYER2", "LAYER3"].iter().any(|k| pb.layer(k).is_some_and(|l| l.num("LAYERBITMAP").unwrap_or(0) != 0)) {
-            r.other_layers += 1;
+            self.report.other_layers += 1;
         }
-        let records = match file.block_named(&pb.meta, "TOTALPATH").map(parse_totalpath) {
+        let records = match self.file.block_named(&pb.meta, "TOTALPATH").map(parse_totalpath) {
             Some(Ok((recs, bad))) => {
-                r.unreadable_records += bad;
+                self.report.unreadable_records += bad;
                 recs
             }
             Some(Err(_)) => {
-                r.unreadable_pages += 1;
+                self.report.unreadable_pages += 1;
                 Vec::new()
             }
             None => Vec::new(),
         };
-        add_strokes(&mut page, &records, &fit, &model, &t, &mut r);
-        let picture = paper_of(file, pb, &model, &t, &mut pool, &mut r);
-        if picture.is_some() {
-            r.picture_papers += 1;
-        } else {
-            r.blank_papers += 1;
-        }
-        pages.push(ConvertedPage { page, picture, file_id: pb.meta.get("PAGEID").unwrap_or("").to_string() });
+        add_strokes(&mut page, &records, &self.fit, &self.model, &t, &mut self.report);
+        drop(records);
+        (page, self.paper_ref(i))
     }
-    let sections = sections_of(file, &mut r);
-    let (links, weblinks) = links_of(file, &pages, &fit, &t, &mut r);
-    Converted { target: t, pages, sections, links, weblinks, report: r }
+
+    fn paper_ref(&mut self, i: usize) -> PaperRef {
+        let pb = &self.file.pages[i];
+        let style = pb.meta.get("PAGESTYLE").unwrap_or("");
+        if horizontal(pb) || style.starts_with("style_white") {
+            return PaperRef::Blank;
+        }
+        let Some(bg) = pb.layer("BGLAYER") else {
+            *self.report.templates_left_out.entry("the page has no background layer".into()).or_default() += 1;
+            return PaperRef::Blank;
+        };
+        if background_hidden(pb) {
+            self.report.hidden_backgrounds += 1;
+            return PaperRef::Blank;
+        }
+        let Some(bitmap) = self.file.block_named(bg, "LAYERBITMAP") else {
+            *self.report.templates_left_out.entry("its background layer holds no picture".into()).or_default() += 1;
+            return PaperRef::Blank;
+        };
+        PaperRef::Template { block: bitmap.as_ptr() as usize - self.file.data.as_ptr() as usize }
+    }
+
+    /// The picture of page `i`'s template at the notebook's page size. Err(None): it is white (Blank); Err(Some(why)):
+    /// it was left out, and counted here once.
+    pub fn picture(&mut self, i: usize) -> Result<BgPicture, Option<String>> {
+        let pb = &self.file.pages[i];
+        let t = self.target;
+        let style = pb.meta.get("PAGESTYLE").unwrap_or("");
+        let bg = pb.layer("BGLAYER").ok_or(None)?;
+        let bitmap = self.file.block_named(bg, "LAYERBITMAP").ok_or(None)?;
+        let r = &mut self.report;
+        let mut left_out = |why: &str| -> Result<BgPicture, Option<String>> {
+            *r.templates_left_out.entry(why.to_string()).or_default() += 1;
+            Err(Some(why.to_string()))
+        };
+        if style.starts_with("user_") || bitmap.starts_with(b"\x89PNG\r\n\x1a\n") {
+            // a template of the owner's own: a PNG, read by the core's picture reader (its sandboxed worker where
+            // the device has one) and fitted to the page as a template is
+            return match self.pool.decode(bitmap, false, t.w, t.h) {
+                PicOut::Pic { fit, .. } => Ok(fit),
+                PicOut::Bad(why) | PicOut::Retry(why) | PicOut::Dead(why) | PicOut::NoWorker(why) => left_out(why),
+                PicOut::Info { .. } => left_out("its picture did not read"),
+            };
+        }
+        if bg.get("LAYERPROTOCOL").is_some_and(|p| p != "RATTA_RLE") {
+            return left_out("its background is in a form this import does not read");
+        }
+        let (fw, fh) = (self.model.w as usize, self.model.h as usize);
+        let Some(codes) = rle::decode(bitmap, fw, fh, false) else {
+            return left_out("its background's bitmap does not read");
+        };
+        let gray = rle::to_gray(&codes, self.file.version >= 20230015);
+        drop(codes);
+        if gray.iter().all(|&g| g >= 250) {
+            return Err(None);
+        }
+        let src = BgPicture { px: gray, w: fw as i32, h: fh as i32, ch: 1 };
+        if src.w == t.w && src.h == t.h {
+            return Ok(src);
+        }
+        let mut out = BgPicture::default();
+        if bgimage_normalize(&src, t.w, t.h, &mut out) != 0 {
+            return left_out("its picture could not be fitted to the page (no memory)");
+        }
+        Ok(out)
+    }
+
+    /// Titles and keywords as named sections: a page with keywords is named by them, a page with a title and no
+    /// keyword "Title N" in the order of the titled pages.
+    pub fn sections(&mut self) -> Vec<(usize, String)> {
+        let (file, r) = (self.file, &mut self.report);
+        let n = file.pages.len();
+        let mut words: Vec<Vec<String>> = vec![Vec::new(); n];
+        let mut seen: Vec<HashSet<String>> = vec![HashSet::new(); n];
+        let mut titles = vec![0usize; n];
+        for k in &file.keywords {
+            if k.page < 1 || k.page as usize > n {
+                continue;
+            }
+            let i = k.page as usize - 1;
+            if words[i].len() >= KEYWORDS_A_PAGE {
+                r.keywords_unused += 1;
+                continue;
+            }
+            let text = clean_name(&k.text);
+            if !text.is_empty() && seen[i].insert(text.clone()) {
+                words[i].push(text);
+                r.keywords += 1;
+            }
+        }
+        for tb in &file.titles {
+            if tb.page >= 1 && (tb.page as usize) <= n {
+                titles[tb.page as usize - 1] += 1;
+            }
+        }
+        let mut out = Vec::new();
+        let mut nth = 0;
+        for i in 0..n {
+            if !words[i].is_empty() {
+                out.push((i, clean_name(&words[i].join(", "))));
+                r.titles_unnamed += titles[i];
+            } else if titles[i] > 0 {
+                nth += 1;
+                out.push((i, format!("Title {nth}")));
+                r.titles_unnamed += titles[i] - 1;
+            }
+        }
+        r.sections = out.len();
+        out
+    }
+
+    /// The links drawn on its pages: to its own pages (links.ini) and to web addresses (weblinks.ini), within the
+    /// limits the core reads them with (nav.rs, weblinks.rs); the rest are left out and counted.
+    pub fn links(&mut self) -> (Vec<PageLink>, Vec<WebLinkOut>) {
+        let (file, fit, t, r) = (self.file, self.fit, self.target, &mut self.report);
+        let own = file.header.get("FILE_ID").unwrap_or("");
+        let ids: std::collections::HashMap<&str, usize> =
+            file.pages.iter().enumerate().filter_map(|(i, p)| p.meta.get("PAGEID").filter(|id| !id.is_empty()).map(|id| (id, i))).collect();
+        let mut links = Vec::new();
+        let mut webs = Vec::new();
+        let mut webs_on = vec![0usize; file.pages.len()];
+        let mut drop = |why: &'static str| *r.links_left_out.entry(why).or_default() += 1;
+        for l in &file.links {
+            let m = &l.meta;
+            if m.num("LINKINOUT") == Some(1) {
+                drop("coming in from elsewhere (each is kept at its start)");
+                continue;
+            }
+            let from = l.page as usize - 1;
+            if from >= file.pages.len() {
+                drop("on a page the file does not have");
+                continue;
+            }
+            let Some(area) = m.get("LINKRECT").and_then(rect_of).map(|(x, y, w, h)| fit.rect(x, y, w, h)).and_then(|a| area_on(a, &t)) else {
+                drop("with no area on the page");
+                continue;
+            };
+            match m.num("LINKTYPE") {
+                Some(0) => {
+                    let fid = m.get("LINKFILEID").unwrap_or("none");
+                    if !(fid == own || fid == "none" || fid.is_empty()) {
+                        drop("to another file");
+                        continue;
+                    }
+                    match ids.get(m.get("PAGEID").unwrap_or("")) {
+                        Some(_) if links.len() >= NAV_LINKS_MAX as usize => drop("past the 4000 links a notebook keeps"),
+                        Some(&to) => links.push(PageLink { from, to, area }),
+                        None => drop("to a page the file does not have"),
+                    }
+                }
+                Some(4) => {
+                    let addr = m.get("LINKFILE").and_then(b64).map(|b| String::from_utf8_lossy(&b).trim().to_string()).unwrap_or_default();
+                    if !weblinks_address_ok(addr.as_bytes()) {
+                        drop("to an address Grimoire does not keep");
+                    } else if webs_on[from] >= WEBLINKS_PER_PAGE {
+                        drop("past the 256 web links a page keeps");
+                    } else if webs.len() >= WEBLINKS_MAX {
+                        drop("past the 4000 web links a notebook keeps");
+                    } else {
+                        webs_on[from] += 1;
+                        webs.push(WebLinkOut { page: from, area, address: addr });
+                    }
+                }
+                Some(1) => drop("to a file"),
+                _ => drop("of a kind this import does not know"),
+            }
+        }
+        r.links = links.len();
+        r.weblinks = webs.len();
+        (links, webs)
+    }
+}
+
+/// The notebook made of `file` at the notebook page `t`, every page in memory at once (see Converted).
+pub fn convert(file: &NoteFile, t: Target) -> Converted {
+    let mut c = Conversion::new(file, t);
+    let mut pages = Vec::with_capacity(c.pages());
+    for i in 0..c.pages() {
+        let (page, paper) = c.page(i);
+        let picture = match paper {
+            PaperRef::Template { .. } => c.picture(i).ok(),
+            PaperRef::Blank => None,
+        };
+        if picture.is_some() {
+            c.report.picture_papers += 1;
+        } else {
+            c.report.blank_papers += 1;
+        }
+        pages.push(ConvertedPage { page, picture, file_id: file.pages[i].meta.get("PAGEID").unwrap_or("").to_string() });
+    }
+    let sections = c.sections();
+    let (links, weblinks) = c.links();
+    Converted { target: t, pages, sections, links, weblinks, report: c.report }
 }
 
 /// The page's records as strokes, in their order.
@@ -528,8 +708,9 @@ fn stroke_of(tool: ToolKind, params: &ToolParams, seed: u32, rec: &PathRecord, f
         let raw = rec.pressures.get(j).copied().unwrap_or(0) as f32 / 4095.0;
         let (tx, ty) = rec.tilts.get(j).copied().unwrap_or((0, 0));
         let pt = PenSample {
-            x,
-            y,
+            // (a point far off the page is kept off it, inside every reader's clamp: docs/FORMAT.md)
+            x: x.clamp(-10000.0, 30000.0),
+            y: y.clamp(-10000.0, 30000.0),
             pressure: pressure_fit(raw.min(1.0)),
             // (two components in hundredths of a degree, as the file keeps them: README.md, Strokes)
             tilt_x: (tx as f32 / 100.0).min(90.0),
@@ -539,94 +720,6 @@ fn stroke_of(tool: ToolKind, params: &ToolParams, seed: u32, rec: &PathRecord, f
         stroke_append(&mut s, &pt, t.dpi);
     }
     s
-}
-
-/// Titles and keywords as named sections: a page with keywords is named by them, a page with a title and no
-/// keyword "Title N" in the order of the titled pages.
-fn sections_of(file: &NoteFile, r: &mut Report) -> Vec<(usize, String)> {
-    let n = file.pages.len();
-    let mut words: Vec<Vec<String>> = vec![Vec::new(); n];
-    let mut titles = vec![0usize; n];
-    for k in &file.keywords {
-        let text = clean_name(&k.text);
-        if k.page >= 1 && (k.page as usize) <= n && !text.is_empty() {
-            let w = &mut words[k.page as usize - 1];
-            if !w.contains(&text) {
-                w.push(text);
-                r.keywords += 1;
-            }
-        }
-    }
-    for tb in &file.titles {
-        if tb.page >= 1 && (tb.page as usize) <= n {
-            titles[tb.page as usize - 1] += 1;
-        }
-    }
-    let mut out = Vec::new();
-    let mut nth = 0;
-    for i in 0..n {
-        if !words[i].is_empty() {
-            out.push((i, clean_name(&words[i].join(", "))));
-            r.titles_unnamed += titles[i];
-        } else if titles[i] > 0 {
-            nth += 1;
-            out.push((i, format!("Title {nth}")));
-            r.titles_unnamed += titles[i] - 1;
-        }
-    }
-    r.sections = out.len();
-    out
-}
-
-/// The links drawn on its pages: to its own pages (links.ini) and to web addresses (weblinks.ini).
-fn links_of(file: &NoteFile, pages: &[ConvertedPage], fit: &Fit, t: &Target, r: &mut Report) -> (Vec<PageLink>, Vec<WebLinkOut>) {
-    let own = file.header.get("FILE_ID").unwrap_or("");
-    let mut links = Vec::new();
-    let mut webs = Vec::new();
-    let mut drop = |why: &'static str| *r.links_left_out.entry(why).or_default() += 1;
-    for l in &file.links {
-        let m = &l.meta;
-        if m.num("LINKINOUT") == Some(1) {
-            drop("coming in from elsewhere (each is kept at its start)");
-            continue;
-        }
-        let from = l.page as usize - 1;
-        if from >= pages.len() {
-            drop("on a page the file does not have");
-            continue;
-        }
-        let Some(area) = m.get("LINKRECT").and_then(rect_of).map(|(x, y, w, h)| fit.rect(x, y, w, h)).and_then(|a| area_on(a, t)) else {
-            drop("with no area on the page");
-            continue;
-        };
-        match m.num("LINKTYPE") {
-            Some(0) => {
-                let fid = m.get("LINKFILEID").unwrap_or("none");
-                if !(fid == own || fid == "none" || fid.is_empty()) {
-                    drop("to another file");
-                    continue;
-                }
-                let pid = m.get("PAGEID").unwrap_or("");
-                match pages.iter().position(|p| !p.file_id.is_empty() && p.file_id == pid) {
-                    Some(to) => links.push(PageLink { from, to, area }),
-                    None => drop("to a page the file does not have"),
-                }
-            }
-            Some(4) => {
-                let addr = m.get("LINKFILE").and_then(b64).map(|b| String::from_utf8_lossy(&b).trim().to_string()).unwrap_or_default();
-                if weblinks_address_ok(addr.as_bytes()) {
-                    webs.push(WebLinkOut { page: from, area, address: addr });
-                } else {
-                    drop("to an address Grimoire does not keep");
-                }
-            }
-            Some(1) => drop("to a file"),
-            _ => drop("of a kind this import does not know"),
-        }
-    }
-    r.links = links.len();
-    r.weblinks = webs.len();
-    (links, webs)
 }
 
 /// How the strokes made compare with the page's own main layer: of the points of the strokes made, how many
@@ -648,7 +741,12 @@ pub fn check_page(file: &NoteFile, pb: &PageBlock) -> Option<LayerCheck> {
     let (w, h) = (model.w as usize, model.h as usize);
     let main = pb.layer("MAINLAYER")?;
     let codes = rle::decode(file.block_named(main, "LAYERBITMAP")?, w, h, false)?;
+    // (a point is looked at only on the page and a little around it, so no coordinate or size makes this long)
+    let on_page = |x: f32, y: f32| x.is_finite() && y.is_finite() && x > -64.0 && y > -64.0 && x < w as f32 + 64.0 && y < h as f32 + 64.0;
     let ink = |x: f32, y: f32, r: i32| -> bool {
+        if !on_page(x, y) {
+            return false;
+        }
         let (xi, yi) = (x.round() as i32, y.round() as i32);
         (-r..=r).any(|dy| (-r..=r).any(|dx| {
             let (px, py) = (xi + dx, yi + dy);
@@ -670,8 +768,11 @@ pub fn check_page(file: &NoteFile, pb: &PageBlock) -> Option<LayerCheck> {
             if rec.live() {
                 c.made_points += 1;
                 c.made_on_ink += on as usize;
+                if !on_page(x, y) {
+                    continue;
+                }
                 let (xi, yi) = (x.round() as i32, y.round() as i32);
-                let rr = (rec.size as i32 / 200).max(3);
+                let rr = (rec.size / 200).clamp(3, 32) as i32;
                 for dy in -rr..=rr {
                     for dx in -rr..=rr {
                         let (px, py) = (xi + dx, yi + dy);
