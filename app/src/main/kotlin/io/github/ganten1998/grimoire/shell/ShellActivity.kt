@@ -358,6 +358,12 @@ class ShellActivity : Activity(), Core.Listener {
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
+    // Settings > Updates' Open: the browser comes in front with the release's page, and the core hears
+    // of the pause and the resume as of any other app's.
+    override fun onOpen(url: String) {
+        Links.open(this, url)
+    }
+
     override fun onDamage(r: Rect) {
         // Only without the driver: the shell is the one that draws.
         driver = false

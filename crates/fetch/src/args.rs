@@ -282,6 +282,18 @@ mod tests {
         }
     }
 
+    /// Settings > Updates asks the port's release feed (crates/platform RELEASE_FEED) with the same
+    /// list: the core starts it as a widget fetch (update.rs). Its query is part of the one address.
+    #[test]
+    fn the_release_feed_goes_through_the_same_list() {
+        let core = include_str!("../../../core/rust/src/update.rs");
+        assert!(core.contains("WidgetFetch::start(f.url, FEED_ANSWER_MAX)"), "core/rust/src/update.rs no longer asks the release feed with the widget fetcher");
+        let platform = include_str!("../../platform/src/lib.rs");
+        let feed = "https://api.github.com/repos/grimoire-notes/grimoire-supernote/releases?per_page=20";
+        assert!(platform.contains(&format!("pub const RELEASE_FEED: &str = {feed:?};")), "crates/platform's RELEASE_FEED changed: change it here too");
+        assert_eq!(package(&list(feed)), Ok(Args { max_redirs: 5, url: feed.into() }));
+    }
+
     #[test]
     fn the_whole_address_is_one_argument() {
         // (-g: braces and brackets are part of the one address. parse keeps the argument as it

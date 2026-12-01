@@ -47,6 +47,8 @@ class Core(private val context: Context, private val listener: Listener) {
         fun onRelayer()
         /** The core's "Sleep after: never" (true), or any other setting of it (false). */
         fun onAwake(keep: Boolean)
+        /** The core asks for an https address to be opened in the system's browser (Links.kt). */
+        fun onOpen(url: String)
         /** The program ended, with its exit status. Once for each start. */
         fun onExit(status: Int)
     }
@@ -116,6 +118,8 @@ class Core(private val context: Context, private val listener: Listener) {
             env["GRIMOIRE_SCREEN_FILE"] = screenFile.path
             // The display lab's settings from the start (the Lab screen keeps them; Lab.kt).
             env["GRIMOIRE_LAB"] = Lab.envText(Lab.load(context))
+            // Settings > Updates' Open, with a newer release's page, where the system has a browser (Links.kt).
+            env["GRIMOIRE_LINKS"] = if (Links.browser(context)) "1" else "0"
             env["HOME"] = context.filesDir.path
             env["TMPDIR"] = context.cacheDir.path
             val locale = Locale.getDefault()
@@ -176,8 +180,8 @@ class Core(private val context: Context, private val listener: Listener) {
     }
 
     /**
-     * The program runs "curl" to fetch widget packages and for apps' HTTP requests (a Kindle has
-     * curl; this tablet has none):
+     * The program runs "curl" to fetch widget packages, for apps' HTTP requests and for Settings >
+     * Updates' list of releases (a Kindle has curl; this tablet has none):
      * here that is the app's own fetcher, libgrimoire_fetch.so (crates/fetch), linked under that
      * name in filesDir/bin, which goes first on the program's PATH. The link is made again at every
      * start, since the library folder moves with each update of the app and the last one's link
@@ -221,6 +225,7 @@ class Core(private val context: Context, private val listener: Listener) {
                         "flash" -> main.post { listener.onFlash() }
                         "relayer" -> main.post { listener.onRelayer() }
                         "awake" -> { val keep = parts[1] == "1"; main.post { listener.onAwake(keep) } }
+                        "open" -> { val url = parts[1]; if (Links.openable(url)) main.post { listener.onOpen(url) } }
                     }
                 } catch (_: Throwable) { Log.w(TAG, "a word not understood: $line") }
             }

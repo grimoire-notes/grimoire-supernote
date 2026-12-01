@@ -51,7 +51,7 @@ Problems and questions about the Supernote build go to this repo's issues; Grimo
 | `crates/grimoire-tablet/` | Grimoire's program for the tablet: the core's main loop on the tablet's platform, as its own native executable (packaged as `libgrimoire.so`). |
 | `crates/platform/` | The tablet's platform: the core's `platform::Platform` implemented with the e-ink presenter (`screen.rs`) and the shell's input stream (`pens.rs`, `wire.rs`). |
 | `crates/fasteink-sys/` | The vendored e-ink core compiled and bound for Rust. |
-| `crates/fetch/` | The `curl` stand-in the core runs (the tablet has no curl): the core's two argument lists only, its widget fetcher's (https only, the body on stdout) and its app requests' (http and https, the answer in a file, the status code on stdout), curl's exit codes and error line, stdin never read. Packaged as `libgrimoire_fetch.so`; the shell links `filesDir/bin/curl` to it. |
+| `crates/fetch/` | The `curl` stand-in the core runs (the tablet has no curl): the core's two argument lists only, its widget fetcher's (https only, the body on stdout; Settings > Updates' release list goes through it too) and its app requests' (http and https, the answer in a file, the status code on stdout), curl's exit codes and error line, stdin never read. Packaged as `libgrimoire_fetch.so`; the shell links `filesDir/bin/curl` to it. |
 | `crates/inkchild/` | The probe's child program (pipe-fed ink, with timings). |
 | `lablauncher/` | The "Grimoire Lab" icon: opens the display lab (below). Not part of the releases. |
 | `probe/` | The probe app used to learn the tablet's display and input. Every action past reading waits for a tap. See `docs/PROBES.md`. |
@@ -94,6 +94,15 @@ file only and the shell shows it.
 The battery, Wi-Fi and Bluetooth in Grimoire's status bar are what the tablet's system says: the
 shell passes them on (the battery and `RADIOS` records, `wire.rs`), and the platform answers the
 core's `sys_status`.
+
+Settings > Updates says when a newer release of this port is out. The platform names the
+repository's releases on GitHub as the core's release feed (`RELEASE_FEED`, `crates/platform`); the
+core asks it through `crates/fetch` when the page opens (at most once a day, unless the owner taps
+Check or Retry, and never while the system says Wi-Fi is off) and shows the newest release the
+branch takes, with the first lines of its notes. Its Open is the word `@open <address>` to the
+shell, which starts the system's browser on the release's page (`Links.kt`, an `ACTION_VIEW`
+intent). The shell says at the program's start whether the system has a browser
+(`GRIMOIRE_LINKS`); without one, the card shows the page's address and its QR code instead.
 
 "Grimoire Lab" (`LabActivity`, Grimoire's icon in negative, a task of its own) holds the display
 lab, for trying the display's settings: how live ink goes (by the core's rule, the default: only

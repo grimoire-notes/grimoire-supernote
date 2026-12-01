@@ -19,7 +19,8 @@
 //! | GRIMOIRE_FIRMWARE | the firmware's build name |
 //! | GRIMOIRE_SCREEN_FILE | a file the shell maps too, for the screen |
 //! | GRIMOIRE_LAB | the display lab's nine numbers, split by commas ("3,0,0,1,3,0,0,0,1" is the defaults): live ink, two not used any more (0), cleaning, its mode, its flags, tone, one not used any more (0: the Ink, retired in 0.33, which the core's Ink edges does), live ink's flags (crates/platform/src/lab.rs); an older shell's eight are taken with live ink flags 1, and seven too. Absent: the defaults |
-//! | PATH | the shell's bin folder first, where its curl is the port's fetcher (libgrimoire_fetch.so): the core runs curl by name for widget packages and for apps' HTTP requests, with an argument list of its own for each, which the fetcher takes both of |
+//! | GRIMOIRE_LINKS | "1" when the system has an app that opens https links (a browser): Settings > Updates' Open then asks the shell to open the release's page (the word "open", crates/platform). Anything else: the core shows the page's address and its QR code |
+//! | PATH | the shell's bin folder first, where its curl is the port's fetcher (libgrimoire_fetch.so): the core runs curl by name for widget packages, for apps' HTTP requests and for Settings > Updates' release feed, with an argument list of its own for apps and one for the rest, which the fetcher takes both of |
 //!
 //! The shell's two pipes do not stay on 0 and 1 (`move_pipes`): the program takes them to numbers
 //! above 2 at its start, so the end of this process is the end of the shell's stdout, whatever
@@ -149,6 +150,7 @@ fn main() {
             input_fd,
             output_fd,
             lab: var("GRIMOIRE_LAB"),
+            links: var("GRIMOIRE_LINKS").as_deref() == Some("1"),
         });
         grimoire::platform::register(&TABLET);
         // The font check's verdicts made under another glyph limit than the one in force go (state.rs).

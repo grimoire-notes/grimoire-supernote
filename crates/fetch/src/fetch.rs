@@ -233,6 +233,19 @@ mod tests {
         assert!(!head.contains("accept-encoding"), "{head}");
     }
 
+    /// Settings > Updates' release list (crates/platform RELEASE_FEED): the query goes with the path,
+    /// under the same generic User-Agent, which GitHub's API asks of every request.
+    #[test]
+    fn a_release_lists_query_goes_with_its_path() {
+        let list = br#"[{"tag_name":"v2.4.0","draft":false,"prerelease":false,"html_url":"https://example.org/r/v2.4.0","body":"Notes."}]"#;
+        let server = serve(|_| sized("200 OK", list));
+        let (out, result) = fetch(&format!("https://localhost:{}/repos/o/r/releases?per_page=20", server.port), 5);
+        assert_eq!((out.as_slice(), result), (&list[..], Ok(())));
+        let head = server.requests()[0].to_ascii_lowercase();
+        assert!(head.starts_with("get /repos/o/r/releases?per_page=20 http/1.1\r\n"), "{head}");
+        assert!(head.contains("\r\nuser-agent: grimoire-fetch/1\r\n"), "{head}");
+    }
+
     #[test]
     fn chunked_and_close_delimited_bodies_come_whole() {
         let server = serve(|path| match path {
