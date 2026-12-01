@@ -76,11 +76,11 @@ impl Fit {
         ((self.ox + x * self.s) as f32, (self.oy + y * self.s) as f32)
     }
     /// A rectangle in the file's page pixels on the notebook's page.
+    /// Each edge is kept within -10000 to 30000 first, so no value the file holds overflows the rectangle.
     pub fn rect(&self, x: f64, y: f64, w: f64, h: f64) -> Rect {
-        let x0 = (self.ox + x * self.s).round() as i32;
-        let y0 = (self.oy + y * self.s).round() as i32;
-        let x1 = (self.ox + (x + w) * self.s).round() as i32;
-        let y1 = (self.oy + (y + h) * self.s).round() as i32;
+        let at = |v: f64| if v.is_finite() { v.round().clamp(-10000.0, 30000.0) as i32 } else { 0 };
+        let (x0, y0) = (at(self.ox + x * self.s), at(self.oy + y * self.s));
+        let (x1, y1) = (at(self.ox + (x + w) * self.s), at(self.oy + (y + h) * self.s));
         Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
     }
 }
@@ -235,7 +235,12 @@ pub struct Report {
     pub erase_strokes: usize,
     pub white_ink: usize,
     pub unreadable_records: usize,
+    /// pages whose strokes' block does not read (or not as strokes): brought in without strokes
     pub unreadable_pages: usize,
+    /// pages whose own block does not read: brought in blank
+    pub pages_unreadable: usize,
+    /// layers whose block does not read: left out
+    pub layers_unreadable: usize,
     /// pens drawn as the fineliner because this import does not know them: pen type, strokes
     pub unknown_pens: BTreeMap<u32, usize>,
     /// colour codes drawn as black because this import does not know them
@@ -259,10 +264,12 @@ pub struct Report {
     pub other_layers: usize,
     /// pages whose background layer is hidden: Blank
     pub hidden_backgrounds: usize,
-    /// keywords past the 16 that name a page
+    /// keywords read but left out of their page's name, which holds 95 bytes
     pub keywords_unused: usize,
-    /// titles, keywords and links past the 10000 of each the file is read for (note.rs)
+    /// titles, keywords and links past the 10000 of each the file is read for (note.rs): not read
     pub marks_left_out: usize,
+    /// titles, keywords and links whose block does not read (note.rs): not read
+    pub marks_unreadable: usize,
 }
 
 impl fmt::Display for Report {
@@ -280,7 +287,10 @@ impl fmt::Display for Report {
             writeln!(f, "white ink: {} strokes, as erase strokes in their pen's texture", self.white_ink)?;
         }
         if self.unreadable_records + self.unreadable_pages > 0 {
-            writeln!(f, "unreadable: {} stroke records, {} pages' strokes", self.unreadable_records, self.unreadable_pages)?;
+            writeln!(f, "unreadable: {} stroke records, {} pages' strokes (those pages come in without them)", self.unreadable_records, self.unreadable_pages)?;
+        }
+        if self.pages_unreadable + self.layers_unreadable > 0 {
+            writeln!(f, "unreadable: {} pages' own blocks (brought in blank), {} layers (left out)", self.pages_unreadable, self.layers_unreadable)?;
         }
         for (p, n) in &self.unknown_pens {
             writeln!(f, "pen type {p} is not known here: {n} strokes drawn as the fineliner")?;
@@ -301,13 +311,16 @@ impl fmt::Display for Report {
         if self.hidden_backgrounds > 0 {
             writeln!(f, "pages with a hidden background: {} (Blank)", self.hidden_backgrounds)?;
         }
-        if self.keywords_unused + self.marks_left_out > 0 {
-            writeln!(f, "not read: {} keywords past the 16 that name a page, {} titles, keywords and links past the 10000 of each", self.keywords_unused, self.marks_left_out)?;
+        if self.keywords_unused > 0 {
+            writeln!(f, "keywords left out of their page's name, which holds 95 bytes: {}", self.keywords_unused)?;
+        }
+        if self.marks_left_out + self.marks_unreadable > 0 {
+            writeln!(f, "not read: {} titles, keywords and links past the 10000 of each, {} whose block does not read", self.marks_left_out, self.marks_unreadable)?;
         }
         if self.other_layers > 0 {
             writeln!(f, "pages with layers past the main one: {} (their strokes are drawn with the main layer's)", self.other_layers)?;
         }
-        writeln!(f, "named sections: {} (from titles and {} keywords; {} more titles on pages named already)", self.sections, self.keywords, self.titles_unnamed)?;
+        writeln!(f, "named sections: {} (from titles and {} keywords in names; {} more titles on pages named already)", self.sections, self.keywords, self.titles_unnamed)?;
         writeln!(f, "links: {} to its own pages, {} web links", self.links, self.weblinks)?;
         for (why, n) in &self.links_left_out {
             writeln!(f, "links left out: {n} {why}")?;
@@ -332,9 +345,6 @@ pub struct Converted {
 /// ink stroke has.
 pub const INK_SEED: u32 = 0x534E_0000;
 pub const LINK_SEED: u32 = 0x4C4E_0001;
-
-/// The keywords that name one page's section (more do not fit its 95 bytes).
-const KEYWORDS_A_PAGE: usize = 16;
 
 /// Whether the page is turned sideways (ORIENTATION 1090 or 1270).
 pub fn horizontal(pb: &PageBlock) -> bool {
@@ -420,7 +430,17 @@ impl<'f, 'a> Conversion<'f, 'a> {
     pub fn new(file: &'f NoteFile<'a>, t: Target) -> Self {
         let model = model_of(file);
         let fit = Fit::new(&model, &t);
-        let report = Report { model: model.name.clone(), signature: file.signature.clone(), pages: file.pages.len(), page_size: (t.w, t.h), marks_left_out: file.marks_left_out, ..Default::default() };
+        let report = Report {
+            model: model.name.clone(),
+            signature: file.signature.clone(),
+            pages: file.pages.len(),
+            page_size: (t.w, t.h),
+            marks_left_out: file.marks_left_out,
+            marks_unreadable: file.marks_unreadable,
+            pages_unreadable: file.pages_unreadable,
+            layers_unreadable: file.layers_unreadable,
+            ..Default::default()
+        };
         Conversion { file, model, fit, target: t, report, pool: PicPool::new() }
     }
 
@@ -439,16 +459,21 @@ impl<'f, 'a> Conversion<'f, 'a> {
         if ["LAYER1", "LAYER2", "LAYER3"].iter().any(|k| pb.layer(k).is_some_and(|l| l.num("LAYERBITMAP").unwrap_or(0) != 0)) {
             self.report.other_layers += 1;
         }
+        let names_path = pb.meta.num("TOTALPATH").is_some_and(|a| a != 0);
         let records = match self.file.block_named(&pb.meta, "TOTALPATH").map(parse_totalpath) {
             Some(Ok((recs, bad))) => {
                 self.report.unreadable_records += bad;
                 recs
             }
+            // (a block of strokes that does not read, or that names a block past the file: the page without them)
             Some(Err(_)) => {
                 self.report.unreadable_pages += 1;
                 Vec::new()
             }
-            None => Vec::new(),
+            None => {
+                self.report.unreadable_pages += names_path as usize;
+                Vec::new()
+            }
         };
         add_strokes(&mut page, &records, &self.fit, &self.model, &t, &mut self.report);
         drop(records);
@@ -521,8 +546,9 @@ impl<'f, 'a> Conversion<'f, 'a> {
         Ok(out)
     }
 
-    /// Titles and keywords as named sections: a page with keywords is named by them, a page with a title and no
-    /// keyword "Title N" in the order of the titled pages.
+    /// Titles and keywords as named sections: a page with keywords is named by them, as many as its name's 95
+    /// bytes hold in their order (the rest counted), a page with a title and no keyword "Title N" in the order of
+    /// the titled pages. A keyword repeated on its page, or empty once cleaned, is passed over.
     pub fn sections(&mut self) -> Vec<(usize, String)> {
         let (file, r) = (self.file, &mut self.report);
         let n = file.pages.len();
@@ -534,16 +560,12 @@ impl<'f, 'a> Conversion<'f, 'a> {
                 continue;
             }
             let i = k.page as usize - 1;
-            if words[i].len() >= KEYWORDS_A_PAGE {
-                r.keywords_unused += 1;
-                continue;
-            }
             let text = clean_name(&k.text);
             if !text.is_empty() && seen[i].insert(text.clone()) {
                 words[i].push(text);
-                r.keywords += 1;
             }
         }
+        drop(seen);
         for tb in &file.titles {
             if tb.page >= 1 && (tb.page as usize) <= n {
                 titles[tb.page as usize - 1] += 1;
@@ -553,7 +575,18 @@ impl<'f, 'a> Conversion<'f, 'a> {
         let mut nth = 0;
         for i in 0..n {
             if !words[i].is_empty() {
-                out.push((i, clean_name(&words[i].join(", "))));
+                let mut name = String::new();
+                for (k, w) in words[i].iter().enumerate() {
+                    let sep = if name.is_empty() { "" } else { ", " };
+                    if name.len() + sep.len() + w.len() > 95 {
+                        r.keywords_unused += words[i].len() - k;
+                        break;
+                    }
+                    name.push_str(sep);
+                    name.push_str(w);
+                    r.keywords += 1;
+                }
+                out.push((i, name));
                 r.titles_unnamed += titles[i];
             } else if titles[i] > 0 {
                 nth += 1;
@@ -570,8 +603,13 @@ impl<'f, 'a> Conversion<'f, 'a> {
     pub fn links(&mut self) -> (Vec<PageLink>, Vec<WebLinkOut>) {
         let (file, fit, t, r) = (self.file, self.fit, self.target, &mut self.report);
         let own = file.header.get("FILE_ID").unwrap_or("");
-        let ids: std::collections::HashMap<&str, usize> =
-            file.pages.iter().enumerate().filter_map(|(i, p)| p.meta.get("PAGEID").filter(|id| !id.is_empty()).map(|id| (id, i))).collect();
+        // (two pages of one PAGEID: a link to it goes to the first)
+        let mut ids: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for (i, p) in file.pages.iter().enumerate() {
+            if let Some(id) = p.meta.get("PAGEID").filter(|id| !id.is_empty()) {
+                ids.entry(id).or_insert(i);
+            }
+        }
         let mut links = Vec::new();
         let mut webs = Vec::new();
         let mut webs_on = vec![0usize; file.pages.len()];

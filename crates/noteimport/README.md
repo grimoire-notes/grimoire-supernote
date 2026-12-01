@@ -102,8 +102,11 @@ erase stroke over them, as wide as its size reads (unverified: no file has shown
 Left out, and counted in the report: erased and deleted strokes, eraser and lasso records (but an eraser
 over strokes still on the page), links to other files, links coming in (each is kept at its start), links
 past what the core keeps (4000 to its own pages; 256 web links a page and 4000 in all), titles on a page named
-already, keywords past the 16 that name a page, titles, keywords and links past 10000 of each, the template of
-a sideways page (its strokes are kept as written: unverified), a hidden background (Blank).
+already, keywords read but left out of their page's name (it holds 95 bytes; a repeated keyword is passed
+over), titles, keywords and links past 10000 of each, the template of a sideways page (its strokes are kept as
+written: unverified), a hidden background (Blank), and what does not read in a file that otherwise does: a
+title, keyword or link whose block does not read, a layer whose block does not read, a page whose strokes do not
+read (it comes in without them) and a page whose own block does not read (it comes in blank).
 
 Left out and not counted: the visibility of the other layers (a hidden layer's strokes are drawn), recognized
 text, the cover, and points' timing (the file keeps none: 4 ms apart).
@@ -112,12 +115,18 @@ text, the cover, and points' timing (the file keeps none: 4 ms apart).
 
 A dropped file is read as untrusted. Metadata parses in time linear in its length, a block is parsed once
 however many entries name it, a metadata block over 4 MB is refused, and one file's metadata is held to 32 MB
-read and 400,000 pairs (a 2000-page notebook uses about a fifth of each). Two pages naming one block of strokes,
-or blocks that overlap, refuse the file, so the strokes read are at most the file's own bytes. Pages are
-converted and written one at a time, and a template's picture is made once for all the pages on it: the
-memory of an import is that of one page and one picture (14.7 MB for 40 Manta pages on one template, measured
-in `tests/memory.rs`). On the tablet the child also carries the core's caps for a background child
-(`oom_score_adj` 500 and an address-space limit, childcaps.rs).
+read and 400,000 pairs (a block is never parsed past the pairs left; a 2000-page notebook uses about a fifth of
+each). Two pages naming one block of strokes, or blocks that overlap, refuse the file, so the strokes read are at
+most the file's own bytes. What refuses a file, then: no signature, a footer or header that does not read, more
+than 2000 pages, these limits, and overlapping blocks of strokes. Anything else that does not read is left out
+and counted, as listed above.
+
+Pages are converted and written one at a time, and a template's picture is made once for all the pages on it:
+an import holds one page and one picture besides the file's metadata (14.7 MB in all for 40 Manta pages on one
+template, measured in `tests/memory.rs`). The metadata is held for the whole import: within the limits above,
+it is a few MB for a notebook the tablet wrote, and at most about 100 MB for a crafted file of invalid text,
+which the child's address-space limit covers. On the tablet the child carries the core's caps for a background
+child (`oom_score_adj` 500 and an address-space limit, childcaps.rs).
 
 ## The way in on the tablet
 
@@ -136,10 +145,15 @@ made the next time it reads its list (as it comes in front again, or opens a fol
 
 Each import is recorded in `import/.note-marks/<hash of the file's path>`, in the core's mark form: `making`
 with the notebook's id once its work folder is whole, `done` once the notebook is in place, removed once the
-file is in `done/`. So a file is never made a notebook twice: one whose move to `done/` fails (a name too long
-for it) stays in `import/` with its `done` mark and no child starts for it again; one whose child was stopped
-after its notebook was finished is filed away at the next start, the work folder put in place first when
-needed. A mark is for the file as it was (its size and time): another file at that name is a new file.
+file is in `done/` (a `done` mark with `page=1` says a move to `done/` failed). A file with a mark for it as it
+is (its size and time) is not made a notebook again: a whole work folder not yet in place is put in place, and
+the file is moved when it can be. That holds when the move fails (a name too long for `done/`), when the child is
+stopped after the mark, and when the owner deletes the notebook made of it; to import such a file again, rename
+it or copy it in anew. A later start starts a child for a marked file until one move fails; after that the file
+stays in `import/`, and a child started for another file, or `noteimport --scan`, tries the move again. One
+window is left: a child stopped in the milliseconds between its work folder becoming whole and its `making` mark
+being written leaves a whole work folder with no mark, which the core puts in place, and the next start makes
+the file a notebook once more.
 
 A file dropped while Grimoire runs is made a notebook at its next start. A folder of `import/` that also holds
 page pictures is the core's picture import's: the core makes its pictures a notebook and moves the whole folder
@@ -161,13 +175,16 @@ side-by-side look; the report says how many of the points made lie on the page's
 `cargo test -p grimoire-noteimport`. The `.note` files they read are made by `src/testnote.rs` from the
 format as described here: strokes with pressure and lean, both models, two pages, erased and lassoed strokes,
 an eraser over a stroke still on the page, white and gray ink, a ruled template, a shared one and a custom one,
-titles, keywords, links. `tests/convert.rs` also covers files no tablet writes: metadata that would parse in
-quadratic time, one block named by 12,000 entries, two pages on one block of strokes, caps on keywords and web
-links, a record whose size and points would make the CLI's check endless. `tests/cli.rs` runs the CLI and opens
-what it wrote with the core, and runs the drop folder: the core's lock where `GRIMOIRE_LOCKS` puts it (held:
-nothing imported, and said), a file that cannot move to `done/` (made once), an import cut off after its
-notebook was made (finished, not made again), `done/` in any letter case. `tests/memory.rs` measures the memory
-of a 40-page import.
+a hidden background, titles, keywords, links. `tests/convert.rs` also covers files no tablet writes: metadata
+that would parse in quadratic time, one block named by 12,000 entries, two pages on one block of strokes, a
+header that does not read (each refused); a title, keyword or link whose block does not read, a page whose
+strokes or whose own block does not read, a layer that does not read (each left out and counted, the notebook
+made); keyword names and caps, web link caps, a page id on two pages, link areas and records with numbers too
+big for the page. `tests/cli.rs` runs the CLI and opens what it wrote with the core, and runs the drop folder:
+the core's lock where `GRIMOIRE_LOCKS` puts it (held: nothing imported, and said), a file that cannot move to
+`done/` (made once, and not made again after its notebook is deleted), an import cut off after its notebook was
+made (finished, not made again), a done mark left before the move (a later start moves it), `done/` in any
+letter case. `tests/memory.rs` measures the memory of a 40-page import.
 
 ## Credits
 

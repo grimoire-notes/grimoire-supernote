@@ -16,10 +16,16 @@
 //! and the log says why. The log names no file and no notebook: ids, counts and reasons only, as the core's.
 //!
 //! Each import is recorded in `import/.note-marks/<hash of the file's path>`, in the core's mark form
-//! (pdfimport.rs): `making` with the notebook's id once its folder is whole, `done` once it is in place, dropped
-//! once the file is in `done/`. A file whose `done` mark matches its size and time is never made a notebook
-//! again, even when it cannot be moved (a name too long for `done/`); one whose `making` mark names a notebook
-//! that was finished is filed away without being made twice. The marks are kept apart from the core's own
+//! (pdfimport.rs): `making` with the notebook's id once its work folder is whole, `done` once it is in place,
+//! removed once the file is in `done/`; a `done` mark with `page=1` says a move to `done/` failed. A file with a
+//! mark for it as it is (its size and time) is never made a notebook again: its work folder is put in place if
+//! it was not, and the file is moved when it can be. That holds when the move fails (a name too long for
+//! `done/`), when the child is stopped after the mark, and when the owner deletes the notebook made of it. A
+//! later start starts a child for a marked file until a move fails once; after that, only a child started for
+//! another file, or `noteimport --scan`, tries the move again. One window is left: a child stopped in the
+//! milliseconds between its work folder becoming whole and its `making` mark being written leaves a whole work
+//! folder with no mark, which the core puts in place, and the next start makes the file a notebook once more.
+//! Another file at the same path (a new size or time) is a new file. The marks are kept apart from the core's own
 //! (`import/.marks`), which the core lists and acts on.
 
 use crate::convert::Target;
@@ -34,6 +40,8 @@ use std::time::{Duration, SystemTime};
 
 /// The argument the tablet's program starts its child with.
 pub const CHILD_ARG: &str = "--note-import";
+/// What a move says of a file that changed while it was read.
+const CHANGED: &str = "changed while it was read";
 /// A file whose time is this recent may still be being copied: it waits.
 pub const SETTLE: Duration = Duration::from_secs(5);
 /// The marks' folder, under the data root.
@@ -92,9 +100,10 @@ pub fn dropped(root: &str) -> Vec<Dropped> {
     out
 }
 
-/// The dropped files that still wait to be made notebooks: those without a `done` mark for the file as it is.
+/// The dropped files a child has work for: every one but those whose `done` mark says a move to `done/` failed
+/// (made notebooks already, they wait for a child started for another file).
 pub fn waiting(root: &str) -> Vec<Dropped> {
-    dropped(root).into_iter().filter(|d| !matches!(mark_of(root, d), Some(m) if m.state == MarkState::Done)).collect()
+    dropped(root).into_iter().filter(|d| !matches!(mark_of(root, d), Some(m) if m.state == MarkState::Done && m.page != 0)).collect()
 }
 
 // ---- marks ----
@@ -125,9 +134,10 @@ fn mark_of(root: &str, d: &Dropped) -> Option<Mark> {
     }
 }
 
-fn mark_put(root: &str, d: &Dropped, state: MarkState, id: &str, size: u64, mtime: i64) -> bool {
+/// Writes the mark of `d`; `stuck`: a move to done/ failed (`page=1`).
+fn mark_put(root: &str, d: &Dropped, state: MarkState, id: &str, size: u64, mtime: i64, stuck: bool) -> bool {
     let dir = Path::new(root).join(MARKS);
-    let m = Mark { state, id: id.to_string(), src: d.src.clone(), size, mtime, at: wall_time(), ..Default::default() };
+    let m = Mark { state, id: id.to_string(), src: d.src.clone(), size, mtime, at: wall_time(), page: stuck as u32, ..Default::default() };
     mkdir_p(&dir.to_string_lossy()) == 0 && write_file_atomic(&mark_path(root, &d.src).to_string_lossy(), mark_text(&m).as_bytes()) == 0
 }
 
@@ -175,7 +185,7 @@ fn file_away(root: &str, d: &Dropped, was: Option<&std::fs::Metadata>) -> Result
     let now = std::fs::symlink_metadata(&d.path).map_err(|e| e.to_string())?;
     if let Some(was) = was {
         if now.dev() != was.dev() || now.ino() != was.ino() || now.len() != was.len() || now.mtime() != was.mtime() || now.mtime_nsec() != was.mtime_nsec() {
-            return Err("the file changed while it was read".into());
+            return Err(CHANGED.into());
         }
     }
     let done = Path::new(root).join("import/done");
@@ -192,36 +202,28 @@ fn file_away(root: &str, d: &Dropped, was: Option<&std::fs::Metadata>) -> Result
     Err("import/done/ has no free name for it".into())
 }
 
-/// A file whose mark says its notebook is made, or was finished in a work folder: filed away (the notebook put
-/// in place first when it was not). True when it is done with (moved, or left with its done mark); false when
-/// the mark names nothing that was made (the mark goes and the file is imported afresh).
-fn finish_marked(root: &str, d: &Dropped, m: &Mark, out: &mut Look) -> bool {
+/// A file with a mark for it as it is: its notebook was made (`done`), or its work folder was whole (`making`).
+/// It is never made again. A whole work folder not yet in place goes into place; the mark becomes `done`; the
+/// file moves to done/ when it can, and a move that fails is recorded (`page=1`) and counted. A notebook found
+/// neither in place nor in its work folder was made and deleted since: the file is left as imported.
+fn finish_marked(root: &str, d: &Dropped, m: &Mark, out: &mut Look) {
     let mut dir = String::new();
-    if store_notebook_dir(&m.id, &mut dir, 600) != 0 {
-        mark_drop(root, d);
-        return false;
-    }
-    if m.state == MarkState::Making && !Path::new(&dir).join("notebook.ini").is_file() {
+    let placed = store_notebook_dir(&m.id, &mut dir, 600) == 0 && Path::new(&dir).join("notebook.ini").is_file();
+    if m.state == MarkState::Making && !placed && !dir.is_empty() {
         let work = format!("{root}/notebooks/.import-{}", m.id);
-        let whole = Path::new(&work).join("notebook.ini").is_file();
-        if !(whole && !Path::new(&dir).exists() && std::fs::rename(&work, &dir).is_ok()) {
-            mark_drop(root, d);
-            return false;
+        if Path::new(&work).join("notebook.ini").is_file() && !Path::new(&dir).exists() && std::fs::rename(&work, &dir).is_ok() {
+            eprintln!("noteimport: put in place notebook {} a cut-off import had finished", m.id);
         }
-        eprintln!("noteimport: put in place notebook {} a cut-off import had finished", m.id);
-    }
-    if !Path::new(&dir).join("notebook.ini").is_file() {
-        mark_drop(root, d);
-        return false;
-    }
-    if m.state != MarkState::Done && !mark_put(root, d, MarkState::Done, &m.id, m.size, m.mtime) {
-        eprintln!("noteimport: notebook {}: its mark could not be written", m.id);
     }
     match file_away(root, d, None) {
         Ok(_) => mark_drop(root, d),
-        Err(_) => out.stuck += 1,
+        Err(_) => {
+            out.stuck += 1;
+            if (m.state != MarkState::Done || m.page == 0) && !mark_put(root, d, MarkState::Done, &m.id, m.size, m.mtime, true) {
+                eprintln!("noteimport: notebook {}: its mark could not be written", m.id);
+            }
+        }
     }
-    true
 }
 
 /// One look at `root/import/`, under the core's import lock: every dropped file that has held still made into a
@@ -235,12 +237,8 @@ pub fn look(root: &str, target: Option<Target>, now: SystemTime) -> Look {
     }
     match lock_take() {
         Lock::Fresh | Lock::Held => {}
+        // (said by the caller: the child once a run, the CLI on its output)
         Lock::Busy(e) => {
-            if e == libc::EWOULDBLOCK {
-                eprintln!("noteimport: another import holds the import lock: the .note files wait");
-            } else {
-                eprintln!("noteimport: the import lock cannot be taken ({}): the .note files wait", strerror(e));
-            }
             out.busy = Some(e);
             return out;
         }
@@ -253,7 +251,8 @@ pub fn look(root: &str, target: Option<Target>, now: SystemTime) -> Look {
             continue;
         }
         if let Some(m) = mark_of(root, d) {
-            if matches!(m.state, MarkState::Done | MarkState::Making) && finish_marked(root, d, &m, &mut out) {
+            if matches!(m.state, MarkState::Done | MarkState::Making) {
+                finish_marked(root, d, &m, &mut out);
                 continue;
             }
         }
@@ -276,9 +275,11 @@ pub fn look(root: &str, target: Option<Target>, now: SystemTime) -> Look {
         }
         let (size, mtime) = (meta.len(), meta.mtime());
         let mut marked = true;
+        let mut made_id = String::new();
         let made = crate::import_bytes(&data, &d.name, &d.folder, target, &mut |stage, id| {
             let state = if stage == Stage::Built { MarkState::Making } else { MarkState::Done };
-            marked &= mark_put(root, d, state, id, size, mtime);
+            marked &= mark_put(root, d, state, id, size, mtime, false);
+            made_id = id.to_string();
         });
         drop(data);
         match made {
@@ -289,8 +290,17 @@ pub fn look(root: &str, target: Option<Target>, now: SystemTime) -> Look {
                         mark_drop(root, d);
                         eprintln!("noteimport: import file {k} of {n} moved to import/done/");
                     }
-                    Err(e) if marked => eprintln!("noteimport: import file {k} of {n} stays in import/ ({e}), marked as imported: no later start makes it again"),
-                    Err(e) => eprintln!("noteimport: import file {k} of {n} stays in import/ ({e}) and its mark could not be written"),
+                    // (its mark is of the file as it was read: the file as it is now is a new file)
+                    Err(e) if e == CHANGED => {
+                        eprintln!("noteimport: import file {k} of {n} {e}: its notebook is of the file as it was read, and the file as it is now is a new one for a later look")
+                    }
+                    Err(e) => {
+                        if marked && mark_put(root, d, MarkState::Done, &made_id, size, mtime, true) {
+                            eprintln!("noteimport: import file {k} of {n} stays in import/ ({e}), marked as imported: it is not made a notebook again");
+                        } else {
+                            eprintln!("noteimport: import file {k} of {n} stays in import/ ({e}) and its mark could not be written: a later look may make it again");
+                        }
+                    }
                 }
                 out.imported.push((d.path.clone(), w));
             }
@@ -340,13 +350,21 @@ pub fn run_child() -> i32 {
     if let Some(t) = target {
         store_set_device(t.dpi, t.w, t.h);
     }
+    let mut said = false;
     for _ in 0..24 {
         let l = look(&root, target, SystemTime::now());
-        if l.busy.is_some_and(|e| e != libc::EWOULDBLOCK) {
-            break;
-        }
-        if l.busy.is_none() && l.waiting == 0 {
-            break;
+        match l.busy {
+            Some(e) if e != libc::EWOULDBLOCK => {
+                eprintln!("noteimport: the import lock cannot be taken ({}): the .note files wait for a later start", strerror(e));
+                break;
+            }
+            Some(_) if !said => {
+                said = true;
+                eprintln!("noteimport: another import holds the import lock: the .note files wait (looking again for 2 minutes)");
+            }
+            Some(_) => {}
+            None if l.waiting == 0 => break,
+            None => {}
         }
         std::thread::sleep(Duration::from_secs(5));
     }

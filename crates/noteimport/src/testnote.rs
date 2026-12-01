@@ -47,6 +47,12 @@ pub struct TPage {
     pub on_template: bool,
     /// the strokes' block of an earlier page (by index) in place of its own: no file the tablet writes does this
     pub path_of: Option<usize>,
+    /// a strokes' offset past the end of the file, as a damaged file has
+    pub bad_path: bool,
+    /// a LAYER1 offset past the end of the file
+    pub bad_layer: bool,
+    /// the page's LAYERINFO (the tablet's JSON with '#' for ':')
+    pub layerinfo: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +70,8 @@ pub struct TLink {
     /// the file it goes to (FILE_ID): the notebook's own for a link inside it
     pub file_id: String,
     pub url: String,
+    /// LINKRECT as written, in place of `rect`'s
+    pub rect_text: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +88,10 @@ pub struct TNote {
     pub links: Vec<TLink>,
     /// the template's codes (w x h) the pages `on_template` share, written once
     pub template: Option<Vec<u8>>,
+    /// more footer entries, as written (a damaged file's: `<TITLE_00010000:999999999>`)
+    pub extra_footer: String,
+    /// the header's offset in the footer, None for the header written
+    pub header_at: Option<u32>,
 }
 
 impl TNote {
@@ -93,6 +105,8 @@ impl TNote {
             keywords: Vec::new(),
             links: Vec::new(),
             template: None,
+            extra_footer: String::new(),
+            header_at: None,
         }
     }
     pub fn size(&self) -> (u32, u32) {
@@ -299,11 +313,14 @@ impl TNote {
                 None => b.block(&tp),
             };
             path_addrs.push(tpa);
+            let tpa = if p.bad_path { 999_999_999 } else { tpa };
+            let layer1 = if p.bad_layer { 999_999_999 } else { 0 };
+            let info = p.layerinfo.as_ref().map(|i| format!("<LAYERINFO:{i}>")).unwrap_or_default();
             let orientation = if p.orientation.is_empty() { "1000" } else { &p.orientation };
             let style = if p.style.is_empty() { "style_white" } else { &p.style };
             let pa = b.block(
                 format!(
-                    "<PAGESTYLE:{style}><PAGESTYLEMD5:0><LAYERSEQ:MAINLAYER,BGLAYER><MAINLAYER:{main}><LAYER1:0><LAYER2:0><LAYER3:0><BGLAYER:{bg}><TOTALPATH:{tpa}><THUMBNAILTYPE:0><RECOGNSTATUS:0><PAGEID:{}><ORIENTATION:{orientation}>",
+                    "<PAGESTYLE:{style}><PAGESTYLEMD5:0>{info}<LAYERSEQ:MAINLAYER,BGLAYER><MAINLAYER:{main}><LAYER1:{layer1}><LAYER2:0><LAYER3:0><BGLAYER:{bg}><TOTALPATH:{tpa}><THUMBNAILTYPE:0><RECOGNSTATUS:0><PAGEID:{}><ORIENTATION:{orientation}>",
                     p.id
                 )
                 .as_bytes(),
@@ -313,7 +330,7 @@ impl TNote {
         for (i, a) in page_addrs.iter().enumerate() {
             footer.push_str(&format!("<PAGE{}:{a}>", i + 1));
         }
-        footer.push_str(&format!("<COVER_0:0><DIRTY:0><FILE_FEATURE:{haddr}>"));
+        footer.push_str(&format!("<COVER_0:0><DIRTY:0><FILE_FEATURE:{}>", self.header_at.unwrap_or(haddr)));
         for (n, &page) in self.titles.iter().enumerate() {
             let a = b.block(format!("<TITLESEQNO:{n}><TITLELEVEL:1><TITLERECT:100,100,300,80><TITLERECTORI:100,100,300,80><TITLEBITMAP:0><TITLEPROTOCOL:RATTA_RLE>").as_bytes());
             footer.push_str(&format!("<TITLE_{page:04}{:08}:{a}>", n));
@@ -325,10 +342,11 @@ impl TNote {
         }
         for (n, l) in self.links.iter().enumerate() {
             let (x, y, lw, lh) = l.rect;
+            let rect = l.rect_text.clone().unwrap_or_else(|| format!("{x},{y},{lw},{lh}"));
             let file = if l.kind == 4 { b64(l.url.as_bytes()) } else { b64(b"/storage/emulated/0/Note/Other.note") };
             let a = b.block(
                 format!(
-                    "<LINKTYPE:{}><LINKINOUT:{}><LINKBITMAP:0><LINKSTYLE:0><LINKTIMESTAMP:20261201000000><LINKRECT:{x},{y},{lw},{lh}><LINKRECTORI:{x},{y},{lw},{lh}><LINKPROTOCAL:RATTA_RLE><LINKFILE:{file}><LINKFILEID:{}><PAGEID:{}>",
+                    "<LINKTYPE:{}><LINKINOUT:{}><LINKBITMAP:0><LINKSTYLE:0><LINKTIMESTAMP:20261201000000><LINKRECT:{rect}><LINKRECTORI:{x},{y},{lw},{lh}><LINKPROTOCAL:RATTA_RLE><LINKFILE:{file}><LINKFILEID:{}><PAGEID:{}>",
                     l.kind, l.inout, l.file_id, l.page_id
                 )
                 .as_bytes(),
@@ -336,6 +354,7 @@ impl TNote {
             let dir = if l.inout == 1 { 'I' } else { 'O' };
             footer.push_str(&format!("<LINK{dir}_{:04}{:08}:{a}>", l.page, n));
         }
+        footer.push_str(&self.extra_footer);
         let faddr = b.block(footer.as_bytes());
         b.0.extend_from_slice(b"tail");
         b.0.extend_from_slice(&faddr.to_le_bytes());

@@ -6,7 +6,7 @@
 //! - `convert`: a read file into Grimoire pages, named sections and links, and the report of what was left out.
 //! - `write`: the notebook folder, written a page at a time with the core's own writers.
 //! - `scan`: the way in on the tablet: `.note` files dropped into Grimoire's `import/` folder, under the core's
-//!   import lock, each import recorded so a file is never made a notebook twice.
+//!   import lock, each import recorded so a file is not made a notebook again (scan.rs says the one window).
 //! - `testnote`: a writer of small `.note` files, as this crate reads the format, for the tests.
 //!
 //! README.md has the format as read here and what is left out.

@@ -209,7 +209,7 @@ fn titles_keywords_and_links() {
     n.pages.push(TPage { id: "P3".into(), ..Default::default() });
     n.titles = vec![1, 1, 3];
     n.keywords = vec![(2, "Groceries".into()), (2, "  Lists\n".into()), (2, "Groceries".into())];
-    let link = |page, kind, inout, page_id: &str, file_id: &str, url: &str| TLink { page, kind, inout, rect: (100, 200, 300, 80), page_id: page_id.into(), file_id: file_id.into(), url: url.into() };
+    let link = |page, kind, inout, page_id: &str, file_id: &str, url: &str| TLink { page, kind, inout, rect: (100, 200, 300, 80), page_id: page_id.into(), file_id: file_id.into(), url: url.into(), rect_text: None };
     let own = n.file_id.clone();
     n.links = vec![
         link(1, 0, 0, "P3", &own, ""),
@@ -356,8 +356,10 @@ fn titles_keywords_and_links_are_read_up_to_their_caps() {
     let t = std::time::Instant::now();
     let c = convert(&f, Target { w: 1920, h: 2560, dpi: 300.0 });
     assert!(t.elapsed() < std::time::Duration::from_secs(5));
-    assert_eq!(c.report.keywords, 16, "a page is named by 16 keywords at most");
-    assert_eq!(c.report.keywords_unused, note::NOTE_MAX_MARKS - 16);
+    // as many as the name's 95 bytes hold, in their order; the rest counted
+    assert!(c.sections[0].1.len() <= 95 && c.sections[0].1.starts_with("word 0, word 1, "));
+    assert_eq!(c.report.keywords + c.report.keywords_unused, note::NOTE_MAX_MARKS);
+    assert_eq!(c.report.keywords, c.sections[0].1.split(", ").count());
     assert_eq!(c.report.marks_left_out, 1);
 }
 
@@ -366,7 +368,7 @@ fn web_links_past_what_the_core_keeps_are_left_out_and_counted() {
     let mut n = TNote::new("N5");
     n.pages.push(TPage { id: "P1".into(), ..Default::default() });
     n.links = (0..257)
-        .map(|k| TLink { page: 1, kind: 4, inout: 0, rect: (10, 10 + k, 100, 5), page_id: String::new(), file_id: "none".into(), url: format!("https://example.com/{k}") })
+        .map(|k| TLink { page: 1, kind: 4, inout: 0, rect: (10, 10 + k, 100, 5), page_id: String::new(), file_id: "none".into(), url: format!("https://example.com/{k}"), rect_text: None })
         .collect();
     let bytes = n.bytes();
     let f = note::parse(&bytes).unwrap();
@@ -392,4 +394,121 @@ fn the_cli_check_stays_short_whatever_a_record_says() {
     let c = noteimport::convert::check_page(&f, &f.pages[0]).unwrap();
     assert!(t.elapsed() < std::time::Duration::from_secs(2));
     assert_eq!(c.made_points, 3);
+}
+
+// ---- what does not read in a file that otherwise does ----
+
+#[test]
+fn a_title_keyword_or_link_whose_block_does_not_read_is_left_out_and_the_notebook_comes_in() {
+    let mut n = two_pages();
+    n.titles = vec![1];
+    n.keywords = vec![(2, "Kept".into())];
+    // an offset past the file, an offset of 0, and a key that names no page
+    n.extra_footer = "<TITLE_00010000:999999999><KEYWORD_00010001:999999999><LINKO_00010002:999999999><TITLE_00020003:0><LINKO_xx:24>".into();
+    let bytes = n.bytes();
+    let f = note::parse(&bytes).expect("one damaged entry leaves the rest of the notebook");
+    assert_eq!((f.titles.len(), f.keywords.len(), f.links.len(), f.marks_unreadable), (1, 1, 0, 5));
+    let c = convert(&f, Target { w: 1920, h: 2560, dpi: 300.0 });
+    assert_eq!(c.sections, vec![(0, "Title 1".to_string()), (1, "Kept".to_string())]);
+    assert_eq!(c.report.marks_unreadable, 5);
+    assert!(c.report.to_string().contains("5 whose block does not read"), "{}", c.report);
+}
+
+#[test]
+fn a_page_whose_strokes_do_not_read_comes_in_without_them_and_counted() {
+    let mut n = two_pages();
+    n.pages[0].bad_path = true;
+    let bytes = n.bytes();
+    let f = note::parse(&bytes).unwrap();
+    let c = convert(&f, Target { w: 1920, h: 2560, dpi: 300.0 });
+    assert_eq!(c.pages.len(), 2);
+    assert!(c.pages[0].page.strokes.is_empty());
+    assert!(c.pages[0].picture.is_some(), "its template still comes in");
+    assert_eq!(c.pages[1].page.strokes.len(), 2);
+    assert_eq!(c.report.unreadable_pages, 1);
+}
+
+#[test]
+fn a_page_or_layer_whose_block_does_not_read_is_left_out_and_counted() {
+    let mut n = two_pages();
+    n.pages[1].bad_layer = true;
+    // a third page whose own block lies past the file
+    n.extra_footer = "<PAGE3:999999999>".into();
+    let bytes = n.bytes();
+    let f = note::parse(&bytes).unwrap();
+    assert_eq!((f.pages.len(), f.pages_unreadable, f.layers_unreadable), (3, 1, 1));
+    let c = convert(&f, Target { w: 1920, h: 2560, dpi: 300.0 });
+    assert_eq!(c.pages.len(), 3);
+    assert!(c.pages[2].page.strokes.is_empty() && c.pages[2].picture.is_none(), "brought in blank");
+    assert_eq!(c.pages[1].page.strokes.len(), 2, "the page with a damaged layer keeps its strokes");
+    assert_eq!((c.report.pages_unreadable, c.report.layers_unreadable), (1, 1));
+}
+
+#[test]
+fn what_makes_the_whole_file_untrustworthy_still_refuses_it() {
+    // the header
+    let mut n = two_pages();
+    n.header_at = Some(999_999_999);
+    assert!(note::parse(&n.bytes()).unwrap_err().0.contains("header"));
+    // the footer (a file cut short), overlapping blocks of strokes and the limits: see
+    // damaged_files_are_refused_and_damaged_records_counted, two_pages_naming_one_block_of_strokes_are_refused and
+    // one_block_named_by_every_page_and_layer_is_refused_without_reading_it_again_and_again
+    let mut n = two_pages();
+    n.pages[1].path_of = Some(0);
+    assert!(note::parse(&n.bytes()).unwrap_err().0.contains("two pages name one block of strokes"));
+}
+
+#[test]
+fn a_hidden_background_is_blank_and_counted() {
+    let mut n = two_pages();
+    n.pages[0].layerinfo = Some(r##"[{"layerId"#0,"isBackgroundLayer"#false,"isVisible"#true},{"layerId"#-1,"isBackgroundLayer"#true,"isVisible"#false}]"##.into());
+    let bytes = n.bytes();
+    let f = note::parse(&bytes).unwrap();
+    let c = convert(&f, Target { w: 1920, h: 2560, dpi: 300.0 });
+    assert!(c.pages[0].picture.is_none());
+    assert_eq!(c.report.hidden_backgrounds, 1);
+    assert!(c.report.templates_left_out.is_empty());
+}
+
+#[test]
+fn a_page_id_on_two_pages_takes_its_links_to_the_first() {
+    let mut n = two_pages();
+    n.pages.push(TPage { id: "P2".into(), ..Default::default() });
+    let own = n.file_id.clone();
+    n.links = vec![TLink { page: 1, kind: 0, inout: 0, rect: (100, 200, 300, 80), page_id: "P2".into(), file_id: own, url: String::new(), rect_text: None }];
+    let bytes = n.bytes();
+    let f = note::parse(&bytes).unwrap();
+    let c = convert(&f, Target { w: 1920, h: 2560, dpi: 300.0 });
+    assert_eq!(c.links.len(), 1);
+    assert_eq!(c.links[0].to, 1, "pages 2 and 3 share P2: the link goes to page 2");
+}
+
+#[test]
+fn a_link_area_of_huge_numbers_does_not_overflow() {
+    let mut n = two_pages();
+    let own = n.file_id.clone();
+    n.links = vec![TLink { page: 1, kind: 0, inout: 0, rect: (0, 0, 1, 1), page_id: "P2".into(), file_id: own, url: String::new(), rect_text: Some("-1e300,0,2e300,10".into()) }];
+    let bytes = n.bytes();
+    let f = note::parse(&bytes).unwrap();
+    let c = convert(&f, Target { w: 1920, h: 2560, dpi: 300.0 });
+    assert_eq!(c.links.len(), 1);
+    assert_eq!(c.links[0].area, Rect { x: 0, y: 0, w: 1920, h: 10 });
+}
+
+#[test]
+fn keywords_name_a_page_as_far_as_its_95_bytes_go() {
+    let mut n = two_pages();
+    // twenty short ones fit (89 bytes); then two of four long ones; a repeat after that is passed over, not counted
+    n.keywords = (1..=20).map(|k| (1, format!("k{k}"))).collect();
+    let long = "x".repeat(40);
+    n.keywords.extend((0..4).map(|k| (2, format!("{long}{k}"))));
+    n.keywords.push((2, format!("{long}0")));
+    n.keywords.push((2, "   ".into()));
+    let bytes = n.bytes();
+    let f = note::parse(&bytes).unwrap();
+    let c = convert(&f, Target { w: 1920, h: 2560, dpi: 300.0 });
+    let names: Vec<&str> = c.sections.iter().map(|(_, s)| s.as_str()).collect();
+    assert_eq!(names[0], (1..=20).map(|k| format!("k{k}")).collect::<Vec<_>>().join(", "));
+    assert_eq!(names[1], format!("{long}0, {long}1"));
+    assert_eq!((c.report.keywords, c.report.keywords_unused), (22, 2));
 }
