@@ -329,6 +329,11 @@ class ShellActivity : Activity(), Core.Listener {
         Log.i(Core.TAG, "view ${w}x$h at (${at[0]},${at[1]}) of a ${real.x}x${real.y} screen, ${metrics.densityDpi} dpi")
         started = core.start(at[0], at[1], w, h, metrics.densityDpi, root, screenFile)
         if (!started) { say("Grimoire's program could not be started.", "Try again") ; return }
+        // (what a report from a tablet needs first, in the log the notebooks' folder gets a copy of;
+        // nothing that names the one tablet)
+        core.note("shell: ${Build.MANUFACTURER} '${Build.MODEL}' board ${Build.BOARD}, firmware ${Build.DISPLAY}, " +
+            "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}); screen ${real.x}x${real.y} at " +
+            "${metrics.densityDpi} dpi; view ${w}x$h at (${at[0]},${at[1]}); app ${packageManager.getPackageInfo(packageName, 0).versionName}")
         // (the run before this one, as its log was when it ended or the app was killed under it)
         core.publish(root)
         try { registerReceiver(battery, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) } catch (_: Throwable) { }

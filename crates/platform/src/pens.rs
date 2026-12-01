@@ -18,6 +18,10 @@ use std::collections::VecDeque;
 /// How many turns have the side strip's state written down at them (`Pens::at_turn`), as many as
 /// screen.rs writes the whole pictures of.
 const TURNS_TOLD: u32 = 8;
+/// The first downs of the pen's tip after a start whose lean goes into the log, as the digitizer
+/// reported it and as the core is given it (`base` and `rot`): a lean toward a named edge says
+/// whether the turn is right. The pen's stats say only how far it leans, which a wrong turn keeps.
+const LEANS_TOLD: u32 = 12;
 
 /// A keyboard or controller the shell announced: what the core's own devices keep of one
 /// (input_evdev.rs), with the system's id for it in place of a device node.
@@ -107,6 +111,8 @@ pub(crate) struct Pens {
     pub strip_keys: u32,
     strip_at: u32,
     turns_told: u32,
+    /// how many of the tip's downs had their lean written down (`LEANS_TOLD`)
+    leans_told: u32,
     pub sample_hook: Option<fn(&mut InEvent)>,
     pub batch_hook: Option<fn()>,
 }
@@ -154,6 +160,7 @@ impl Default for Pens {
             strip_keys: 0,
             strip_at: 0,
             turns_told: 0,
+            leans_told: 0,
             sample_hook: None,
             batch_hook: None,
         }
@@ -527,6 +534,13 @@ impl Pens {
             _ => (p.tilt_x, p.tilt_y),
         };
         e.eraser = p.tool == wire::TOOL_ERASER;
+        if type_ == InType::PenDown && !e.eraser && self.leans_told < LEANS_TOLD {
+            self.leans_told += 1;
+            grimoire::util::qlog_str(&format!(
+                "pen: down #{} at ({:.0}, {:.0}) of the window, leaning ({:.1}, {:.1}) as reported, ({:.1}, {:.1}) on the core's screen (turned {} + {})",
+                self.leans_told, p.x, p.y, p.tilt_x, p.tilt_y, e.tilt_x, e.tilt_y, self.rot & 3, self.base
+            ));
+        }
         e.side_button = self.side;
         e.side_button2 = self.side2;
         e.key_mods |= self.pointer_mods(type_);

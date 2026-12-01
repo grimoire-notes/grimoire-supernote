@@ -740,7 +740,10 @@ impl Screen {
                 }
                 (panel, scan)
             }
-            Err(_) => (window, 0),
+            Err(e) => {
+                qlog_str(&format!("display: the driver's buffer is not known ({e}): the window's own pixels"));
+                (window, 0)
+            }
         };
         (self.x, self.y, self.w, self.h, self.base, self.scan) = (panel.x, panel.y, panel.w, panel.h, scan, scan);
         let n = self.w as usize * self.h as usize;
