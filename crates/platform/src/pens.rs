@@ -153,6 +153,9 @@ pub(crate) struct Pens {
     /// then leaves that radio out)
     pub wifi: Option<bool>,
     pub bluetooth: Option<bool>,
+    /// whether the system has a browser, as the shell last said (wire.rs, LINKS); None before it says,
+    /// when the program's start (GRIMOIRE_LINKS) stands
+    pub links: Option<bool>,
     /// the side strip's keys so far (none of them is anything here: `take`), when the last came
     /// (now_ms, 0 for never), and how many turns had the strip's state written down (`at_turn`)
     pub strip_keys: u32,
@@ -209,6 +212,7 @@ impl Default for Pens {
             battery: Battery { percent: -1, charging: false },
             wifi: None,
             bluetooth: None,
+            links: None,
             strip_keys: 0,
             strip_at: 0,
             turns_told: 0,
@@ -779,6 +783,7 @@ impl Pens {
                 self.wifi = wifi;
                 self.bluetooth = bluetooth;
             }
+            Record::Links(on) => self.links = Some(on),
             // (no event: lib.rs hands them to the display half with the panel's news, before the
             // resume that follows them is acted on)
             Record::Lab(numbers) => self.lab = Some(numbers),
@@ -1395,6 +1400,11 @@ mod tests {
         send(w, &[Record::Radios { wifi: Some(false), bluetooth: Some(true) }]);
         assert_eq!(p.poll(&mut e, 1000), 0);
         assert_eq!((p.wifi, p.bluetooth), (Some(false), Some(true)));
+        // whether there is a browser, as the shell found it at a resume: read, no event
+        assert_eq!(p.links, None);
+        send(w, &[Record::Links(false)]);
+        assert_eq!(p.poll(&mut e, 1000), 0);
+        assert_eq!(p.links, Some(false));
         // the core's descriptor readable: back at once, and said
         // SAFETY: write reads the byte we own.
         assert_eq!(unsafe { libc::write(ww, b"x".as_ptr() as *const libc::c_void, 1) }, 1);

@@ -21,7 +21,8 @@
 //!
 //! Settings > Updates checks the port's releases (RELEASE_FEED, through the core's fetcher, which is
 //! crates/fetch here), and its Open is the word "open" to the shell, which starts the system's browser
-//! (`sys_open_link`), where the shell said at the start that there is one (Config::links).
+//! on one of the port's own release pages (RELEASE_PAGES, `sys_open_link`), where the shell said that
+//! there is one (Config::links at the start, the LINKS record at every resume since).
 //!
 //! The program that links this (crates/grimoire-tablet) calls `configure`, registers `TABLET` with
 //! the core and runs the core's main loop. All state is the main thread's, as the core's own is.
@@ -325,15 +326,22 @@ pub fn configure(c: Config) {
 /// betas between two releases; the unauthenticated API takes 60 requests an hour from one address.
 pub const RELEASE_FEED: &str = "https://api.github.com/repos/grimoire-notes/grimoire-supernote/releases?per_page=20";
 
-/// The longest address the shell is asked to open.
-const LINK_MAX: usize = 2048;
+/// What every page of the port's releases starts with: the only pages Settings > Updates shows or opens
+/// (`ReleaseFeed::pages`; the shell's Links.kt holds the same). The core keeps the feed's last answer in
+/// the data folder, which USB and other apps can write, and passes over any release elsewhere.
+pub const RELEASE_PAGES: &str = "https://github.com/grimoire-notes/grimoire-supernote/releases/";
 
 /// The word that asks the shell to open `url` in the system's browser ("open https://..."), or None
-/// for an address the shell must not be handed: anything but https, a space or a byte that is not
-/// printable ASCII in it (a word is one line, split at its spaces), longer than LINK_MAX.
+/// for an address the shell must not be handed: anything but a page of the port's releases
+/// (RELEASE_PAGES and more after it, printable ASCII with no space: a word is one line, split at its
+/// spaces; at most the core's 200 bytes).
 fn link_word(url: &str) -> Option<String> {
-    let ok = url.len() > "https://".len() && url.len() <= LINK_MAX && url.starts_with("https://") && url.bytes().all(|b| b.is_ascii_graphic());
-    ok.then(|| format!("open {url}"))
+    grimoire::update::update_page_in(RELEASE_PAGES, url).then(|| format!("open {url}"))
+}
+
+/// Whether the system has a browser: what the shell said at the last resume (LINKS), else at the start.
+fn links_now(s: &State) -> bool {
+    s.pens.links.unwrap_or(s.links)
 }
 
 /// The process that called `configure`: the only one that says words to the shell.
@@ -807,20 +815,22 @@ impl Platform for Tablet {
     // The APK is sideloaded from the repository's releases, and the system has no updater for it:
     // Settings > Updates checks the releases and says when a newer one is out (RELEASE_FEED).
     fn sys_release_feed(&self) -> Option<grimoire::update::ReleaseFeed> {
-        Some(grimoire::update::ReleaseFeed { url: RELEASE_FEED })
+        Some(grimoire::update::ReleaseFeed { url: RELEASE_FEED, pages: RELEASE_PAGES })
     }
-    // The shell said at the start whether the system has a browser (GRIMOIRE_LINKS).
+    // The shell says whether the system has a browser at the start (GRIMOIRE_LINKS) and again before
+    // every resume (LINKS): a browser can only go while the app is away. An open that failed says no
+    // too, so the next Open falls to the address and its QR code.
     fn sys_opens_links(&self) -> bool {
-        with(|s| s.links)
+        with(|s| links_now(s))
     }
-    // The word to the shell, which starts the browser with the address (an ACTION_VIEW intent) and
-    // never answers: true once the word went out whole.
+    // The word to the shell, which starts the browser with the address (an ACTION_VIEW intent): true
+    // once the word went out whole, for a page of the port's releases alone.
     fn sys_open_link(&self, url: &str) -> bool {
         let Some(word) = link_word(url) else {
-            qlog_str("links: not an address the shell opens; the core shows it instead");
+            qlog_str("links: not a page of the port's releases: not handed to the shell");
             return false;
         };
-        let (links, fd) = with(|s| (s.links, s.output_fd));
+        let (links, fd) = with(|s| (links_now(s), s.output_fd));
         links && write_word(fd, &word)
     }
 }
@@ -942,12 +952,16 @@ mod tests {
     }
 
     #[test]
-    fn a_link_goes_to_the_shell_as_one_word_and_only_an_https_one() {
+    fn a_link_goes_to_the_shell_as_one_word_and_only_a_page_of_the_ports_releases() {
         assert_eq!(link_word("https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v2.4.0").as_deref(), Some("open https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v2.4.0"));
-        for bad in ["", "https://", "http://example.com/", "file:///sdcard/a.apk", "intent://x#Intent;end", "https://a b/", "https://a/\nflash", "https://a/\u{e9}"] {
+        for bad in ["", "https://", "http://example.com/", "file:///sdcard/a.apk", "intent://x#Intent;end", "https://a b/", "https://a/\nflash", "https://a/\u{e9}",
+            // (an https page anywhere else: what a planted cache in the shared storage would name)
+            "https://elsewhere.example/grimoire.apk", "https://github.com/someone/grimoire-supernote/releases/tag/v9",
+            "https://github.com/grimoire-notes/grimoire-supernote/releases/", "http://github.com/grimoire-notes/grimoire-supernote/releases/tag/v9",
+            "https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v9 x", "https://github.com.evil.example/grimoire-notes/grimoire-supernote/releases/tag/v9"] {
             assert_eq!(link_word(bad), None, "{bad:?}");
         }
-        assert!(link_word(&format!("https://a/{}", "x".repeat(LINK_MAX))).is_none());
+        assert!(link_word(&format!("{RELEASE_PAGES}{}", "x".repeat(200))).is_none());
         let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (r, w) = pipe();
         // SAFETY: getpid has no preconditions.
@@ -963,8 +977,17 @@ mod tests {
         assert!(TABLET.sys_open_link(page));
         assert_eq!(drain(r), format!("@open {page}\n"));
         assert!(!TABLET.sys_open_link("http://example.com/"));
+        assert!(!TABLET.sys_open_link("https://elsewhere.example/grimoire.apk"));
         assert_eq!(drain(r), "");
-        with(|s| (s.links, s.output_fd) = (false, -1));
+        // The shell's word at a resume, or after an open that failed, outweighs the start's: no browser
+        // now, and Open falls to the address and its code.
+        with(|s| s.pens.links = Some(false));
+        assert!(!TABLET.sys_opens_links());
+        assert!(!TABLET.sys_open_link(page));
+        assert_eq!(drain(r), "");
+        with(|s| (s.links, s.pens.links) = (false, Some(true)));
+        assert!(TABLET.sys_opens_links());
+        with(|s| (s.links, s.pens.links, s.output_fd) = (false, None, -1));
         close(r);
         close(w);
     }
@@ -972,14 +995,14 @@ mod tests {
     #[test]
     fn the_release_feed_is_the_repositorys_releases_over_https() {
         let feed = TABLET.sys_release_feed().expect("a feed");
-        assert_eq!(feed.url, RELEASE_FEED);
+        assert_eq!((feed.url, feed.pages), (RELEASE_FEED, RELEASE_PAGES));
         assert!(feed.url.starts_with("https://api.github.com/repos/grimoire-notes/grimoire-supernote/releases"));
         assert!(feed.url.bytes().all(|b| b.is_ascii_graphic()), "the core's fetcher takes no space");
         // Settings shows Updates for it, though the system keeps installing apps.
         assert!(!TABLET.sys_services().updates);
         // The core reads an answer in the API's shape (a trimmed one): the newest beta and release.
         let answer = br#"[{"tag_name":"v2.4.0-beta.1","draft":false,"prerelease":true,"html_url":"https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v2.4.0-beta.1","body":"The first beta of 2.4.","assets":[{"name":"grimoire-supernote-2.4.0-beta.1.apk"}]},{"tag_name":"v2.3.0","draft":false,"prerelease":false,"html_url":"https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v2.3.0","body":"**Grimoire for Supernote** 2.3.0."}]"#;
-        let got = grimoire::update::update_feed_read(answer).expect("a list of releases");
+        let got = grimoire::update::update_feed_read(answer, RELEASE_PAGES).expect("a list of releases");
         assert_eq!(got.newest(true).map(|r| r.version.as_str()), Some("2.4.0-beta.1"));
         let stable = got.newest(false).cloned().unwrap_or_default();
         assert_eq!((stable.version.as_str(), stable.notes.as_str()), ("2.3.0", "Grimoire for Supernote 2.3.0."));

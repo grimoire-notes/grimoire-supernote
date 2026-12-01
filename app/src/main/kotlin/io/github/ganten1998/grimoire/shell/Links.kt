@@ -9,17 +9,22 @@ import android.util.Log
 
 /**
  * Links the core asks the shell to open (its word "open", crates/platform `sys_open_link`): Settings >
- * Updates' Open, with the page of a newer release. The system's browser opens them; the shell says at
- * the program's start whether there is one (GRIMOIRE_LINKS), so the core shows the address and its QR
- * code where there is none.
+ * Updates' Open, with the page of a newer release, and nothing else. The system's browser opens them;
+ * the shell says whether there is one at the program's start (GRIMOIRE_LINKS) and before every resume
+ * (Wire.LINKS), so the core shows the address and its QR code where there is none.
  */
 object Links {
-    /** The longest address the shell opens (the platform's LINK_MAX). */
-    const val MAX = 2048
+    /** What every page of the port's releases starts with (the platform's RELEASE_PAGES): the only pages
+     *  the shell opens, so a word from anywhere else (a cached answer planted in the shared storage)
+     *  reaches no other address. */
+    const val PAGES = "https://github.com/grimoire-notes/grimoire-supernote/releases/"
+    /** The longest address the shell opens (the core's RELEASE_PAGE_MAX). */
+    const val MAX = 200
 
-    /** An address the shell opens: https, printable ASCII with no space, at most MAX characters. */
+    /** An address the shell opens: a page of the port's releases (PAGES and more after it), printable
+     *  ASCII with no space, at most MAX characters. */
     fun openable(url: String): Boolean =
-        url.length > "https://".length && url.length <= MAX && url.startsWith("https://") && url.all { it in '!'..'~' }
+        url.length > PAGES.length && url.length <= MAX && url.startsWith(PAGES) && url.all { it in '!'..'~' }
 
     private fun view(url: String) =
         Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)

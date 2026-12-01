@@ -101,8 +101,11 @@ core asks it through `crates/fetch` when the page opens (at most once a day, unl
 Check or Retry, and never while the system says Wi-Fi is off) and shows the newest release the
 branch takes, with the first lines of its notes. Its Open is the word `@open <address>` to the
 shell, which starts the system's browser on the release's page (`Links.kt`, an `ACTION_VIEW`
-intent). The shell says at the program's start whether the system has a browser
-(`GRIMOIRE_LINKS`); without one, the card shows the page's address and its QR code instead.
+intent). Only pages of this repository's releases (`RELEASE_PAGES`) are ever shown or opened, by
+the core, the platform and the shell each: the core keeps the feed's last answer in the data
+folder, which USB and other apps can write. The shell says whether the system has a browser at the
+program's start (`GRIMOIRE_LINKS`), before every resume and after an open that failed (the `LINKS`
+record); without one, the card shows the page's address and its QR code instead.
 
 "Grimoire Lab" (`LabActivity`, Grimoire's icon in negative, a task of its own) holds the display
 lab, for trying the display's settings: how live ink goes (by the core's rule, the default: only
