@@ -282,12 +282,36 @@ fn write(path: &Path, data: &[u8]) {
     fs::write(path, data).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
 }
 
+const README: &str = include_str!("../README.txt");
+
+/// The README template has each placeholder once and no other '@': checked on the template itself, before
+/// the pack's name (which may hold an '@') goes in.
+fn readme_template_ok() -> bool {
+    README.matches("@NAME@").count() == 1
+        && README.matches("@PAPERS@").count() == 1
+        && !README.replace("@NAME@", "").replace("@PAPERS@", "").contains('@')
+}
+
+/// The pack's name is one new folder in out-dir: a single plain path component, so never "." or ".." (whose
+/// folder is out-dir itself or the one above it, which the old pack's removal would empty), nor a path.
+fn name_ok(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(n)), None) if n == std::ffi::OsStr::new(name))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() != 3 || args[2].is_empty() || args[2].contains('/') {
+    if args.len() != 3 {
         die("usage: paper-pack <out-dir> <name>");
     }
     let (out, name) = (Path::new(&args[1]), args[2].as_str());
+    if !name_ok(name) {
+        die(&format!("the name must be one folder name, not \"{name}\""));
+    }
+    if !readme_template_ok() {
+        die("README.txt must hold @NAME@ and @PAPERS@ once each and no other '@'");
+    }
+    // (the pack's own folder from an earlier run, and nothing else: name_ok)
     let top = out.join(name);
     if top.exists() {
         fs::remove_dir_all(&top).unwrap_or_else(|e| die(&format!("{}: {e}", top.display())));
@@ -329,8 +353,7 @@ fn main() {
     }
     let sheet = contact_sheet(&thumbs);
     entries.push(("contact-sheet.png".to_string(), png_of(&sheet, "Grimoire papers"), false));
-    let readme = include_str!("../README.txt").replace("@NAME@", name).replace("@PAPERS@", list.trim_end());
-    assert!(!readme.contains('@'), "README.txt has a placeholder left");
+    let readme = README.replace("@PAPERS@", list.trim_end()).replace("@NAME@", name);
     entries.push(("README.txt".to_string(), readme.into_bytes(), true));
 
     let mut zbuf = Buf::default();
