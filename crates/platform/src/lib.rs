@@ -450,9 +450,16 @@ pub static TABLET: Tablet = Tablet;
 
 impl Platform for Tablet {
     fn display_open(&self, w: &mut i32, h: &mut i32, dpi: &mut f32) -> i32 {
-        let (status, fd) = with(|s| (s.screen.open(w, h, dpi), s.output_fd));
+        let (status, fd, layer) = with(|s| {
+            let status = s.screen.open(w, h, dpi);
+            // (the pen's lean comes in the frame the driver scans the panel in: pens.rs, base)
+            s.pens.base = s.screen.scan_turn();
+            (status, s.output_fd, s.screen.layer_turn())
+        });
         if status == 0 {
-            say(fd, &format!("ready {} {}", *w, *h));
+            // The core's screen, and how the shared screen sits under the shell's window: the
+            // window is it turned this many quarters (screen.rs, `place`).
+            say(fd, &format!("ready {} {} {}", *w, *h, layer));
         }
         status
     }

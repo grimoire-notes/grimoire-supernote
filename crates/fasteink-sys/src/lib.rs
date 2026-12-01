@@ -114,6 +114,48 @@ fn error_text(error: &fe_error) -> String {
     std::io::Error::from_raw_os_error(error.errnum).to_string()
 }
 
+/// The driver buffer's size in its own scan order (landscape on a Nomad), from the driver's own
+/// answer matched against the core's table of known layouts (`fe_probe`): what a caller needs to
+/// place its rectangle on the buffer before it opens a session there. The node is opened for the
+/// question and closed again. An unknown layout is refused, as the sessions refuse it.
+pub fn buffer_size(firmware: &str) -> Result<(i32, i32), String> {
+    // (checked before the node is opened, so a bad name opens nothing; buffer_size_on makes it again)
+    CString::new(firmware).map_err(|_| "firmware name holds a NUL".to_string())?;
+    let mut driver = fe_driver { ctx: std::ptr::null_mut(), query: None, map: None, unmap: None, update: None, close: None };
+    // SAFETY: fe_driver_open_ebc fills the struct we own, or returns a negative errno and leaves it.
+    let opened = unsafe { fe_driver_open_ebc(&mut driver) };
+    if opened != 0 {
+        return Err(format!("open the display node: {}", std::io::Error::from_raw_os_error(-opened)));
+    }
+    buffer_size_on(driver, firmware)
+}
+
+/// `buffer_size` on a driver of the caller's (a stand-in a test keeps in memory). The driver is
+/// closed at the end, whatever the answer.
+pub fn buffer_size_on(driver: fe_driver, firmware: &str) -> Result<(i32, i32), String> {
+    let answer = match CString::new(firmware) {
+        Err(_) => Err("firmware name holds a NUL".to_string()),
+        Ok(build) => {
+            let mut caps = fe_caps { width: 0, height: 0, binary_plane: -1 };
+            // SAFETY: build is NUL-terminated; fe_probe reads the driver we own and fills caps.
+            let probed = unsafe { fe_probe(&driver, fe_firmware_stamp(build.as_ptr()), &mut caps) };
+            if probed == 0 {
+                Ok((caps.width, caps.height))
+            } else if probed == -19 {
+                // (-ENODEV: the core's word for a layout it does not know)
+                Err("no known layout".to_string())
+            } else {
+                Err(format!("the driver's answer: {}", std::io::Error::from_raw_os_error(-probed)))
+            }
+        }
+    };
+    if let Some(close) = driver.close {
+        // SAFETY: the driver is ours, and is closed once, here.
+        unsafe { close(driver.ctx) };
+    }
+    answer
+}
+
 /// A rectangle of the panel this process draws to through the driver.
 pub struct Session {
     raw: *mut fe_session,

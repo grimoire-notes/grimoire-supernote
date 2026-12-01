@@ -118,6 +118,17 @@ after a turn, inversion, a sleep, the system's drawing, a large fast frame, a to
 refused update, until a whole gray picture. `grimoire.log` counts the answers ("display: settles
 so far: quiet N, part N, whole N", with the reasons and the Ink edges in force).
 
+The Supernote Nomad's display driver scans its panel sideways: the buffer is 1872x1404 under the
+upright 1404x1872 screen (`third_party/fasteink/DEVICES.md`). The platform asks the driver for its
+buffer before it opens anything, places the window on it turned a quarter (`place` and
+`SCAN_TURN` in `crates/platform/src/screen.rs`), and draws Grimoire's screen through that quarter
+and the tablet's own turn together. The shared screen is in the buffer's pixels too, and the shell
+paints its layer turned the same way (`Layer.kt`; the platform says the turn in its `ready` word).
+The Nomad's digitizer reports the pen's lean in the buffer's frame while its place comes upright,
+so the lean is turned by the same quarter (`pens.rs`). The Manta's buffer is its screen's, so
+nothing turns there. `grimoire.log` says "the driver scans the panel sideways" when it applies.
+This has not run on a Nomad yet.
+
 ## Building
 
 Needs JDK 21, the Android SDK (platform 34, build-tools 34.0.0), NDK 27.3.13750724, CMake 3.22.1,
@@ -130,7 +141,7 @@ tools/build-native.sh                   # the Rust programs, into the apps' jniL
 ./gradlew :app:assembleDebug            # app/build/outputs/apk/debug/app-debug.apk (Grimoire)
 ./gradlew :app:assembleRelease          # signed only where the Gradle property grimoireSigning names a key (app/build.gradle)
 ./gradlew :lablauncher:assembleDebug    # the Grimoire Lab icon
-./gradlew :app:testDebugUnitTest        # the display lab's refusal lists and defaults against the platform's
+./gradlew :app:testDebugUnitTest        # the display lab's refusal lists and defaults against the platform's, the layer's turn
 ./gradlew :probe:assembleDebug          # the probe app
 cargo test -p grimoire-platform         # the platform's host tests (the presenter, wire format, pen and touch)
 cargo test -p grimoire-fetch            # the curl stand-in's host tests (both argument lists, exit codes, local http and https servers)

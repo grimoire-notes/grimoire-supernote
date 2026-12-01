@@ -42,6 +42,10 @@ pub(crate) struct Pens {
     pub h: f32,
     /// the core's logical screen is the panel turned this many quarters clockwise
     pub rot: i32,
+    /// the digitizer reports the pen's lean in a frame this many quarters back from the upright
+    /// window's (screen.rs, `SCAN_TURN`: the Nomad's, whose driver scans the panel sideways), while
+    /// its place comes upright: the lean is turned by this and `rot` together
+    pub base: i32,
     /// how the tablet is held, as the shell's sensor last said (quarter turns clockwise); None
     /// until it says anything (no sensor, or not yet)
     pub turn: Option<i32>,
@@ -116,6 +120,7 @@ impl Default for Pens {
             w: 1.0,
             h: 1.0,
             rot: 0,
+            base: 0,
             turn: None,
             hids: Vec::new(),
             keys_on: false,
@@ -513,8 +518,9 @@ impl Pens {
             InType::PenDown | InType::PenMove => pressure_fit(p.pressure),
             _ => 0.0,
         };
-        // A lean turns like a step on the screen does (the core's calib_tilt).
-        (e.tilt_x, e.tilt_y) = match self.rot & 3 {
+        // A lean turns like a step on the screen does (the core's calib_tilt), from the frame the
+        // digitizer reports it in (`base`).
+        (e.tilt_x, e.tilt_y) = match (self.rot + self.base) & 3 {
             1 => (-p.tilt_y, p.tilt_x),
             2 => (-p.tilt_x, -p.tilt_y),
             3 => (p.tilt_y, -p.tilt_x),
@@ -954,6 +960,27 @@ mod tests {
         // the panel's top left is the logical top right when held that way
         let down = ev.iter().find(|e| e.type_ == InType::TouchDown).expect("the finger's down");
         assert_eq!((down.x, down.y), (2559.0, 0.0));
+        // SAFETY: closing the two descriptors this test made.
+        unsafe { libc::close(r); libc::close(w); }
+    }
+
+    #[test]
+    fn a_digitizer_scanned_sideways_turns_the_lean_and_not_the_place() {
+        // The Nomad (screen.rs, SCAN_TURN): the lean comes in the driver's landscape frame, the place
+        // upright. Held upright, a lean of (10, -5) as reported is (5, 10) on the screen, as MonoPaint
+        // turns it (tiltX = -tiltY, tiltY = the reported x); held otherwise, that and the hold's turn.
+        let (r, w) = pipe();
+        let mut p = Pens { fd: r, w: 1404.0, h: 1872.0, base: crate::screen::SCAN_TURN, ..Pens::default() };
+        assert_eq!(p.open(), 0);
+        for (rot, lean) in [(0, (5.0, 10.0)), (1, (-10.0, 5.0)), (2, (-5.0, -10.0)), (3, (10.0, -5.0))] {
+            p.rot = rot;
+            let pen = |action| Record::Pen(Pen { action, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 100.0, y: 1500.0, pressure: 0.5, tilt_x: 10.0, tilt_y: -5.0, t_ns: 1_000_000 });
+            send(w, &[pen(wire::PEN_DOWN), pen(wire::PEN_UP)]);
+            let ev = drain(&mut p);
+            assert_eq!(ev[0].type_, InType::PenDown, "rot {rot}");
+            assert_eq!((ev[0].x, ev[0].y), p.to_logical(100.0, 1500.0), "rot {rot}: the place as on any panel");
+            assert_eq!((ev[0].tilt_x, ev[0].tilt_y), lean, "rot {rot}");
+        }
         // SAFETY: closing the two descriptors this test made.
         unsafe { libc::close(r); libc::close(w); }
     }

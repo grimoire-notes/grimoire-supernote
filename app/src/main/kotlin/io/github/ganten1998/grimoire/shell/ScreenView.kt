@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.view.MotionEvent
 import android.view.View
@@ -115,18 +116,26 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
     private var fingerDown = false
     private var mapped: MappedByteBuffer? = null
     private var ink: Bitmap? = null
+    /** The shared screen onto this view: as it is, or turned where the panel is scanned sideways (Layer.kt). */
+    private val layer = Matrix()
     private val black = Paint().apply { color = Color.BLACK; isAntiAlias = false; isFilterBitmap = false }
     private val leave = Runnable { sendLeave() }
     private var leaveAt = floatArrayOf(0f, 0f)
     private var leaveEraser = false
 
-    /** Maps the shared screen (one byte a pixel, as ink: 255 black) once the core has made it. */
-    fun attach(file: File, w: Int, h: Int) {
+    /**
+     * Maps the shared screen (one byte a pixel, as ink: 255 black) once the core has made it: w x h
+     * pixels as the view has them, the panel's own, of which the view is a turn of `turn` quarters
+     * (Layer.kt).
+     */
+    fun attach(file: File, w: Int, h: Int, turn: Int = 0) {
         try {
             RandomAccessFile(file, "r").use { f ->
                 mapped = f.channel.map(FileChannel.MapMode.READ_ONLY, 0, w.toLong() * h)
             }
-            ink = Bitmap.createBitmap(w, h, Bitmap.Config.ALPHA_8)
+            val (bw, bh) = Layer.size(turn, w, h)
+            ink = Bitmap.createBitmap(bw, bh, Bitmap.Config.ALPHA_8)
+            layer.setValues(Layer.matrix(turn, w, h))
         } catch (t: Throwable) {
             android.util.Log.w(Core.TAG, "the shared screen could not be mapped: ${t.message}")
             mapped = null; ink = null
@@ -141,7 +150,7 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
         val b = ink ?: return
         m.rewind()
         b.copyPixelsFromBuffer(m)
-        canvas.drawBitmap(b, 0f, 0f, black)
+        canvas.drawBitmap(b, layer, black)
     }
 
     // ---- input ----------------------------------------------------------------------------

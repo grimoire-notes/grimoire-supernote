@@ -337,8 +337,9 @@ class ShellActivity : Activity(), Core.Listener {
 
     // ---- the core's words -------------------------------------------------------------------
 
-    override fun onReady(w: Int, h: Int) {
-        screen.attach(screenFile, w, h)
+    override fun onReady(w: Int, h: Int, layerTurn: Int) {
+        if (layerTurn != 0) Log.i(Core.TAG, "shell: the shared screen is the panel's, turned $layerTurn quarter(s) under the view")
+        screen.attach(screenFile, w, h, layerTurn)
         // A program just started knows nothing of how the tablet is held: the next reading tells it.
         turn = -1
         watchTurn(true)

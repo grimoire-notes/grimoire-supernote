@@ -30,8 +30,11 @@ import java.util.concurrent.TimeUnit
  */
 class Core(private val context: Context, private val listener: Listener) {
     interface Listener {
-        /** The core opened its display: w x h pixels. */
-        fun onReady(w: Int, h: Int)
+        /**
+         * The core opened its display: w x h pixels, the view's size. The shared screen is the panel's
+         * pixels: the view is it turned `turn` quarters clockwise (Layer.kt; 0 from a platform that says none).
+         */
+        fun onReady(w: Int, h: Int, turn: Int)
         /** Without the driver: this rect of the shared screen changed and the shell must draw it. */
         fun onDamage(r: Rect)
         /** The whole panel should be refreshed. */
@@ -203,7 +206,11 @@ class Core(private val context: Context, private val listener: Listener) {
                     when (parts[0]) {
                         // (at most every 2 s, judged by the end thread: nothing for the main thread)
                         "beat" -> beat(r)
-                        "ready" -> { val w = parts[1].toInt(); val h = parts[2].toInt(); main.post { listener.onReady(w, h) } }
+                        "ready" -> {
+                            val w = parts[1].toInt(); val h = parts[2].toInt()
+                            val turn = parts.getOrNull(3)?.toIntOrNull() ?: 0
+                            main.post { listener.onReady(w, h, turn) }
+                        }
                         "damage" -> {
                             val rect = Rect(parts[1].toInt(), parts[2].toInt(), parts[1].toInt() + parts[3].toInt(),
                                 parts[2].toInt() + parts[4].toInt())
