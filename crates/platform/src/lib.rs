@@ -29,6 +29,7 @@ mod flash;
 mod pens;
 mod penstats;
 mod screen;
+mod trace;
 
 use grimoire::platform::Platform;
 use grimoire::prelude::*;
@@ -675,7 +676,7 @@ impl Platform for Tablet {
         with(|s| s.pens.hid_list(out))
     }
     fn input_set_orientation(&self, quarter_turns: i32) {
-        with(|s| s.pens.rot = quarter_turns & 3);
+        with(|s| s.pens.set_rotation(quarter_turns));
     }
     fn input_logical_to_panel(&self, lx: f32, ly: f32, px: &mut f32, py: &mut f32) {
         (*px, *py) = with(|s| s.pens.to_panel(lx, ly));
@@ -698,7 +699,9 @@ impl Platform for Tablet {
     fn input_touch_context(&self, v: TgView) {
         with(|s| s.pens.set_view(v));
     }
-    fn input_touch_trace(&self, _path: Option<&str>) {}
+    fn input_touch_trace(&self, path: Option<&str>) {
+        with(|s| s.pens.trace_to(path));
+    }
     fn input_raw_pen(&self, _out: &mut LiveRawMap) -> bool {
         false
     }

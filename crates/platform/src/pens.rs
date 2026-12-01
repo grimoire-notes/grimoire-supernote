@@ -10,6 +10,7 @@
 
 use crate::flash::PenNow;
 use crate::penstats::PenStats;
+use crate::trace::{self, Trace};
 use crate::wire::{self, Record};
 use grimoire::hidkeys::{hidkeys_event, hidkeys_mods, hidkeys_name, hidkeys_pointer_mods, hidkeys_set_mods_held, HidKeys, HidKind, HidPress};
 use grimoire::prelude::*;
@@ -22,6 +23,52 @@ const TURNS_TOLD: u32 = 8;
 /// reported it and as the core is given it (`base` and `rot`): a lean toward a named edge says
 /// whether the turn is right. The pen's stats say only how far it leans, which a wrong turn keeps.
 const LEANS_TOLD: u32 = 40;
+/// The first touches after a start whose summary goes into the log (`TouchSummary`): how many contacts,
+/// how large the largest was, and what became of it. A palm's size against a fingertip's is what
+/// port issue #2 needs, from the testers' tablets too, which keep no touch trace (trace.rs).
+const TOUCHES_TOLD: u32 = 40;
+
+/// One touch, from its first contact to its last lift or the system's cancel, for the log
+/// (`TOUCHES_TOLD`).
+#[derive(Clone, Copy, Debug, Default)]
+struct TouchSummary {
+    /// the recognizer's clock at its first frame (ms)
+    began: u32,
+    /// the most contacts down at once
+    most: usize,
+    /// the largest contact size seen, in the recognizer's units (the panel's 0..255)
+    major: i32,
+    /// the pen was near (or on the glass) at some frame
+    pen: bool,
+    /// what the two-finger session it became did: 0 nothing moved, 1 zoom, 2 pan, 3 swipe
+    moved: i32,
+    /// the recognizer's last decision in it
+    outcome: TgOutcome,
+}
+
+/// The log's line for touch number `n`, ended at `k_ms` (by the system's cancel when `cancelled`).
+fn touch_line(n: u32, t: &TouchSummary, k_ms: u32, cancelled: bool) -> String {
+    let moved = match t.moved {
+        1 => "zoomed",
+        2 => "panned",
+        3 => "swiped",
+        _ => "moved nothing",
+    };
+    let outcome = match t.outcome {
+        TgOutcome::None => String::new(),
+        TgOutcome::Fired(id) => format!(", fired {}", touchgest_gesture_name(id)),
+        TgOutcome::Rejected(r) => format!(", refused ({})", touchgest_reject_name(r)),
+    };
+    format!(
+        "touch: #{n}, {} contact{} at most, the largest {} (the panel's 0..255), {} ms, the pen {}, {moved}{outcome}{}",
+        t.most,
+        if t.most == 1 { "" } else { "s at once" },
+        t.major,
+        k_ms.wrapping_sub(t.began),
+        if t.pen { "near" } else { "away" },
+        if cancelled { ", ended by the system's cancel" } else { "" }
+    )
+}
 
 /// A keyboard or controller the shell announced: what the core's own devices keep of one
 /// (input_evdev.rs), with the system's id for it in place of a device node.
@@ -113,6 +160,11 @@ pub(crate) struct Pens {
     turns_told: u32,
     /// how many of the tip's downs had their lean written down (`LEANS_TOLD`)
     leans_told: u32,
+    /// the touch going on now, and how many were written down (`TOUCHES_TOLD`)
+    touch_now: Option<TouchSummary>,
+    touches_told: u32,
+    /// the owner's touch trace, when the core asked for one (trace.rs)
+    trace: Trace,
     pub sample_hook: Option<fn(&mut InEvent)>,
     pub batch_hook: Option<fn()>,
 }
@@ -161,6 +213,9 @@ impl Default for Pens {
             strip_at: 0,
             turns_told: 0,
             leans_told: 0,
+            touch_now: None,
+            touches_told: 0,
+            trace: Trace::default(),
             sample_hook: None,
             batch_hook: None,
         }
@@ -260,6 +315,25 @@ impl Pens {
     /// What the screen in front allows a touch (the core pushes it as it changes).
     pub(crate) fn set_view(&mut self, v: TgView) {
         touchgest_set_view(&mut self.tg, v);
+    }
+
+    /// The core asks for its touch trace at `path`, or for none (trace.rs).
+    pub(crate) fn trace_to(&mut self, path: Option<&str>) {
+        let screen = self.trace_screen();
+        self.trace.open(path, now_ms(), screen);
+    }
+
+    /// The core's screen turned: the trace says so before its next frame.
+    pub(crate) fn set_rotation(&mut self, quarter_turns: i32) {
+        self.rot = quarter_turns & 3;
+        let screen = self.trace_screen();
+        self.trace.header(screen);
+    }
+
+    fn trace_screen(&self) -> trace::Screen {
+        let (w, h) = (self.w.round() as i32, self.h.round() as i32);
+        let (w, h) = if self.rot & 1 != 0 { (h, w) } else { (w, h) };
+        (self.rot, w, h, self.dpi)
     }
 
     /// The recognizer's events, in its order, read now.
@@ -475,6 +549,21 @@ impl Pens {
             touchgest_cancel(&mut self.tg, k_ms, &mut out);
             self.push_out(&out);
         }
+        // (the trace's order of the core's devices: one word a sample)
+        let what = if near && !self.tpen.prox {
+            Some("prox")
+        } else if touching && !self.tpen.touching {
+            Some("down")
+        } else if !touching && self.tpen.touching {
+            Some("up")
+        } else if !near && self.tpen.prox {
+            Some("leave")
+        } else {
+            None
+        };
+        if let Some(what) = what.filter(|_| !self.away) {
+            self.trace.pen(k_ms, what);
+        }
         self.tpen.prox = near;
         self.tpen.touching = touching;
         let (lx, ly) = self.to_logical(p.x, p.y);
@@ -583,8 +672,12 @@ impl Pens {
             // whatever was going on ends without a lift in its place, and nothing is down.
             touchgest_cancel(&mut self.tg, k_ms, &mut out);
             self.push_out(&out);
-            touchgest_frame(&mut self.tg, &TgFrame { k_ms, ..TgFrame::default() }, &TgPen::default(), &mut out);
+            self.touch_seen(None, &out, k_ms);
+            let empty = TgFrame { k_ms, ..TgFrame::default() };
+            touchgest_frame(&mut self.tg, &empty, &TgPen::default(), &mut out);
             self.push_out(&out);
+            self.touch_seen(Some(&empty), &out, k_ms);
+            self.touch_ended(k_ms, true);
             return;
         }
         let mut frame = TgFrame { k_ms, ..TgFrame::default() };
@@ -607,6 +700,50 @@ impl Pens {
         }
         touchgest_frame(&mut self.tg, &frame, &self.tpen, &mut out);
         self.push_out(&out);
+        self.touch_seen(Some(&frame), &out, k_ms);
+        if t.action == wire::TOUCH_UP {
+            self.touch_ended(k_ms, false);
+        }
+    }
+
+    /// A frame the recognizer was given (None: only its cancel) and what it answered, into the
+    /// trace and the touch going on (`TouchSummary`).
+    fn touch_seen(&mut self, frame: Option<&TgFrame>, out: &TgOut, k_ms: u32) {
+        if !self.away {
+            if let Some(f) = frame {
+                self.trace.frame(f, k_ms);
+            }
+            self.trace.outcome(k_ms, out.outcome);
+        }
+        let pen = self.tpen.prox || self.tpen.touching;
+        let t = self.touch_now.get_or_insert(TouchSummary { began: k_ms, ..TouchSummary::default() });
+        if let Some(f) = frame {
+            t.most = t.most.max(f.n);
+            for c in f.c[..f.n.min(TG_MAX)].iter().chain(&f.ended[..f.ended_n.min(TG_MAX)]) {
+                t.major = t.major.max(c.major);
+            }
+        }
+        t.pen |= pen;
+        for e in &out.ev[..out.n] {
+            if e.type_ == InType::PinchMove && e.value > 0 {
+                t.moved = e.value;
+            }
+        }
+        if out.outcome != TgOutcome::None {
+            t.outcome = out.outcome;
+        }
+    }
+
+    /// The last contact lifted, or the system took them all away: the log's line for the first
+    /// TOUCHES_TOLD, and what the trace holds goes to its file.
+    fn touch_ended(&mut self, k_ms: u32, cancelled: bool) {
+        if let Some(t) = self.touch_now.take() {
+            if self.touches_told < TOUCHES_TOLD && (t.most > 0 || t.major > 0) {
+                self.touches_told += 1;
+                grimoire::util::qlog_str(&touch_line(self.touches_told, &t, k_ms, cancelled));
+            }
+        }
+        self.trace.flush(k_ms);
     }
 
     fn take(&mut self, record: Record) {
@@ -1088,6 +1225,60 @@ mod tests {
         assert!(!types[7..].contains(&InType::TouchDown), "{types:?}");
         // SAFETY: closing the two descriptors this test made.
         unsafe { libc::close(r); libc::close(w); }
+    }
+
+    #[test]
+    fn a_touch_goes_into_the_trace_in_the_cores_lines_and_its_summary_into_the_log() {
+        let dir = std::env::temp_dir().join(format!("grimoire-pens-trace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("touch-trace.txt").to_string_lossy().into_owned();
+        let (r, w) = pipe();
+        let mut p = Pens { fd: r, w: 1920.0, h: 2560.0, dpi: 300.0, ..Pens::default() };
+        assert_eq!(p.open(), 0);
+        p.trace_to(Some(&path));
+        // a fingertip and a palm-sized contact beside it (the system's sizes, about 12.5 to the
+        // panel's unit), moving together, then lifting
+        let f = |id, x: f32, major| Finger { id, x, y: 1500.0, major, pressure: 0.5 };
+        let touch = |action, index, fingers: Vec<Finger>| Record::Touch(Touch { action, index, t_ns: 5_000_000, fingers });
+        send(w, &[
+            touch(wire::TOUCH_DOWN, 0, vec![f(0, 700.0, 60.0)]),
+            touch(wire::TOUCH_MORE, 1, vec![f(0, 700.0, 60.0), f(1, 1000.0, 2510.0)]),
+            touch(wire::TOUCH_MOVE, 0, vec![f(0, 700.0, 60.0), f(1, 1010.0, 2510.0)]),
+            touch(wire::TOUCH_UP, 0, vec![f(0, 700.0, 60.0), f(1, 1010.0, 2510.0)]),
+        ]);
+        drain(&mut p);
+        // turned: a header again, with the logical screen's sides swapped
+        p.set_rotation(1);
+        p.trace_to(None);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<TgTraceLine> = text.lines().map(|l| touchgest_trace_parse_line(l).unwrap_or_else(|e| panic!("{l:?}: {e:?}"))).collect();
+        assert!(matches!(lines[0], TgTraceLine::Header { rotation: 0, width: 1920, height: 2560, dpi: 300 }), "{text}");
+        assert!(matches!(lines.last(), Some(TgTraceLine::Header { rotation: 1, width: 2560, height: 1920, .. })), "{text}");
+        let majors: Vec<i32> = lines.iter().filter_map(|l| match l {
+            TgTraceLine::Frame(f) => Some(f.c[..f.n].iter().map(|c| c.major).max().unwrap_or(0)),
+            _ => None,
+        }).collect();
+        assert_eq!(majors, [5, 200, 200, 0], "{text}");
+        assert_eq!(p.touches_told, 1);
+        assert!(p.touch_now.is_none());
+        // SAFETY: closing the two descriptors this test made.
+        unsafe { libc::close(r); libc::close(w); }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_touchs_line_says_its_contacts_size_time_pen_and_end() {
+        let t = TouchSummary { began: 100, most: 2, major: 200, pen: false, moved: 2, outcome: TgOutcome::Rejected(TgReject::Hand) };
+        assert_eq!(
+            touch_line(3, &t, 450, false),
+            "touch: #3, 2 contacts at once at most, the largest 200 (the panel's 0..255), 350 ms, the pen away, panned, refused (hand)"
+        );
+        let t = TouchSummary { began: 0, most: 1, major: 5, pen: true, ..TouchSummary::default() };
+        assert_eq!(
+            touch_line(1, &t, 80, true),
+            "touch: #1, 1 contact at most, the largest 5 (the panel's 0..255), 80 ms, the pen near, moved nothing, ended by the system's cancel"
+        );
     }
 
     #[test]
