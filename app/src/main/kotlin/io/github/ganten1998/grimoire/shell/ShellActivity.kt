@@ -64,6 +64,9 @@ class ShellActivity : Activity(), Core.Listener {
             val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
             val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
             if (core.running) { wire.battery(if (level < 0 || scale <= 0) -1 else level * 100 / scale, charging); core.send(wire) }
+            // Plugged in, a computer may be reading the notebooks' folder over USB with the app in
+            // front: the log's copies there follow the log meanwhile (Core.plugged).
+            core.plugged(intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0)
         }
     }
 
@@ -116,7 +119,7 @@ class ShellActivity : Activity(), Core.Listener {
 
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
-        core = Core(this, this)
+        core = Core(this, this, root)
         screen = ScreenView(this, { if (core.running) core.send(it) else it.clear() }) {
             // The system's toolbar is on its way: what shows under it is this layer.
             Log.i(Core.TAG, "shell: two fingers from the top (the system's gesture)")
@@ -158,10 +161,16 @@ class ShellActivity : Activity(), Core.Listener {
     }
     private var lostFocus = false
 
-    /** The moments around a sleep and a wake, into the program's log: the first hundred, they are rare. */
-    private fun lifeNote(line: String) {
-        if (core.running && lifeNotes++ < 100) core.note(line)
+    /**
+     * The moments around a sleep and a wake, into the program's log: every pause and resume (two a
+     * sleep, and a report needs each), the others the first LIFE_NOTES of each run, they are rare.
+     * (Through 2.3.1+nomadtest.1 all of them counted, for the activity's life: an activity that
+     * stayed up for a day and its sleeps used them up, and its later sleeps went unsaid.)
+     */
+    private fun lifeNote(line: String, always: Boolean = false) {
+        if (core.running && (always || lifeNotes++ < LIFE_NOTES)) core.note(line)
     }
+    /** The counted life notes of this run (start() counts afresh). */
     private var lifeNotes = 0
 
     /**
@@ -182,6 +191,7 @@ class ShellActivity : Activity(), Core.Listener {
         super.onResume()
         // The core is judged by its heartbeat while the app is in front, from a fresh wait.
         core.judging = true
+        core.resumed()
         if (!Environment.isExternalStorageManager()) { askForFiles(); return }
         if (!started && !notes.getBoolean(NOTE_ERASER, false)) { eraserNote(); return }
         clearNotice()
@@ -193,7 +203,7 @@ class ShellActivity : Activity(), Core.Listener {
             // The display lab's settings first (the Lab screen may have changed them meanwhile):
             // in force for the core's redraw at the resume, with no restart.
             val lab = Lab.load(this)
-            lifeNote("shell: resume (window focus ${hasWindowFocus()}), display lab ${Lab.envText(lab)}")
+            lifeNote("shell: resume (window focus ${hasWindowFocus()}), display lab ${Lab.envText(lab)}", always = true)
             wire.lab(lab)
             // (the radios as last heard, in case the core missed a change while away)
             wire.radios(wifiOn, bluetoothOn)
@@ -294,11 +304,12 @@ class ShellActivity : Activity(), Core.Listener {
         // of this moment. (What the core draws once it is told of the sleep is the picture its own
         // devices sleep on, and its platform keeps that out of the shared screen.)
         syncLayer()
-        lifeNote("shell: pause")
+        lifeNote("shell: pause", always = true)
         if (core.running) { wire.life(Wire.LIFE_PAUSE); core.send(wire) }
         // A sleep, Home or another app: the moment USB or the tablet's own file manager may look at
-        // the notebooks' folder, so its copy of the log is brought up to date.
-        core.publish(root)
+        // the notebooks' folder, so its copy of the log is brought up to date, now and again once the
+        // core has answered the pause.
+        core.paused()
         super.onPause()
     }
 
@@ -329,13 +340,15 @@ class ShellActivity : Activity(), Core.Listener {
         Log.i(Core.TAG, "view ${w}x$h at (${at[0]},${at[1]}) of a ${real.x}x${real.y} screen, ${metrics.densityDpi} dpi")
         started = core.start(at[0], at[1], w, h, metrics.densityDpi, root, screenFile)
         if (!started) { say("Grimoire's program could not be started.", "Try again") ; return }
+        lifeNotes = 0
         // (what a report from a tablet needs first, in the log the notebooks' folder gets a copy of;
         // nothing that names the one tablet)
         core.note("shell: ${Build.MANUFACTURER} '${Build.MODEL}' board ${Build.BOARD}, firmware ${Build.DISPLAY}, " +
             "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}); screen ${real.x}x${real.y} at " +
             "${metrics.densityDpi} dpi; view ${w}x$h at (${at[0]},${at[1]}); app ${packageManager.getPackageInfo(packageName, 0).versionName}")
         // (the run before this one, as its log was when it ended or the app was killed under it)
-        core.publish(root)
+        core.publish()
+        // (sticky: what it says now comes at once, the plug among it)
         try { registerReceiver(battery, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) } catch (_: Throwable) { }
         watchRadios()
     }
@@ -439,7 +452,7 @@ class ShellActivity : Activity(), Core.Listener {
     override fun onExit(status: Int) {
         started = false
         // (a crash's last lines too, where the notice's "see grimoire.log" can be followed)
-        core.publish(root)
+        core.publish()
         if (status == 0) { finish(); return }
         val tail = try { core.logFile.readLines().takeLast(12).joinToString("\n") } catch (_: Throwable) { "" }
         say("Grimoire stopped (status $status).\n\n$tail", "Start again")
@@ -504,6 +517,8 @@ class ShellActivity : Activity(), Core.Listener {
 
     private companion object {
         const val NOTE_ERASER = "eraser-end-1"
+        /** The life notes of a run other than its pauses and resumes (lifeNote). */
+        const val LIFE_NOTES = 100
         /** A quarter turn counts within this many degrees of its middle. */
         const val TURN_WITHIN = 30
         /** The core's key number for a controller's left analog trigger; the right one is the next (hidkeys.rs). */

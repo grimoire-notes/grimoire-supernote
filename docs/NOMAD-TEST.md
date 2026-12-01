@@ -45,6 +45,10 @@ Use a finger for menus until step 3 is done. Note what you see at each step.
 ## What to send back
 
 - The files `grimoire.log` and `grimoire.log.1` from `Document/Grimoire` (copy them over USB).
+  Before you copy them, press Home, or put the tablet to sleep and wake it. These two files are
+  copies of the app's log: test builds up to 2.3.1+nomadtest.1 bring them up to date only when
+  Grimoire starts, ends or leaves the screen, so with Grimoire in front they miss what it did
+  since. Later builds also keep them current while the tablet is plugged in.
   They are the app's own notes on what it did: how it drove the screen, how the pen leaned, and how
   large the first touches were.
   They may name notebooks you made. They hold nothing that identifies your tablet.
@@ -53,7 +57,9 @@ Use a finger for menus until step 3 is done. Note what you see at each step.
 
 ## If something goes wrong
 
-- If the screen stays blank or garbled for more than 20 seconds, restart the tablet, then send the
-  log files anyway: they are written as the app goes.
+- If the screen stays blank or garbled for more than 20 seconds, restart the tablet. Then open
+  Grimoire once, press Home, and copy the log files before starting Grimoire again: the run that
+  went wrong is in `grimoire.log.1`. Each start of Grimoire sets the last run's log aside under that
+  name, so a second start would replace it.
 - To remove the test build, uninstall Grimoire in the tablet's app settings. Your notebooks in
   `Document/Grimoire` are kept until you delete that folder.
