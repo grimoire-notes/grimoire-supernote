@@ -18,6 +18,7 @@
 use grimoire::prelude::*;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
 
 const DPI: f32 = 300.0;
@@ -299,9 +300,10 @@ fn name_ok(name: &str) -> bool {
     matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(n)), None) if n == std::ffi::OsStr::new(name))
 }
 
-/// The file every pack folder holds, written before anything else goes in. A run replaces <out>/<name>/ and the
-/// <out>/<name>.zip beside it only when that folder holds it: the tool never removes or overwrites what it did not
-/// make. It is not in the zip.
+/// The file every pack folder holds, written into the folder as soon as the run has made it. A run replaces
+/// <out>/<name>/ and the <out>/<name>.zip beside it only when that folder holds this file, and then removes both
+/// whole: a file added inside the folder since goes too, and so does whatever is at <name>.zip. Without it, nothing
+/// of that name is removed or written over. It is not in the zip.
 const MARKER: &str = ".made-by-paper-pack";
 const MARKER_TEXT: &str = "This folder was made by tools/paper-pack.sh (grimoire-supernote). A later run of the\n\
                            same name replaces it, with its zip, only while this file is in it.\n";
@@ -329,14 +331,51 @@ fn earlier_pack(top: &Path, zip: &Path) -> Result<bool, String> {
     Ok(marked)
 }
 
-/// Removes an earlier pack's folder and zip (earlier_pack said Ok(true)): the zip as a name (a link goes, not what
-/// it points at), and none is fine.
-fn remove_pack(top: &Path, zip: &Path) -> std::io::Result<()> {
-    fs::remove_dir_all(top)?;
-    match fs::remove_file(zip) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        r => r,
+/// "<path>: <error>", or for a name taken while the run drew its pages, that it is left alone.
+fn at(p: &Path, e: std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::AlreadyExists {
+        format!("{} appeared during the run, so it is left alone", p.display())
+    } else {
+        format!("{}: {e}", p.display())
     }
+}
+
+/// Removes an earlier pack (earlier_pack said Ok(true)): the zip first (as a name: a link goes, not what it points
+/// at; none is fine), then what the folder holds, the marker last, then the folder, so a removal that stops midway
+/// leaves the folder marked for the next run. An error names the path that failed.
+fn remove_pack(top: &Path, zip: &Path) -> Result<(), String> {
+    match fs::remove_file(zip) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        r => r.map_err(|e| at(zip, e))?,
+    }
+    let entries: Vec<fs::DirEntry> = fs::read_dir(top).and_then(|d| d.collect()).map_err(|e| at(top, e))?;
+    for entry in entries.iter().filter(|e| e.file_name() != MARKER) {
+        let p = entry.path();
+        // (file_type does not follow a link: a link inside goes, not what it points at)
+        let dir = entry.file_type().map_err(|e| at(&p, e))?.is_dir();
+        if dir { fs::remove_dir_all(&p) } else { fs::remove_file(&p) }.map_err(|e| at(&p, e))?;
+    }
+    let marker = top.join(MARKER);
+    fs::remove_file(&marker).map_err(|e| at(&marker, e))?;
+    fs::remove_dir(top).map_err(|e| at(top, e))
+}
+
+/// Just before the pack is written: makes its folder, with the marker in it, and takes the zip's name, each only
+/// while it is free (create_dir, create_new), so nothing of either name that appeared while the pages were drawn is
+/// marked or written over. When the zip's name is taken, the folder just made goes again.
+fn start_pack(top: &Path, zip: &Path) -> Result<fs::File, String> {
+    if let Some(out) = top.parent() {
+        fs::create_dir_all(out).map_err(|e| at(out, e))?;
+    }
+    fs::create_dir(top).map_err(|e| at(top, e))?;
+    let marker = top.join(MARKER);
+    fs::write(&marker, MARKER_TEXT).map_err(|e| at(&marker, e))?;
+    fs::OpenOptions::new().write(true).create_new(true).open(zip).map_err(|e| {
+        // (the folder is this run's, with only the marker in it)
+        let _ = fs::remove_file(&marker);
+        let _ = fs::remove_dir(top);
+        at(zip, e)
+    })
 }
 
 fn main() {
@@ -356,7 +395,7 @@ fn main() {
     let top = out.join(name);
     let zpath = out.join(format!("{name}.zip"));
     match earlier_pack(&top, &zpath) {
-        Ok(true) => remove_pack(&top, &zpath).unwrap_or_else(|e| die(&format!("{}: {e}", top.display()))),
+        Ok(true) => remove_pack(&top, &zpath).unwrap_or_else(|e| die(&e)),
         Ok(false) => {}
         Err(e) => die(&e),
     }
@@ -400,8 +439,8 @@ fn main() {
     let readme = README.replace("@PAPERS@", list.trim_end()).replace("@NAME@", name);
     entries.push(("README.txt".to_string(), readme.into_bytes(), true));
 
-    // The marker first: a run that stops midway leaves a folder the next run may still replace.
-    write(&top.join(MARKER), MARKER_TEXT.as_bytes());
+    // The folder and its marker first: a run that stops midway leaves a folder the next run may still replace.
+    let mut zfile = start_pack(&top, &zpath).unwrap_or_else(|e| die(&e));
     let mut zbuf = Buf::default();
     {
         let mut z = zip_begin(&mut zbuf);
@@ -415,7 +454,7 @@ fn main() {
             die("zip: not written");
         }
     }
-    write(&zpath, &zbuf.data);
+    zfile.write_all(&zbuf.data).unwrap_or_else(|e| die(&at(&zpath, e)));
     println!("{} files in {}", entries.len(), top.display());
     println!("{} ({} bytes)", zpath.display(), zbuf.data.len());
 }
@@ -475,6 +514,73 @@ mod tests {
         assert_eq!(earlier_pack(&top, &zip), Ok(true));
         remove_pack(&top, &zip).unwrap();
         assert!(!top.exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A marked pack folder p with a file in Manta, and its zip.
+    fn pack_at(d: &Path) -> (PathBuf, PathBuf) {
+        let (top, zip) = (d.join("p"), d.join("p.zip"));
+        fs::create_dir_all(top.join("Manta")).unwrap();
+        fs::write(top.join(MARKER), MARKER_TEXT).unwrap();
+        fs::write(top.join("Manta/01 Narrow rule.png"), b"png").unwrap();
+        (top, zip)
+    }
+
+    #[test]
+    fn a_zip_that_cannot_go_keeps_the_folder() {
+        let d = scratch("stuck-zip");
+        let (top, zip) = pack_at(&d);
+        // (a folder of the zip's name: no file removal takes it, on any system)
+        fs::create_dir_all(zip.join("x")).unwrap();
+        let e = remove_pack(&top, &zip).unwrap_err();
+        assert!(e.starts_with(&zip.display().to_string()), "{e}");
+        assert!(top.join(MARKER).is_file() && top.join("Manta/01 Narrow rule.png").is_file());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_removal_that_stops_keeps_the_marker() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("stuck-removal");
+        let (top, zip) = pack_at(&d);
+        let manta = top.join("Manta");
+        fs::set_permissions(&manta, fs::Permissions::from_mode(0o555)).unwrap();
+        // (a user the folder's mode does not stop, root, can remove it: nothing to test then)
+        let locked = fs::write(manta.join("probe"), b"").is_err();
+        if locked {
+            let e = remove_pack(&top, &zip).unwrap_err();
+            assert!(e.starts_with(&manta.display().to_string()), "{e}");
+            assert!(top.join(MARKER).is_file());
+            assert_eq!(earlier_pack(&top, &zip), Ok(true));
+        }
+        fs::set_permissions(&manta, fs::Permissions::from_mode(0o755)).unwrap();
+        remove_pack(&top, &zip).unwrap();
+        assert!(!top.exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_name_that_appears_during_the_run_is_left_alone() {
+        let d = scratch("appeared");
+        let (top, zip) = (d.join("p"), d.join("p.zip"));
+        // A folder of the pack's name: not marked, its file kept.
+        fs::create_dir_all(&top).unwrap();
+        fs::write(top.join("README.txt"), b"mine").unwrap();
+        let e = start_pack(&top, &zip).unwrap_err();
+        assert!(e.contains("appeared during the run"), "{e}");
+        assert!(!top.join(MARKER).exists() && !zip.exists());
+        assert_eq!(fs::read(top.join("README.txt")).unwrap(), b"mine");
+        fs::remove_dir_all(&top).unwrap();
+        // A zip of the pack's name: kept, and the folder made for the pack goes again.
+        fs::write(&zip, b"someone's zip").unwrap();
+        let e = start_pack(&top, &zip).unwrap_err();
+        assert!(e.starts_with(&zip.display().to_string()), "{e}");
+        assert!(!top.exists());
+        assert_eq!(fs::read(&zip).unwrap(), b"someone's zip");
+        fs::remove_file(&zip).unwrap();
+        // Both free: the folder, its marker and an empty zip.
+        drop(start_pack(&top, &zip).unwrap());
+        assert!(top.join(MARKER).is_file() && fs::read(&zip).unwrap().is_empty());
         fs::remove_dir_all(&d).unwrap();
     }
 
