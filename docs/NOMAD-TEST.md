@@ -48,7 +48,7 @@ Use a finger for menus until step 3 is done. Note what you see at each step.
   Before you copy them, press Home, or put the tablet to sleep and wake it. These two files are
   copies of the app's log: test builds up to 2.3.1+nomadtest.1 bring them up to date only when
   Grimoire starts, ends or leaves the screen, so with Grimoire in front they miss what it did
-  since. Later builds also keep them current while the tablet is plugged in.
+  since. Later builds also keep them current while the tablet is connected to a computer.
   They are the app's own notes on what it did: how it drove the screen, how the pen leaned, and how
   large the first touches were.
   They may name notebooks you made. They hold nothing that identifies your tablet.

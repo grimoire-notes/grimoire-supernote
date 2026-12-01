@@ -64,9 +64,18 @@ class ShellActivity : Activity(), Core.Listener {
             val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
             val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
             if (core.running) { wire.battery(if (level < 0 || scale <= 0) -1 else level * 100 / scale, charging); core.send(wire) }
-            // Plugged in, a computer may be reading the notebooks' folder over USB with the app in
-            // front: the log's copies there follow the log meanwhile (Core.plugged).
-            core.plugged(intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0)
+        }
+    }
+
+    /**
+     * The system's USB state: a computer has connected and configured the tablet ("connected" and
+     * "configured"), so it can read the notebooks' folder (MTP, adb), and the log's copies there follow
+     * the log meanwhile (Core.host). Not the battery's EXTRA_PLUGGED: a wall charger is plugged in too,
+     * and a computer can come there as AC as well as USB.
+     */
+    private val usb = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            core.host(intent.getBooleanExtra("connected", false) && intent.getBooleanExtra("configured", false))
         }
     }
 
@@ -191,7 +200,6 @@ class ShellActivity : Activity(), Core.Listener {
         super.onResume()
         // The core is judged by its heartbeat while the app is in front, from a fresh wait.
         core.judging = true
-        core.resumed()
         if (!Environment.isExternalStorageManager()) { askForFiles(); return }
         if (!started && !notes.getBoolean(NOTE_ERASER, false)) { eraserNote(); return }
         clearNotice()
@@ -307,8 +315,8 @@ class ShellActivity : Activity(), Core.Listener {
         lifeNote("shell: pause", always = true)
         if (core.running) { wire.life(Wire.LIFE_PAUSE); core.send(wire) }
         // A sleep, Home or another app: the moment USB or the tablet's own file manager may look at
-        // the notebooks' folder, so its copy of the log is brought up to date, now and again once the
-        // core has answered the pause.
+        // the notebooks' folder, so its copy of the log is brought up to date, now and again 500 ms
+        // later, which usually has the core's answer to the pause.
         core.paused()
         super.onPause()
     }
@@ -318,6 +326,7 @@ class ShellActivity : Activity(), Core.Listener {
         watchSystemBars(false)
         if (watching) (getSystemService(Context.INPUT_SERVICE) as? InputManager)?.unregisterInputDeviceListener(deviceListener)
         try { unregisterReceiver(battery) } catch (_: Throwable) { }
+        try { unregisterReceiver(usb) } catch (_: Throwable) { }
         try { unregisterReceiver(radios) } catch (_: Throwable) { }
         core.stop(wire)
         screen.detach()
@@ -348,8 +357,10 @@ class ShellActivity : Activity(), Core.Listener {
             "${metrics.densityDpi} dpi; view ${w}x$h at (${at[0]},${at[1]}); app ${packageManager.getPackageInfo(packageName, 0).versionName}")
         // (the run before this one, as its log was when it ended or the app was killed under it)
         core.publish()
-        // (sticky: what it says now comes at once, the plug among it)
+        // (sticky: what it says now comes at once)
         try { registerReceiver(battery, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) } catch (_: Throwable) { }
+        // (sticky too: a computer connected before the start is heard at once)
+        try { registerReceiver(usb, IntentFilter(USB_STATE)) } catch (_: Throwable) { }
         watchRadios()
     }
 
@@ -525,6 +536,11 @@ class ShellActivity : Activity(), Core.Listener {
         const val TRIGGER_LEFT = 0x2fe
         /** The system launcher's word that its side bar or status bar shows (extra "show", a boolean). */
         const val SYSTEM_BARS = "com.ratta.supernote.launcher.slidebarstatusbarstate"
+        /**
+         * The system's sticky USB state (UsbManager.ACTION_USB_STATE, not in the public SDK), with the
+         * booleans "connected" and "configured". A protected broadcast: only the system sends it.
+         */
+        const val USB_STATE = "android.hardware.usb.action.USB_STATE"
     }
 
     // ---- keyboards and controllers ------------------------------------------------------------------

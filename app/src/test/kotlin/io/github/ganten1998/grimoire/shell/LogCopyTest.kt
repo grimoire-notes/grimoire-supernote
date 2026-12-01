@@ -1,6 +1,7 @@
 package io.github.ganten1998.grimoire.shell
 
 import java.io.File
+import java.nio.file.Files
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
@@ -17,7 +18,7 @@ import org.junit.rules.TemporaryFolder
 
 /**
  * The log's copies in the notebooks' folder (LogCopy.kt) through a sleep, a wake and a computer
- * plugged in, replayed with the timings seen on a Manta: the core's answer to the pause reached the
+ * connected, replayed with the timings seen on a Manta: the core's answer to the pause reached the
  * log 22 ms after the shell's own note; the tablet slept 5 s after the pause and woke 17 minutes
  * later; the core went on logging for minutes after the wake; the cable came 151 s after the wake,
  * and the copy was read over USB 24 s later and twice more over the next four minutes, with Grimoire
@@ -84,7 +85,6 @@ class LogCopyTest {
     /** The wake (the shell's note, then the core's), and the core's next line 113.6 s later. */
     private fun theWake(c: LogCopy) {
         live.appendText("shell: resume (window focus false)\n")
-        c.resumed(WAKE)
         core(WAKE + 1, "wake")
         c.timerUntil(WAKE + 113_600)
         core(WAKE + 113_600, "graph: drawn in 20 ms")
@@ -104,7 +104,7 @@ class LogCopyTest {
         val c = logCopy()
         theSleep(c)
         theWake(c)
-        c.plugged(true, PLUG)
+        c.host(true, PLUG)
         c.timerUntil(FIRST_READ)
         val text = copy.readText()
         assertTrue(text, text.contains("${stamp(WAKE + 1)} wake\n"))
@@ -116,7 +116,7 @@ class LogCopyTest {
         val c = logCopy()
         theSleep(c)
         theWake(c)
-        c.plugged(true, PLUG)
+        c.host(true, PLUG)
         c.timerUntil(WAKE + 209_300)
         core(WAKE + 209_300, "graph: drawn in 24 ms")
         c.timerUntil(WAKE + 245_700)
@@ -129,41 +129,57 @@ class LogCopyTest {
     }
 
     @Test
-    fun unpluggedAndInFrontTheCopyIsNotTouched() {
+    fun withNoComputerConnectedTheCopyIsNotTouched() {
         // The sync's rule: a file that changes all the time makes it keep conflict copies.
         val c = logCopy()
         theSleep(c)
         theWake(c)
-        assertEquals("not plugged in since the wake: no timer at all", LogCopy.NONE, c.nextDue())
+        assertEquals("no computer connected since the wake: no timer at all", LogCopy.NONE, c.nextDue())
         copy.setLastModified(OLD)
         c.lineAMinute(WAKE + 120_000, WAKE + 900_000)
         assertEquals("13 minutes of lines, in front", OLD, copy.lastModified())
-        // Plugged in, the logs read, the cable pulled, and back to writing: left alone again.
-        c.plugged(true, WAKE + 900_000)
-        assertEquals("the plug-in's copy", live.readText(), copy.readText())
+        // A computer connected, the logs read, the cable pulled, and back to writing: left alone again.
+        c.host(true, WAKE + 900_000)
+        assertEquals("the connection's copy", live.readText(), copy.readText())
         c.timerUntil(WAKE + 960_000)
-        c.plugged(false, WAKE + 960_000)
-        assertEquals("unplugged: no timer", LogCopy.NONE, c.nextDue())
+        c.host(false, WAKE + 960_000)
+        assertEquals("no computer: no timer", LogCopy.NONE, c.nextDue())
         copy.setLastModified(OLD)
         c.lineAMinute(WAKE + 960_000, WAKE + 1_800_000)
         assertEquals("14 minutes of lines after the cable was pulled", OLD, copy.lastModified())
     }
 
     @Test
-    fun pluggedInTheCopyIsWrittenOnlyWhenTheLogChanged() {
+    fun withAComputerConnectedTheCopyIsWrittenOnlyWhenTheLogChanged() {
         val c = logCopy()
         theSleep(c)
         theWake(c)
-        c.plugged(true, PLUG)
-        assertEquals("the plug-in's copy", live.readText(), copy.readText())
+        c.host(true, PLUG)
+        assertEquals("the connection's copy", live.readText(), copy.readText())
         copy.setLastModified(OLD)
         c.timerUntil(PLUG + 120_000)
         assertEquals("two minutes without a line: not written", OLD, copy.lastModified())
         core(PLUG + 120_000, "graph: drawn in 21 ms")
         c.timerUntil(PLUG + 130_000)
         assertEquals("a line: written within 10 s", live.readText(), copy.readText())
-        c.plugged(false, PLUG + 130_000)
-        assertEquals("unplugged: no timer", LogCopy.NONE, c.nextDue())
+        c.host(false, PLUG + 130_000)
+        assertEquals("no computer: no timer", LogCopy.NONE, c.nextDue())
+    }
+
+    @Test
+    fun aLateAnswerToThePauseReachesTheCopyWhileAComputerIsConnected() {
+        // Home while the core is in long work (a large page opening, an import): it answers the pause only
+        // when the work lets its main loop go round, seconds later, after both of the pause's copies. With
+        // a computer connected the copies follow the log out of the front too.
+        val c = logCopy()
+        c.host(true, 0)
+        live.appendText("shell: pause\n")
+        c.paused(100_000)
+        c.timerUntil(102_000)
+        core(102_000, "sleep: mode 0")
+        c.timerUntil(102_000 + LogCopy.HOST_EVERY_MS)
+        val text = copy.readText()
+        assertTrue(text, text.endsWith("${stamp(102_000)} sleep: mode 0\n"))
     }
 
     @Test
@@ -172,7 +188,7 @@ class LogCopyTest {
         copy.mkdirs() // (a folder where the copy goes: every copy of it fails)
         live.appendText("shell: pause\n"); c.paused(0)
         core(1, "sleep: mode 0"); c.timerUntil(5_000)
-        live.appendText("shell: resume (window focus false)\n"); c.resumed(WAKE)
+        live.appendText("shell: resume (window focus false)\n")
         live.appendText("shell: pause\n"); c.paused(WAKE + 60_000)
         c.timerUntil(WAKE + 65_000)
         assertEquals(reports.toString(), 1, reports.count { it.contains("grimoire.log could not be written") })
@@ -186,21 +202,67 @@ class LogCopyTest {
         live.appendText("shell: pause\n"); c.paused(0)
         assertTail("the pause's copy")
         c.timerUntil(5_000)
-        // Plugged in and in front, the copy follows the log as its tail, written whole each time.
-        live.appendText("shell: resume (window focus false)\n"); c.resumed(WAKE)
-        c.plugged(true, PLUG)
+        // A computer connected: the copy follows the log as its tail, growing at its end.
+        live.appendText("shell: resume (window focus false)\n")
+        c.host(true, PLUG)
         core(PLUG + 5_000, "graph: drawn in 20 ms")
         c.timerUntil(PLUG + 10_000)
-        assertTail("plugged in")
+        assertTail("with a computer connected")
         assertTrue(copy.readText().endsWith("${stamp(PLUG + 5_000)} graph: drawn in 20 ms\n"))
+    }
+
+    @Test
+    fun pastTheWindowACopyOnlyGrowsAtItsEndUntilItIsCutBack() {
+        // A run up for days, a computer connected, a line every 10 s. A reader takes the copy's size and then
+        // reads it piece by piece (MTP, adb pull): what it has already must not change under it. So the copy
+        // grows at its end, and is written from its start again only once it would pass PUBLISH_MAX.
+        val c = logCopy()
+        val filler = "display: a region clean, no flash, " + "x".repeat(60)
+        live.appendText("${stamp(1)} $filler\n".repeat(12_000)) // ~1.3 MB
+        c.host(true, 0)
+        assertTail("the connection's copy")
+        assertTrue("cut back to PUBLISH_KEEP", copy.length() <= LogCopy.PUBLISH_KEEP)
+        var before = copy.readBytes()
+        // An hour of it: each copy only adds at the end.
+        var t = 0L
+        repeat(360) {
+            core(t + 5_000, "graph: drawn in 20 ms")
+            t += LogCopy.HOST_EVERY_MS
+            c.timerUntil(t)
+            val now = copy.readBytes()
+            assertTrue("the copy at ${t / 1000} s keeps what it had", now.size > before.size && now.copyOf(before.size).contentEquals(before))
+            before = now
+        }
+        assertTail("after an hour")
+        // Then some 11 KB every 10 s: cut back once it would pass PUBLISH_MAX, then growing at its end again.
+        val more = "${stamp(1)} $filler\n".length * 100
+        fun tenSecondsMore(): Boolean {
+            live.appendText("${stamp(t + 5_000)} $filler\n".repeat(100))
+            t += LogCopy.HOST_EVERY_MS
+            c.timerUntil(t)
+            val now = copy.readBytes()
+            val cut = !(now.size > before.size && now.copyOf(before.size).contentEquals(before))
+            if (cut) {
+                assertTrue("only a copy that would pass PUBLISH_MAX", before.size + more > LogCopy.PUBLISH_MAX)
+                assertTrue("cut back to PUBLISH_KEEP", now.size <= LogCopy.PUBLISH_KEEP)
+            }
+            assertTail("at ${t / 1000} s")
+            before = now
+            return cut
+        }
+        var ticks = 0
+        while (!tenSecondsMore()) assertTrue("cut back by now", ++ticks < 100)
+        repeat(20) { assertFalse("growing at its end again", tenSecondsMore()) }
     }
 
     /** The copy is the live log's tail, from the start of a line, no longer than a copy may be. */
     private fun assertTail(what: String) {
         val text = copy.readText()
+        val whole = live.readText()
         assertTrue(what, text.length <= LogCopy.PUBLISH_MAX)
-        assertTrue(what, text.startsWith(stamp(1)))
-        assertTrue(what, live.readText().endsWith(text))
+        assertTrue(what, whole.endsWith(text))
+        val at = whole.length - text.length
+        assertTrue("$what: from a line start", at == 0 || whole[at - 1] == '\n')
     }
 
     @Test
@@ -208,7 +270,6 @@ class LogCopyTest {
         val c = logCopy()
         live.appendText("shell: pause\n"); c.paused(0)
         c.timerUntil(5_000)
-        c.resumed(WAKE)
         // Core.start: the live log set aside and begun again, then the start's copy after its first note.
         live.renameTo(last)
         c.begun()
@@ -216,12 +277,48 @@ class LogCopyTest {
         c.copy()
         assertEquals(live.readText(), copy.readText())
         assertEquals(last.readText(), File(root, "grimoire.log.1").readText())
-        // Plugged in (the battery's first word after a start), the new run's copy follows its log.
-        c.plugged(true, WAKE + 1_000)
+        // A computer connected (the system's first word after a start), the new run's copy follows its log.
+        c.host(true, WAKE + 1_000)
         core(WAKE + 5_000, "graph: drawn in 20 ms")
         c.timerUntil(WAKE + 11_000)
         assertEquals(live.readText(), copy.readText())
         assertEquals(last.readText(), File(root, "grimoire.log.1").readText())
+    }
+
+    @Test
+    fun aLastLogsRecordDoesNotOutliveAStart() {
+        // A start renames the live log onto the last one, and the last one's file is gone: the file system can
+        // give its identity (device, inode) to the next file made. A record of it kept past the start could
+        // match a later run's log by that key alone, and append that log's later bytes to the older one's
+        // copy. Here the copier is held from run 1's end until start 3, and run 2's live log has the inode run
+        // 0's had (a link keeps it).
+        val held = ArrayList<Runnable>()
+        val c = logCopy(Executor { held.add(it) })
+        fun copies() { while (held.isNotEmpty()) held.removeAt(0).run() }
+        fun start() { live.renameTo(last); c.begun() }
+        val keep = File(tmp.newFolder("keep"), "inode")
+        val lastCopy = File(root, "grimoire.log.1")
+        // Run 0's log, set aside by start 1 and copied whole as the last run's.
+        live.writeText((1..50).joinToString("") { "${stamp(it * 1000L)} run 0, line $it\n" })
+        start()
+        Files.createLink(keep.toPath(), last.toPath())
+        live.writeText("shell: the device note (run 1)\n")
+        c.copy(); copies()
+        assertEquals(last.readText(), lastCopy.readText())
+        // Run 1's end, its copy held; start 2, and run 2's live log in run 0's old inode.
+        c.copy()
+        start()
+        live.delete()
+        Files.createLink(live.toPath(), keep.toPath())
+        live.writeText("shell: the device note (run 2)\n")
+        c.copy()
+        live.appendText((1..60).joinToString("") { "${stamp(HOUR + it * 1000L)} run 2, line $it\n" })
+        c.copy()
+        // Start 3: run 2's log is the last run's now.
+        start()
+        live.writeText("shell: the device note (run 3)\n")
+        c.copy(); copies()
+        assertEquals("the last run's copy is run 2's log", last.readText(), lastCopy.readText())
     }
 
     @Test
@@ -245,8 +342,8 @@ class LogCopyTest {
         val c = logCopy()
         theSleep(c)
         theWake(c)
-        c.plugged(true, PLUG)
-        // (cut short by the computer, say: no longer the whole of the live log, so the next copy is
+        c.host(true, PLUG)
+        // (cut short by the computer, say: no longer the tail of the live log, so the next copy is
         // written whole, not added onto it)
         copy.writeText("x\n")
         core(PLUG + 5_000, "graph: drawn in 20 ms")
@@ -294,6 +391,27 @@ class LogCopyTest {
         assertTrue(thread.awaitTermination(30, TimeUnit.SECONDS))
         assertTrue("${copies.get()} copies", copies.get() >= 2)
         assertEquals(live.readText(), copy.readText())
+    }
+
+    @Test
+    fun anActivityThatIsGoneAndTheNextOneCopyOneAtATime() {
+        // Each activity has a Core and a LogCopy of its own, and one that is gone can still ask for a copy
+        // (its pause's second one, its program's end) while the next one's run. They share one copier: two
+        // could write the copy at once, one adding past where the other had just cut it.
+        val thread = Executors.newSingleThreadExecutor()
+        val old = logCopy(thread)
+        val newCopies = AtomicInteger()
+        val new = LogCopy(live, last, root, { }, Executor { newCopies.incrementAndGet(); it.run() })
+        val busy = CountDownLatch(1)
+        thread.execute { busy.await() } // (the old activity's copy, under way)
+        old.copy()
+        core(1, "graph: drawn in 20 ms")
+        new.copy()
+        assertEquals("no copy beside the old activity's", 0, newCopies.get())
+        busy.countDown()
+        thread.submit { }.get(10, TimeUnit.SECONDS)
+        assertEquals("one copy after it, with the new line", live.readText(), copy.readText())
+        thread.shutdown()
     }
 
     private companion object {
