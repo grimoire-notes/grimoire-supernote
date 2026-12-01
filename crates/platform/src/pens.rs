@@ -21,7 +21,7 @@ const TURNS_TOLD: u32 = 8;
 /// The first downs of the pen's tip after a start whose lean goes into the log, as the digitizer
 /// reported it and as the core is given it (`base` and `rot`): a lean toward a named edge says
 /// whether the turn is right. The pen's stats say only how far it leans, which a wrong turn keeps.
-const LEANS_TOLD: u32 = 12;
+const LEANS_TOLD: u32 = 40;
 
 /// A keyboard or controller the shell announced: what the core's own devices keep of one
 /// (input_evdev.rs), with the system's id for it in place of a device node.
