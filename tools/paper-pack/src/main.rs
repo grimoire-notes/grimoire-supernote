@@ -1,0 +1,353 @@
+//! paper-pack: Grimoire's papers as page templates for the tablet's own notes app (tools/paper-pack.sh).
+//!
+//!   paper-pack <out-dir> <name>
+//!
+//! Writes the folder <out-dir>/<name>/ and <out-dir>/<name>.zip, which holds that folder:
+//!
+//!   README.txt               what the pack is and how to install it (README.txt here, filled in)
+//!   contact-sheet.png        every paper at a glance
+//!   Manta/Grimoire/NN *.png  1920 x 2560, 8-bit gray
+//!   Nomad/Grimoire/NN *.png  1404 x 1872, 8-bit gray
+//!   PDF/*.pdf                every paper as one page, a file for each device
+//!
+//! Each page is drawn by the core's paper_render at 300 dpi, the dpi the port draws its pages at on both
+//! tablets, with Seyes at the layout's millimetres (paper_set_panel_ppi(0), as the port leaves it). The
+//! Grimoire folder is what goes into MyStyle on the tablet: its name is the group the papers are listed
+//! under in the notes app's Customization tab.
+
+use grimoire::prelude::*;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+
+const DPI: f32 = 300.0;
+const LINK: &str = "https://github.com/grimoire-notes/grimoire-supernote";
+const GROUP: &str = "Grimoire";
+
+struct Device {
+    name: &'static str,
+    w: i32,
+    h: i32,
+}
+
+// The screens' sizes (the notes app's recommended template sizes for each).
+const DEVICES: [Device; 2] = [Device { name: "Manta", w: 1920, h: 2560 }, Device { name: "Nomad", w: 1404, h: 1872 }];
+
+enum Source {
+    /// a built-in paper, under Grimoire's own name for it (paper_name)
+    Fixed(PaperKind),
+    /// a custom music layout: its name, its parts and its systems; a page too short for that many to be
+    /// written in gets fewer (music_max_systems, as the Custom music sheet holds a layout to its page)
+    Music(&'static str, &'static [MusicPart], i32),
+}
+
+struct Paper {
+    src: Source,
+    /// a line for README.txt
+    about: &'static str,
+}
+
+const fn fixed(k: PaperKind, about: &'static str) -> Paper {
+    Paper { src: Source::Fixed(k), about }
+}
+const fn music(name: &'static str, parts: &'static [MusicPart], systems: i32, about: &'static str) -> Paper {
+    Paper { src: Source::Music(name, parts, systems), about }
+}
+
+// The papers, in the order they are numbered. Blank is left out (the notes app has its own), and so are
+// image papers (a picture kept in a Grimoire notebook).
+const PAPERS: [Paper; 23] = [
+    fixed(PAPER_NARROW, "lines 5.5 mm apart, a header line, a double margin"),
+    fixed(PAPER_MEDIUM, "lines 7.1 mm apart, a header line, a double margin"),
+    fixed(PAPER_WIDE, "lines 9 mm apart, a header line, a double margin"),
+    fixed(PAPER_NARROW_NM, "lines 5.5 mm apart and a header line"),
+    fixed(PAPER_MEDIUM_NM, "lines 7.1 mm apart and a header line"),
+    fixed(PAPER_WIDE_NM, "lines 9 mm apart and a header line"),
+    fixed(PAPER_SEYES, "French ruling: an 8 mm grid, 2 mm fine lines, a margin"),
+    fixed(PAPER_CORNELL, "a cue column, notes on 7.1 mm lines, a summary block"),
+    fixed(PAPER_DOTS, "a dot every 5 mm"),
+    fixed(PAPER_GRID, "5 mm squares, every fifth line heavier"),
+    fixed(PAPER_RETICLE, "a small cross every 5 mm"),
+    fixed(PAPER_ISO, "triangles of 5 mm sides, for isometric drawing"),
+    fixed(PAPER_HEX, "hexagons of 4 mm sides"),
+    fixed(PAPER_MUSIC, "8 five-line staves"),
+    fixed(PAPER_GRAND, "5 piano systems: treble and bass clefs, a brace"),
+    fixed(PAPER_TAB, "9 six-line tab staves marked TAB"),
+    fixed(PAPER_BASS4, "10 four-line tab staves"),
+    fixed(PAPER_BASS5, "10 five-line tab staves"),
+    fixed(PAPER_BASS6, "9 six-line tab staves"),
+    fixed(PAPER_BASS7, "8 seven-line tab staves"),
+    music("Staff and tab", &[PART_TREBLE, PART_TAB6], 5, "a treble staff over a six-line tab"),
+    music("Melody and lyrics", &[PART_TREBLE, PART_LYRICS], 7, "a treble staff with a lyric line under it"),
+    music("Drum staff", &[PART_PERC], 8, "five-line staves with the percussion clef"),
+];
+
+fn die(what: &str) -> ! {
+    eprintln!("paper-pack: {what}");
+    std::process::exit(1);
+}
+
+fn name_of(p: &Paper) -> &'static str {
+    match p.src {
+        Source::Fixed(k) => paper_name(k),
+        Source::Music(name, ..) => name,
+    }
+}
+
+/// "01 Narrow rule": the file's name without its extension (no character the tablet refuses in a name:
+/// \ / : * ? " < >)
+fn file_stem(i: usize, p: &Paper) -> String {
+    let s = format!("{:02} {}", i + 1, name_of(p));
+    assert!(!s.chars().any(|c| "\\/:*?\"<>".contains(c)), "{s}");
+    s
+}
+
+fn kind_for(p: &Paper, page_h: i32) -> PaperKind {
+    match p.src {
+        Source::Fixed(k) => k,
+        Source::Music(_, parts, systems) => {
+            let mut m = MusicLayout { systems, n: parts.len() as i32, ..Default::default() };
+            m.part[..parts.len()].copy_from_slice(parts);
+            m.systems = systems.min(music_max_systems(&m, page_h, DPI));
+            music_encode(&m)
+        }
+    }
+}
+
+fn systems_of(k: PaperKind) -> i32 {
+    let mut m = MusicLayout::default();
+    if music_decode(k, &mut m) {
+        m.systems
+    } else {
+        0
+    }
+}
+
+fn render(k: PaperKind, w: i32, h: i32) -> Canvas {
+    let mut c = Canvas::default();
+    if canvas_init(&mut c, w, h) != 0 {
+        die("out of memory");
+    }
+    paper_render(&mut c, k, Rect { x: 0, y: 0, w, h }, DPI);
+    c
+}
+
+/// The canvas's pixels, w bytes a row.
+fn rows(c: &Canvas) -> Vec<u8> {
+    let w = c.w as usize;
+    let mut out = Vec::with_capacity(w * c.h as usize);
+    for y in 0..c.h as usize {
+        let at = y * c.stride as usize;
+        out.extend_from_slice(&c.px[at..at + w]);
+    }
+    out
+}
+
+/// An 8-bit gray PNG of c, marked 300 dpi, with a title and a comment naming where it comes from.
+fn png_of(c: &Canvas, title: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut e = png::Encoder::new(&mut out, c.w as u32, c.h as u32);
+    e.set_color(png::ColorType::Grayscale);
+    e.set_depth(png::BitDepth::Eight);
+    e.set_compression(png::Compression::High);
+    // 300 dpi in pixels per metre
+    let ppm = (DPI / 0.0254).round() as u32;
+    e.set_pixel_dims(Some(png::PixelDimensions { xppu: ppm, yppu: ppm, unit: png::Unit::Meter }));
+    let text = [
+        ("Title", title.to_string()),
+        ("Software", format!("Grimoire {GRIMOIRE_VERSION}, paper pack")),
+        ("Comment", format!("Grimoire paper pack. {LINK}")),
+    ];
+    for (k, v) in text {
+        e.add_text_chunk(k.to_string(), v).unwrap_or_else(|err| die(&format!("png text: {err}")));
+    }
+    let mut w = e.write_header().unwrap_or_else(|err| die(&format!("png: {err}")));
+    w.write_image_data(&rows(c)).unwrap_or_else(|err| die(&format!("png: {err}")));
+    w.finish().unwrap_or_else(|err| die(&format!("png: {err}")));
+    out
+}
+
+/// A PDF string literal's body: ASCII as it is, with \ ( ) escaped.
+fn pdf_str(s: &str) -> String {
+    let mut o = String::new();
+    for ch in s.chars() {
+        match ch {
+            '\\' | '(' | ')' => {
+                o.push('\\');
+                o.push(ch);
+            }
+            c if c.is_ascii() && !c.is_ascii_control() => o.push(c),
+            _ => o.push('?'),
+        }
+    }
+    o
+}
+
+/// A PDF of the pages, one picture each: 8-bit gray, deflated, on a page of the picture's size at 300 dpi
+/// (so a page prints true to size), each page labelled with its paper's name.
+fn pdf_of(pages: &[(String, &Canvas)], title: &str) -> Vec<u8> {
+    let mut b: Vec<u8> = Vec::new();
+    let mut offs: Vec<usize> = Vec::new();
+    b.extend_from_slice(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n");
+    // Objects: 1 catalog, 2 pages, 3 info, then three a page (page, contents, picture).
+    let n = pages.len();
+    let obj = |b: &mut Vec<u8>, offs: &mut Vec<usize>, body: &[u8]| {
+        offs.push(b.len());
+        b.extend_from_slice(format!("{} 0 obj\n", offs.len()).as_bytes());
+        b.extend_from_slice(body);
+        b.extend_from_slice(b"\nendobj\n");
+    };
+    let mut labels = String::new();
+    for (i, (name, _)) in pages.iter().enumerate() {
+        let _ = write!(labels, "{i} << /P ({}) >> ", pdf_str(name));
+    }
+    obj(&mut b, &mut offs, format!("<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [ {labels}] >> >>").as_bytes());
+    let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 4 + 3 * i)).collect();
+    obj(&mut b, &mut offs, format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")).as_bytes());
+    obj(&mut b, &mut offs, format!("<< /Title ({}) /Producer (Grimoire {GRIMOIRE_VERSION}, paper pack) >>", pdf_str(title)).as_bytes());
+    for (i, (_, c)) in pages.iter().enumerate() {
+        let (pw, ph) = (c.w as f32 * 72.0 / DPI, c.h as f32 * 72.0 / DPI);
+        let (contents, pic) = (5 + 3 * i, 6 + 3 * i);
+        obj(
+            &mut b,
+            &mut offs,
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw:.2} {ph:.2}] /Resources << /XObject << /P0 {pic} 0 R >> >> /Contents {contents} 0 R >>")
+                .as_bytes(),
+        );
+        let draw = format!("q {pw:.2} 0 0 {ph:.2} 0 0 cm /P0 Do Q");
+        obj(&mut b, &mut offs, format!("<< /Length {} >>\nstream\n{draw}\nendstream", draw.len()).as_bytes());
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&rows(c), 9);
+        let mut body = format!(
+            "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+            c.w,
+            c.h,
+            z.len()
+        )
+        .into_bytes();
+        body.extend_from_slice(&z);
+        body.extend_from_slice(b"\nendstream");
+        obj(&mut b, &mut offs, &body);
+    }
+    let xref = b.len();
+    let mut t = format!("xref\n0 {}\n0000000000 65535 f \n", offs.len() + 1);
+    for o in &offs {
+        let _ = writeln!(t, "{o:010} 00000 n ");
+    }
+    let _ = write!(t, "trailer\n<< /Size {} /Root 1 0 R /Info 3 0 R >>\nstartxref\n{xref}\n%%EOF\n", offs.len() + 1);
+    b.extend_from_slice(t.as_bytes());
+    b
+}
+
+// The contact sheet: every paper as it is on the Manta, shrunk six times (a box filter: canvas_blit_fit), in
+// rows of six, each named under it.
+const SHEET_COLS: i32 = 6;
+const THUMB_W: i32 = 320;
+const THUMB_H: i32 = 427;
+const PAD: i32 = 56;
+const GAP_X: i32 = 40;
+const LABEL_H: i32 = 64;
+const GAP_Y: i32 = 28;
+const HEAD_H: i32 = 250;
+
+fn contact_sheet(thumbs: &[(String, Canvas)]) -> Canvas {
+    let n = thumbs.len() as i32;
+    let rows_ = (n + SHEET_COLS - 1) / SHEET_COLS;
+    let w = 2 * PAD + SHEET_COLS * THUMB_W + (SHEET_COLS - 1) * GAP_X;
+    let h = HEAD_H + rows_ * (THUMB_H + LABEL_H) + (rows_ - 1) * GAP_Y + PAD;
+    let mut s = Canvas::default();
+    if canvas_init(&mut s, w, h) != 0 {
+        die("out of memory");
+    }
+    font_draw(&mut s, FontFace::Bold, 56.0, PAD, PAD + 44, "Grimoire papers", 0);
+    font_draw(&mut s, FontFace::Regular, 30.0, PAD, PAD + 94, "Page templates for the Supernote notes app, drawn by Grimoire's paper code at 300 dpi.", 40);
+    font_draw(&mut s, FontFace::Regular, 30.0, PAD, PAD + 134, "Manta 1920 x 2560, Nomad 1404 x 1872.  github.com/grimoire-notes/grimoire-supernote", 40);
+    for (i, (name, c)) in thumbs.iter().enumerate() {
+        let (col, row) = (i as i32 % SHEET_COLS, i as i32 / SHEET_COLS);
+        let x = PAD + col * (THUMB_W + GAP_X);
+        let y = HEAD_H + row * (THUMB_H + LABEL_H + GAP_Y);
+        let at = Rect { x, y, w: THUMB_W, h: THUMB_H };
+        canvas_blit_fit(&mut s, c, at);
+        // the page's edge (outside it, so the thumbnail keeps every pixel)
+        canvas_rect_outline(&mut s, Rect { x: x - 2, y: y - 2, w: THUMB_W + 4, h: THUMB_H + 4 }, 2, 0);
+        let tw = font_measure(FontFace::Regular, 28.0, name);
+        font_draw(&mut s, FontFace::Regular, 28.0, x + (THUMB_W - tw) / 2, y + THUMB_H + 42, name, 0);
+    }
+    s
+}
+
+fn write(path: &Path, data: &[u8]) {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).unwrap_or_else(|e| die(&format!("{}: {e}", dir.display())));
+    }
+    fs::write(path, data).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 3 || args[2].is_empty() || args[2].contains('/') {
+        die("usage: paper-pack <out-dir> <name>");
+    }
+    let (out, name) = (Path::new(&args[1]), args[2].as_str());
+    let top = out.join(name);
+    if top.exists() {
+        fs::remove_dir_all(&top).unwrap_or_else(|e| die(&format!("{}: {e}", top.display())));
+    }
+    if font_init() != 0 {
+        die("the fonts did not load");
+    }
+    // Paper labels, clefs and TAB come from Terminess in both themes; Classic is the default.
+    font_set_gothic(false);
+    paper_set_panel_ppi(0.0, DPI);
+
+    // (path in the zip, bytes, deflate)
+    let mut entries: Vec<(String, Vec<u8>, bool)> = Vec::new();
+    let mut thumbs: Vec<(String, Canvas)> = Vec::new();
+    let mut list = String::new();
+    for (di, d) in DEVICES.iter().enumerate() {
+        let mut pages: Vec<(String, Canvas)> = Vec::new();
+        for (i, p) in PAPERS.iter().enumerate() {
+            let k = kind_for(p, d.h);
+            let c = render(k, d.w, d.h);
+            let stem = file_stem(i, p);
+            let rel = format!("{}/{GROUP}/{stem}.png", d.name);
+            entries.push((rel, png_of(&c, &format!("{} ({})", name_of(p), d.name)), false));
+            if di == 0 {
+                let _ = writeln!(list, "{stem:<22} {}", p.about);
+            }
+            let s = systems_of(k);
+            if s > 0 {
+                println!("{} {stem}: {s} systems", d.name);
+            }
+            pages.push((stem, c));
+        }
+        let refs: Vec<(String, &Canvas)> = pages.iter().map(|(s, c)| (s.clone(), c)).collect();
+        let title = format!("Grimoire papers, {}", d.name);
+        entries.push((format!("PDF/{title}.pdf"), pdf_of(&refs, &title), false));
+        if di == 0 {
+            thumbs = pages;
+        }
+    }
+    let sheet = contact_sheet(&thumbs);
+    entries.push(("contact-sheet.png".to_string(), png_of(&sheet, "Grimoire papers"), false));
+    let readme = include_str!("../README.txt").replace("@NAME@", name).replace("@PAPERS@", list.trim_end());
+    assert!(!readme.contains('@'), "README.txt has a placeholder left");
+    entries.push(("README.txt".to_string(), readme.into_bytes(), true));
+
+    let mut zbuf = Buf::default();
+    {
+        let mut z = zip_begin(&mut zbuf);
+        for (rel, data, deflate) in &entries {
+            write(&top.join(rel), data);
+            if zip_add(&mut z, &format!("{name}/{rel}"), data, *deflate) != 0 {
+                die("zip: an entry was refused");
+            }
+        }
+        if zip_end(&mut z) != 0 {
+            die("zip: not written");
+        }
+    }
+    let zpath = out.join(format!("{name}.zip"));
+    write(&zpath, &zbuf.data);
+    println!("{} files in {}", entries.len(), top.display());
+    println!("{} ({} bytes)", zpath.display(), zbuf.data.len());
+}
