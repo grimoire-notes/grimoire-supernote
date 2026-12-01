@@ -183,8 +183,9 @@ fn flash_round_at(s: &mut State, now: u32) {
 /// Staging a region clean takes its time (the whole panel 79 to 149 ms on the Manta, 2026-12-01),
 /// so the shell's records are read once more when it is staged, just before the driver's call
 /// (`staged_news`): the system's window coming over the app, the panel going or coming back, or a
-/// finger since the gate opened stops it there (flash.rs, the notes, 4). Nothing goes out then, the
-/// word to the shell neither, and the flash waits again as it was (flash.rs, `stopped`).
+/// finger at the right edge or the top edge stops it there (flash.rs, the notes, 4). Nothing goes
+/// out then, the word to the shell neither, and the flash waits again as it was (flash.rs,
+/// `stopped`).
 fn clean_due(s: &mut State, now: u32) {
     let lab = s.screen.lab();
     let mut flash = lab.says_flash();
@@ -239,15 +240,17 @@ fn clean_due(s: &mut State, now: u32) {
 /// records read (no wait), and why it must not go, if it must not. Any news of the panel stops it:
 /// the system's window came over the app, or the panel went away or came back (the gate opened
 /// with none of that: panel_news had just passed it all on, and the round runs only while the
-/// panel is the app's). So does a finger that came since the gate opened, or lifted (flash.rs,
-/// `finger_since_said`): the start of a slide or a swipe the system may take for its side menu or
-/// its status bar. The pen does not.
+/// panel is the app's). So does a finger at the right edge or the top edge, down or lifted, that
+/// holds it under the gate's rules (flash.rs, `finger_since_said`): the start of a slide or a swipe
+/// the system may take for its side menu or its status bar. A finger anywhere else does not (a
+/// palm landing before the tip, a tap on the page: the system starts nothing there, and a stop
+/// costs the panel's record), nor does the pen.
 fn staged_news(pens: &mut pens::Pens, flashes: &flash::Flashes, now: u32) -> Option<String> {
     pens.read();
     if pens.away || pens.covered || pens.system_drew || pens.paused || pens.resumed {
         return Some("the system's window came over the app, or the panel went away or came back".to_string());
     }
-    flashes.finger_since_said(now, &pens.pen_now(now)).map(flash::Hold::why)
+    flashes.finger_since_said(now, &pens.at_edges(now))
 }
 
 /// One piece of `input_poll`'s wait: what came, and whether the core's descriptor woke it.
@@ -1338,14 +1341,21 @@ mod tests {
         until(&mut s, &mut ev, at(15));
         assert!(s.pens.covered);
         assert_eq!(took(planes).len(), cleans, "no clean before the system's window was over the app");
-        // D+41: the strip's key up; the loop goes on under the window.
+        // D+41: the strip's key up; the loop goes on under the window. (D+121, the focus going,
+        // sends nothing more: the shell has told the core already, and no finger is down.)
         until(&mut s, &mut ev, at(41));
         send(w, &[strip(false)]);
         until(&mut s, &mut ev, at(60));
         assert_eq!(took(planes).len(), cleans);
-        // The menu closes and the focus is back: the exposure. Nothing in the piece that reads it
-        // (before, the clean held under the window went out there, while the system took its window
-        // away), then the repaint at the end of the wait, then one clean, after a burst of its own.
+        // D+1200: the menu closes and the focus is back, the exposure. (That day's was still open
+        // when the log ended a minute on, and its other side menus stayed 5 s and more. By D+1200 the
+        // hold after the last lift at the right edge, D-31, has long run out, so only the burst
+        // started again at the exposure keeps the clean from going in the piece that reads it:
+        // before, it went there, while the system took its window away.) Then the repaint at the
+        // end of the wait, then one clean, after a burst of its own.
+        until(&mut s, &mut ev, at(1200));
+        assert_eq!(took(planes).len(), cleans, "nothing under the window");
+        assert_eq!(s.pens.pen_now(now_ms()).edge_ms.map(|ms| ms >= flash::EDGE_AWAY_MS), Some(true), "the hold after the lift has run out");
         send(w, &[wire::Record::Life(wire::LIFE_EXPOSED)]);
         read_all(&mut s, &mut ev);
         let exposed = now_ms();
@@ -1440,16 +1450,28 @@ mod tests {
     }
 
     #[test]
-    fn a_cover_or_a_finger_read_while_the_clean_is_staged_stops_it_before_the_driver() {
+    fn news_or_a_finger_at_an_edge_read_while_the_clean_is_staged_stops_it_before_the_driver() {
         use screen::tests::took;
         let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let hover = wire::Record::Pen(wire::Pen { action: wire::PEN_HOVER, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 10.0, y: 10.0, pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, t_ns: 2 });
         let news = "the system's window came over the app, or the panel went away or came back";
-        let cases: [(&str, Vec<wire::Record>, Option<&str>); 6] = [
+        let at_edge = "a finger at the right edge or the top edge";
+        let tap = |x: f32, y: f32| vec![finger_at(wire::TOUCH_DOWN, x, y), finger_at(wire::TOUCH_UP, x, y)];
+        let cases: [(&str, Vec<wire::Record>, Option<&str>); 11] = [
             ("the cover", vec![wire::Record::Life(wire::LIFE_COVERED)], Some(news)),
-            ("a finger down", vec![finger_at(wire::TOUCH_DOWN, 900.0, 1300.0)], Some("finger")),
-            ("a tap", vec![finger_at(wire::TOUCH_DOWN, 900.0, 1300.0), finger_at(wire::TOUCH_UP, 900.0, 1300.0)], Some("finger lifted ")),
+            // (the shell sends a pause alone, and the system draws its sleep picture 11 to 65 ms
+            // after it: port issue #10's review)
+            ("a sleep alone", vec![wire::Record::Life(wire::LIFE_PAUSE)], Some(news)),
             ("a sleep and the wake", vec![wire::Record::Life(wire::LIFE_PAUSE), wire::Record::Life(wire::LIFE_RESUME)], Some(news)),
+            // where the system's side menu and status bar start
+            ("a finger down at the right edge", vec![finger_at(wire::TOUCH_DOWN, 1900.0, 1300.0)], Some(at_edge)),
+            ("a tap at the right edge", tap(1900.0, 1300.0), Some("finger lifted at the right edge ")),
+            ("a finger down at the top edge", vec![finger_at(wire::TOUCH_DOWN, 900.0, 11.0)], Some(at_edge)),
+            ("a tap at the top edge", tap(900.0, 11.0), Some("finger lifted at the top edge ")),
+            // anywhere else: the clean goes, and the panel's record with it (a palm landing before
+            // the tip, a tap on the page: port issue #10's review)
+            ("a finger down mid-panel", vec![finger_at(wire::TOUCH_DOWN, 900.0, 1300.0)], None),
+            ("a tap mid-panel", tap(900.0, 1300.0), None),
             ("the pen near", vec![hover], None),
             ("nothing", vec![], None),
         ];
@@ -1481,6 +1503,7 @@ mod tests {
                 None => {
                     assert_eq!(took(planes).len(), cleans + 1, "{what}: sent");
                     assert!(s.flashes.notes.iter().any(|l| l.starts_with("display: a region clean said, no flash")), "{what}: {:?}", s.flashes.notes);
+                    assert!(s.screen.picture_known(), "{what}: the record holds: live ink goes by the rule");
                 }
             }
             drop(s);
@@ -1488,7 +1511,8 @@ mod tests {
             close(r);
             close(w);
         }
-        // a stopped clean goes again when the gate next opens, staged afresh: after the lift
+        // a stopped clean goes again when the gate next opens, staged afresh: after the hold that
+        // follows the lift at the right edge
         let (mut s, w, r, _gray, planes, path) = through_the_driver("staged-again");
         let mut ev = InEvent::default();
         let cleans = took(planes).len();
@@ -1496,15 +1520,16 @@ mod tests {
         s.flashes.want(now.wrapping_sub(400));
         let pen = s.pens.pen_now(now);
         assert!(s.flashes.poll(now, &pen, false));
-        send(w, &[finger_at(wire::TOUCH_DOWN, 900.0, 1300.0)]);
+        send(w, &[finger_at(wire::TOUCH_DOWN, 1900.0, 1300.0)]);
         clean_due(&mut s, now_ms());
         assert_eq!(took(planes).len(), cleans);
-        send(w, &[finger_at(wire::TOUCH_UP, 900.0, 1300.0)]);
+        send(w, &[finger_at(wire::TOUCH_UP, 1900.0, 1300.0)]);
         read_all(&mut s, &mut ev);
-        let (lifted, _) = s.pens.lifts.last().unwrap();
-        flash_round_at(&mut s, lifted.wrapping_add(200));
-        assert_eq!(took(planes).len(), cleans);
+        let (lifted, edge) = s.pens.lifts.last().unwrap();
+        assert!(edge);
         flash_round_at(&mut s, lifted.wrapping_add(400));
+        assert_eq!(took(planes).len(), cleans);
+        flash_round_at(&mut s, lifted.wrapping_add(600));
         assert_eq!(took(planes).len(), cleans + 1);
         drop(s);
         let _ = std::fs::remove_file(&path);
@@ -1531,6 +1556,148 @@ mod tests {
         close(w);
         close(wr);
         close(ww);
+    }
+
+    #[test]
+    fn a_clean_the_cap_let_go_under_a_resting_hand_goes_when_the_tip_lands_in_its_staging() {
+        // Port issue #10's review: the second look took the pen as it was then, so a tip landing in
+        // the staging counted the gate's wait again from 0, and the finger's hold the cap had let go
+        // stopped the clean (its record lost just as the writing began).
+        use screen::tests::took;
+        let tip = |action| wire::Record::Pen(wire::Pen { action, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 900.0, y: 1500.0, pressure: 0.3, tilt_x: 0.0, tilt_y: 0.0, t_ns: 2 });
+        let cases: [(&str, (f32, f32), Vec<wire::Record>); 3] = [
+            // a hand resting in the right-edge band, still down as the tip lands
+            ("a hand at the right edge", (1900.0, 1300.0), vec![tip(wire::PEN_HOVER), tip(wire::PEN_DOWN)]),
+            // one resting mid-panel, still down; and one the system takes away as the pen comes
+            ("a hand mid-panel", (900.0, 1300.0), vec![tip(wire::PEN_HOVER), tip(wire::PEN_DOWN)]),
+            ("a hand mid-panel the system cancels", (900.0, 1300.0), vec![tip(wire::PEN_HOVER), wire::Record::Touch(wire::Touch { action: wire::TOUCH_CANCEL, index: 0, t_ns: 1, fingers: vec![] }), tip(wire::PEN_DOWN)]),
+        ];
+        for (what, (x, y), staged) in cases {
+            let (mut s, w, r, _gray, planes, path) = through_the_driver("capped");
+            let mut ev = InEvent::default();
+            // the hand down (read before the flash was wanted: the loop's round would poll it)
+            send(w, &[finger_at(wire::TOUCH_DOWN, x, y)]);
+            read_all(&mut s, &mut ev);
+            let cleans = took(planes).len();
+            // wanted 5.4 s ago, never touched by the tip: the cap lets it go under the hand
+            let now = now_ms();
+            s.flashes.want(now.wrapping_sub(flash::HOVER_CAP_MS + 400));
+            let pen = s.pens.pen_now(now);
+            assert!(pen.finger, "{what}");
+            assert!(s.flashes.poll(now, &pen, false), "{what}: the cap");
+            // the tip lands while it is staged
+            send(w, &staged);
+            clean_due(&mut s, now_ms());
+            assert_eq!(took(planes).len(), cleans + 1, "{what}: sent ({:?})", s.flashes.notes);
+            assert!(s.screen.picture_known(), "{what}: the record holds");
+            drop(s);
+            let _ = std::fs::remove_file(&path);
+            close(r);
+            close(w);
+        }
+    }
+
+    #[test]
+    fn a_slide_begun_just_before_the_cap_holds_the_clean_past_it() {
+        // Port issue #10's review: the gate asked the cap before the holds after a touch's end, so
+        // a clean held to the cap went out in the middle of a slide whose first contact landed
+        // just before it. The pen held over the glass after writing; the slide's first contact at
+        // the right edge, 150 ms before the cap, and its lift.
+        use screen::tests::took;
+        let (mut s, w, r, _gray, planes, path) = through_the_driver("before-cap");
+        let mut ev = InEvent::default();
+        let cleans = took(planes).len();
+        let hover = wire::Record::Pen(wire::Pen { action: wire::PEN_HOVER, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 900.0, y: 1500.0, pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, t_ns: 2 });
+        send(w, &[hover]);
+        read_all(&mut s, &mut ev);
+        let at_cap = now_ms().wrapping_add(150);
+        s.flashes.want(at_cap.wrapping_sub(flash::HOVER_CAP_MS));
+        send(w, &[finger_at(wire::TOUCH_DOWN, 1912.0, 673.0), finger_at(wire::TOUCH_UP, 1912.0, 673.0)]);
+        read_all(&mut s, &mut ev);
+        let (lifted, edge) = s.pens.lifts.last().unwrap();
+        assert!(edge);
+        assert_eq!(took(planes).len(), cleans, "held by the pen near and the touch");
+        // the cap: the pen near holds no more, the hold after the lift at the right edge does
+        flash_round_at(&mut s, at_cap);
+        assert_eq!(took(planes).len(), cleans, "not at the cap");
+        flash_round_at(&mut s, lifted.wrapping_add(flash::EDGE_AWAY_MS - 1));
+        assert_eq!(took(planes).len(), cleans);
+        // and it goes when that hold has run out
+        flash_round_at(&mut s, lifted.wrapping_add(flash::EDGE_AWAY_MS));
+        assert_eq!(took(planes).len(), cleans + 1);
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+        close(r);
+        close(w);
+    }
+
+    #[test]
+    fn a_finger_at_an_edge_since_the_word_stops_a_clean_the_cap_let_go() {
+        // Port issue #10's review: past the cap the second look asked nothing of a finger, so a
+        // slide begun in the staging of a clean the cap let go met it. A touch at an edge that began
+        // since the word is no hand the cap let it go under.
+        use screen::tests::took;
+        let hover = wire::Record::Pen(wire::Pen { action: wire::PEN_HOVER, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 900.0, y: 1500.0, pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, t_ns: 2 });
+        let cases: [(&str, Vec<wire::Record>, &str); 3] = [
+            ("a slide's first contact at the right edge", vec![finger_at(wire::TOUCH_DOWN, 1912.0, 673.0)], "a finger at the right edge or the top edge"),
+            ("a flick from the top edge", vec![finger_at(wire::TOUCH_DOWN, 1329.0, 11.0), finger_at(wire::TOUCH_UP, 1329.0, 40.0)], "finger lifted at the top edge "),
+            ("a tap at the right edge", vec![finger_at(wire::TOUCH_DOWN, 1900.0, 900.0), finger_at(wire::TOUCH_UP, 1900.0, 900.0)], "finger lifted at the right edge "),
+        ];
+        for (what, staged, why) in cases {
+            let (mut s, w, r, _gray, planes, path) = through_the_driver("capped-fresh");
+            let mut ev = InEvent::default();
+            // the pen held over the glass, never touching: the cap lets the flash go
+            send(w, std::slice::from_ref(&hover));
+            read_all(&mut s, &mut ev);
+            let cleans = took(planes).len();
+            let now = now_ms();
+            s.flashes.want(now.wrapping_sub(flash::HOVER_CAP_MS + 400));
+            let pen = s.pens.pen_now(now);
+            assert!(pen.near, "{what}");
+            assert!(s.flashes.poll(now, &pen, false), "{what}: the cap");
+            // the touch comes while it is staged (a moment after the word, as the staging takes)
+            send(w, &staged);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            clean_due(&mut s, now_ms());
+            assert_eq!(took(planes).len(), cleans, "{what}: no driver call");
+            let line = format!("display: a region clean stopped before the driver ({why}");
+            assert!(s.flashes.notes.iter().any(|l| l.starts_with(&line)), "{what}: {:?}", s.flashes.notes);
+            drop(s);
+            let _ = std::fs::remove_file(&path);
+            close(r);
+            close(w);
+        }
+    }
+
+    #[test]
+    fn the_cover_line_names_the_clean_that_went_out_just_before_it() {
+        use screen::tests::took;
+        // Port issue #10's review: the device check reads this line first after a darkening, and
+        // nothing pinned that clean_due tells the flashes what went out. A region clean (the display
+        // lab's default) and the firmware's flash's word, each followed by the system's window.
+        for (lab, what) in [(lab::Lab::default(), "a region clean"), (lab::Lab { clean: lab::Clean::Flash, ..lab::Lab::default() }, "the flash's word")] {
+            let (mut s, w, r, _gray, planes, path) = through_the_driver("went-out");
+            s.screen.set_lab(lab);
+            let cleans = took(planes).len();
+            let now = now_ms();
+            s.flashes.want(now.wrapping_sub(400));
+            let pen = s.pens.pen_now(now);
+            assert!(s.flashes.poll(now, &pen, false), "{what}");
+            clean_due(&mut s, now);
+            assert_eq!(took(planes).len(), cleans + usize::from(what == "a region clean"), "{what}");
+            send(w, &[wire::Record::Life(wire::LIFE_COVERED)]);
+            s.pens.read();
+            panel_news(&mut s);
+            let line = s.flashes.notes.iter().find(|l| l.starts_with("display: the system's window came over the app: ")).unwrap_or_else(|| panic!("{what}: {:?}", s.flashes.notes));
+            let before = line.strip_prefix("display: the system's window came over the app: the last clean went out ").unwrap_or_else(|| panic!("{what}: {line}"));
+            let (ms, rest) = before.split_once(" ms before (").unwrap_or_else(|| panic!("{what}: {line}"));
+            assert!(ms.parse::<u32>().is_ok_and(|ms| ms < 1000), "{what}: {line}");
+            assert!(rest.starts_with(&format!("{what}); nothing waits; ")), "{what}: {line}");
+            drop(s);
+            let _ = std::fs::remove_file(&path);
+            close(r);
+            close(w);
+        }
     }
 
     #[test]

@@ -249,6 +249,16 @@ class ShellActivity : Activity(), Core.Listener {
     }
     private var barsNotes = 0
 
+    /**
+     * A flash not asked for (`flash`), into the log: into logcat always, and into the program's log
+     * for the first FLASH_NOTES of each run (onReady counts afresh), apart from lifeNote's hundred,
+     * which a long run uses up before the moments a device check reads these for.
+     */
+    private fun flashNote(line: String) {
+        if (core.running && flashNotes++ < FLASH_NOTES) core.note(line) else Log.i(Core.TAG, line)
+    }
+    private var flashNotes = 0
+
     private fun watchSystemBars(on: Boolean) {
         if (on == barsWatched) return
         try {
@@ -355,6 +365,7 @@ class ShellActivity : Activity(), Core.Listener {
 
     override fun onReady(w: Int, h: Int, layerTurn: Int) {
         barsNotes = 0
+        flashNotes = 0
         if (layerTurn != 0) Log.i(Core.TAG, "shell: the shared screen is the panel's, turned $layerTurn quarter(s) under the view")
         screen.attach(screenFile, w, h, layerTurn)
         // A program just started knows nothing of how the tablet is held: the next reading tells it.
@@ -426,15 +437,12 @@ class ShellActivity : Activity(), Core.Listener {
      */
     private fun flash() {
         if (flashRefused || !core.running) return
-        if (!hasWindowFocus() || lostFocus) {
-            // (something of the system's is over the app: the repaint that follows it brings its own)
-            lifeNote("shell: no flash asked for, the window has no focus")
-            return
-        }
-        if (screen.systemOver) {
-            // (the system's bar said it shows, and its window has not taken the focus yet: a word
-            // from the core read in that moment would flash over the system's drawing)
-            lifeNote("shell: no flash asked for, the system's window is over the app")
+        // (something of the system's is over the app, or the bar said it shows and its window has
+        // not taken the focus yet: a word from the core read in that moment would flash over the
+        // system's drawing, and the repaint that follows the system's window brings its own)
+        val why = SystemCover.noFlash(hasWindowFocus(), lostFocus, screen.systemOver)
+        if (why != null) {
+            flashNote("shell: no flash asked for, $why")
             return
         }
         try {
@@ -530,6 +538,8 @@ class ShellActivity : Activity(), Core.Listener {
         const val SYSTEM_BARS = "com.ratta.supernote.launcher.slidebarstatusbarstate"
         /** The bars' words a run writes into the program's log (barsNote): two a slide. */
         const val BARS_NOTES = 200
+        /** The flashes not asked for that a run writes into the program's log (flashNote). */
+        const val FLASH_NOTES = 100
     }
 
     // ---- keyboards and controllers ------------------------------------------------------------------

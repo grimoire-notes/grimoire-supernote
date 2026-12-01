@@ -8,7 +8,7 @@
 //! record is a frame of the contacts down, and the recognizer answers with the one-finger stream,
 //! the two-finger sessions (pinch, pan) and the gestures (two fingers down opens the Graph).
 
-use crate::flash::{Lifts, PenNow, EDGE_BAND_MM};
+use crate::flash::{AtEdges, Lifts, PenNow, EDGE_BAND_MM};
 use crate::penstats::PenStats;
 use crate::trace::{self, Trace};
 use crate::wire::{self, Record};
@@ -531,6 +531,19 @@ impl Pens {
         x >= self.w - (EDGE_BAND_MM * self.dpi / 25.4).round()
     }
 
+    /// A contact's y is at the top edge, where the system's status bar is pulled down from: the
+    /// same width down from the upright window's top (y under 60 at 300 dpi), the wire's y, since
+    /// the status bar stays there too.
+    fn in_top_band(&self, y: f32) -> bool {
+        y < (EDGE_BAND_MM * self.dpi / 25.4).round()
+    }
+
+    /// The touches at the right edge and the top edge, where the system's slides start, as the
+    /// second look at a staged clean asks about them (flash.rs, `finger_since_said`), at `now`.
+    pub(crate) fn at_edges(&self, now: u32) -> AtEdges {
+        self.lifts.at_edges(now, self.fingers)
+    }
+
     /// When the tip came down since this was last asked (now_ms, oldest first).
     pub(crate) fn take_downs(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.downs)
@@ -689,9 +702,11 @@ impl Pens {
         // (a further finger's lift leaves one down)
         self.fingers = !matches!(t.action, wire::TOUCH_UP | wire::TOUCH_CANCEL);
         // The flash waits a while after the touch ends, longer when it was at the right edge: it
-        // may be the start of the system's side menu or status bar (flash.rs, the notes, 4).
+        // may be the start of the system's side menu or status bar (flash.rs, the notes, 4). A
+        // touch there, or at the top edge, stops a staged clean too.
         let edge = t.fingers.iter().any(|f| self.in_edge_band(f.x));
-        self.lifts.touch(self.touch_at, t.action == wire::TOUCH_DOWN, edge, !self.fingers);
+        let top = t.fingers.iter().any(|f| self.in_top_band(f.y));
+        self.lifts.touch(self.touch_at, t.action == wire::TOUCH_DOWN, edge, top, !self.fingers);
         let mut out = TgOut::default();
         if t.action == wire::TOUCH_CANCEL {
             // The system took the contacts away (its own palm rejection as the pen comes near):
@@ -1428,6 +1443,51 @@ mod tests {
         p.reset();
         let g = p.pen_now(now_ms());
         assert!(!g.finger && g.edge_ms.is_none(), "{g:?}");
+    }
+
+    #[test]
+    fn the_touches_at_the_right_edge_and_the_top_edge_as_the_second_look_sees_them() {
+        let at = |id, x: f32, y: f32| Finger { id, x, y, major: 60.0, pressure: 0.5 };
+        let touch = |action, index, fingers: Vec<Finger>| Record::Touch(Touch { action, index, t_ns: 5_000_000, fingers });
+        let down = |x: f32, y: f32| vec![touch(wire::TOUCH_DOWN, 0, vec![at(0, x, y)])];
+        let tap = |x: f32, y: f32| vec![touch(wire::TOUCH_DOWN, 0, vec![at(0, x, y)]), touch(wire::TOUCH_UP, 0, vec![at(0, x, y)])];
+        // Pens on an upright window `w` x 2560 at `dpi`, after `records`: the second look's view
+        let after = |w: f32, dpi: f32, records: &[Record]| {
+            let (r, wr) = pipe();
+            let mut p = Pens { fd: r, w, h: 2560.0, dpi, ..Pens::default() };
+            assert_eq!(p.open(), 0);
+            send(wr, records);
+            drain(&mut p);
+            // SAFETY: closing the two descriptors this closure made.
+            unsafe { libc::close(r); libc::close(wr); }
+            p.at_edges(now_ms())
+        };
+        // a finger mid-panel, down or lifted: none of them (a palm before the tip, a page's tap)
+        assert_eq!(after(1920.0, 300.0, &down(960.0, 1300.0)), AtEdges::default());
+        assert_eq!(after(1920.0, 300.0, &tap(960.0, 1300.0)), AtEdges::default());
+        // the top edge, 60 pixels at 300 dpi (the status bars' fingers of 2026-12-01 landed at y 3
+        // to 17), and 64 at 320
+        for (y, top) in [(3.0, true), (17.0, true), (59.9, true), (60.0, false), (99.0, false)] {
+            let e = after(1920.0, 300.0, &down(1329.0, y));
+            assert_eq!((e.down, e.began_ms.is_some()), (top, top), "y {y}: {e:?}");
+            let e = after(1920.0, 300.0, &tap(1329.0, y));
+            assert_eq!((e.down, e.top_ms.is_some(), e.right_ms), (false, top, None), "y {y}: {e:?}");
+        }
+        assert!(after(1404.0, 320.0, &down(700.0, 63.0)).down);
+        assert!(!after(1404.0, 320.0, &down(700.0, 64.0)).down);
+        // the right-edge band, as the gate has it
+        let e = after(1920.0, 300.0, &down(1912.0, 673.0));
+        assert!(e.down && e.began_ms.is_some() && e.right_ms.is_none(), "{e:?}");
+        let e = after(1920.0, 300.0, &tap(1912.0, 673.0));
+        assert!(!e.down && e.right_ms.is_some() && e.top_ms.is_none(), "{e:?}");
+        assert!(!after(1404.0, 300.0, &down(1343.0, 673.0)).down);
+        // a tap mid-panel after one at the right edge: its end is kept, and a finger down elsewhere
+        // is none of them
+        let e = after(1920.0, 300.0, &[tap(1912.0, 673.0), down(960.0, 1300.0)].concat());
+        assert!(!e.down && e.right_ms.is_some(), "{e:?}");
+        // the system's cancel ends one as a lift does
+        let e = after(1920.0, 300.0, &[down(1329.0, 11.0), vec![touch(wire::TOUCH_CANCEL, 0, vec![])]].concat());
+        assert!(!e.down && e.top_ms.is_some(), "{e:?}");
     }
 
     #[test]

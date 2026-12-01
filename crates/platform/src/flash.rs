@@ -46,15 +46,20 @@
 //!    clean) also for FINGER_AWAY_MS after the last finger lifts or the system cancels the touch,
 //!    and for EDGE_AWAY_MS after a touch with a contact in the right-edge band (EDGE_BAND_MM of the
 //!    upright window): on 2026-12-01 the system decided its status bar 53 to 103 ms after a finger
-//!    landed at the top edge, and its side menu 66 to 283 ms after the slide's first contact. Both
-//!    holds end at rule 2's HOVER_CAP_MS, as the finger's own does, and a later touch never makes
-//!    either end sooner (`Lifts`). The side strip's keys hold nothing (a hand resting on the strip
-//!    sends them all the time: pens.rs). A flash the system's window covers waits under it (lib.rs,
-//!    panel_ours) and starts its burst again when the window is gone (`exposed`), so it follows the
-//!    exposure's repaint instead of going out while the system takes its window away. A region
-//!    clean is asked again once it is staged, just before the driver's call (lib.rs, clean_due): the
-//!    system's word read meanwhile, or a finger that came, stops it there (`finger_since_said`,
-//!    `stopped`). And each cover read is written down with what was going on (`system_came`).
+//!    landed at the top edge, and its side menu 66 to 283 ms after the slide's first contact. Each
+//!    of the two ends by itself, and only a touch's end starts it again, so rule 2's HOVER_CAP_MS
+//!    does not end them as it ends a finger's own (a hand resting on the glass is one touch, held
+//!    by rule 2): a clean the cap let go at a lift would meet a slide begun just before the cap.
+//!    Each outlasts the cap by its own length at most, so a hand that keeps lifting cannot hold a
+//!    flash for ever, and a later touch never makes either end sooner (`Lifts`). The side strip's
+//!    keys hold nothing (a hand resting on the strip sends them all the time: pens.rs). A flash the
+//!    system's window covers waits under it (lib.rs, panel_ours) and starts its burst again when
+//!    the window is gone (`exposed`), so it follows the exposure's repaint instead of going out
+//!    while the system takes its window away. A region clean is asked again once it is staged, just
+//!    before the driver's call (lib.rs, clean_due): the system's word read meanwhile stops it there,
+//!    and so does a finger at the right edge or the top edge, where the system's slides start
+//!    (`finger_since_said`, `stopped`); a finger anywhere else does not, since a stop costs the
+//!    panel's record. And each cover read is written down with what was going on (`system_came`).
 //!
 //! Every flash said is written down with how long the pen held it and when the tip last touched,
 //! beside the shell's line for the call (same clock), so the log shows each of the gate's choices.
@@ -86,8 +91,9 @@ pub(crate) const FINGER_AWAY_MS: u32 = 300;
 /// decided later still (once the strip has moved far enough), so this leaves room for one about
 /// 1.7 times slower than the slowest seen.
 pub(crate) const EDGE_AWAY_MS: u32 = 500;
-/// The right-edge band, in from the upright window's right edge (mm): 60 pixels at 300 dpi. The
-/// side-menu slides' contacts were 8 to 38 pixels in (x 1882 to 1912 of the Manta's 1920).
+/// The right-edge band, in from the upright window's right edge, and the top edge's, down from its
+/// top (mm): 60 pixels at 300 dpi. The side-menu slides' contacts were 8 to 38 pixels in (x 1882 to
+/// 1912 of the Manta's 1920), and the status bars' fingers landed 3 to 17 pixels down.
 pub(crate) const EDGE_BAND_MM: f32 = 5.08;
 /// Live ink this long before the word was said is still in the driver's queue when the flash
 /// comes (ms).
@@ -173,59 +179,104 @@ impl Hold {
 
 /// The gate (the module's notes, 2 and 4): what holds a flash back now, or None when it may go.
 /// `waited_ms` is how long it has been held against the pen near or a finger: since its first word,
-/// or since the pen's last touch when that is later.
+/// or since the pen's last touch when that is later. HOVER_CAP_MS of it ends those holds. The holds
+/// after a touch's end each end by themselves, so the cap does not end them: each outlasts it by
+/// its own length at most.
 pub(crate) fn gate(pen: &PenNow, waited_ms: u32) -> Option<Hold> {
     if pen.touching {
         return Some(Hold::Touching);
     }
     // (a pen near says something all the time, so a pen gone for under PEN_AWAY_MS is capped with
     // it: else hovering would hold for ever)
-    if waited_ms >= HOVER_CAP_MS {
-        return None;
+    if waited_ms < HOVER_CAP_MS {
+        if pen.near {
+            return Some(Hold::Near);
+        }
+        if pen.finger {
+            return Some(Hold::Finger);
+        }
+        if let Some(q) = pen.quiet_ms.filter(|&q| q < PEN_AWAY_MS) {
+            return Some(Hold::Lifted(q));
+        }
     }
-    if pen.near {
-        Some(Hold::Near)
-    } else if pen.finger {
-        Some(Hold::Finger)
-    } else if let Some(q) = pen.quiet_ms.filter(|&q| q < PEN_AWAY_MS) {
-        Some(Hold::Lifted(q))
-    } else if let Some(e) = pen.edge_ms.filter(|&e| e < EDGE_AWAY_MS) {
-        Some(Hold::EdgeLifted(e))
-    } else {
-        pen.finger_ms.filter(|&l| l < FINGER_AWAY_MS).map(Hold::FingerLifted)
+    // (only a touch's end starts these again, and a hand resting on the glass is one touch, held by
+    // `Finger` above: the cap ending them would let a clean go just as a slide begun before the cap
+    // lifts its first contact; their bound past the cap keeps a hand that keeps lifting from holding
+    // a flash for ever)
+    if let Some(e) = pen.edge_ms.filter(|&e| e < EDGE_AWAY_MS && waited_ms < HOVER_CAP_MS + EDGE_AWAY_MS) {
+        return Some(Hold::EdgeLifted(e));
     }
+    pen.finger_ms.filter(|&l| l < FINGER_AWAY_MS && waited_ms < HOVER_CAP_MS + FINGER_AWAY_MS).map(Hold::FingerLifted)
 }
 
 /// When the last finger lifted and when the last touch at the right edge ended, for the gate's
-/// holds after them (the module's notes, 4). pens.rs keeps one with the times its records were
-/// read; a test walks one with times of its own. A touch runs from its first finger down to its last
-/// lift or the system's cancel, and is the right edge's when any contact of any of its records was
-/// in the band (one that only moves there too: a slide's contact may land just short of it). Both
-/// times only ever move later, so a later touch elsewhere never ends the right edge's hold sooner.
+/// holds after them, and the touches at the two edges where the system's slides start, for the
+/// second look at a staged clean (the module's notes, 4). pens.rs keeps one with the times its
+/// records were read; a test walks one with times of its own. A touch runs from its first finger
+/// down to its last lift or the system's cancel, and is the right edge's (or the top edge's) when
+/// any contact of any of its records was in that band (one that only moves there too: a slide's
+/// contact may land just short of it). Each time is the read time of the record that set it, so
+/// they only ever move later, and a later touch elsewhere never ends the right edge's hold sooner.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Lifts {
-    /// the touch going on has had a contact in the band
+    /// the touch going on has had a contact in the right-edge band, or at the top edge
     edge_touch: bool,
+    top_touch: bool,
     /// when the last finger lifted, or the system cancelled the touch (now_ms), 0 for never
     lift_at: u32,
-    /// when the last touch at the right edge ended so (now_ms), 0 for never
+    /// when the last touch at the right edge ended so (now_ms), 0 for never; and at the top edge
     edge_at: u32,
+    top_at: u32,
+    /// when the touch going on, or the last, began (its first finger down; now_ms), 0 for not seen;
+    /// and when the last touch at either edge began
+    began_at: u32,
+    at_edges_began: u32,
+}
+
+/// The touches at the two edges where the system's own slides start, as the second look at a staged
+/// clean asks about them (`Flashes::finger_since_said`): the right-edge band (its side menu) and the
+/// top edge (its status bar), EDGE_BAND_MM each.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct AtEdges {
+    /// a finger is down, and the touch going on has had a contact at one of the two edges
+    pub down: bool,
+    /// since the last touch at either edge began (ms): its first finger down; None for not seen
+    pub began_ms: Option<u32>,
+    /// since a touch at the right edge last ended (ms), and one at the top edge; None for never
+    pub right_ms: Option<u32>,
+    pub top_ms: Option<u32>,
 }
 
 impl Lifts {
-    /// A touch record read at `now`: `first`, its first finger came down (TOUCH_DOWN); `edge`, a
-    /// contact of it is in the band; `ended`, the last finger lifted or the system cancelled it.
-    pub(crate) fn touch(&mut self, now: u32, first: bool, edge: bool, ended: bool) {
+    /// A touch record read at `now`: `first`, its first finger came down (TOUCH_DOWN); `edge` and
+    /// `top`, a contact of it is in the right-edge band, or at the top edge; `ended`, the last
+    /// finger lifted or the system cancelled it. (`now` is always the newest read time, so each
+    /// time is kept as it comes: picking the later of two by the clock's half turn took one more
+    /// than 24.8 days after the last for an older one, and left that hold off for as long again.)
+    pub(crate) fn touch(&mut self, now: u32, first: bool, edge: bool, top: bool, ended: bool) {
         let now = now.max(1);
-        if first && std::mem::take(&mut self.edge_touch) {
-            // (a touch at the right edge that never had its end: over when the next one began)
-            self.edge_at = later(self.edge_at, now);
+        if first {
+            // (a touch at an edge that never had its end: over when the next one began)
+            if std::mem::take(&mut self.edge_touch) {
+                self.edge_at = now;
+            }
+            if std::mem::take(&mut self.top_touch) {
+                self.top_at = now;
+            }
+            self.began_at = now;
         }
         self.edge_touch |= edge;
+        self.top_touch |= top;
+        if edge || top {
+            self.at_edges_began = self.began_at;
+        }
         if ended {
-            self.lift_at = later(self.lift_at, now);
+            self.lift_at = now;
             if std::mem::take(&mut self.edge_touch) {
-                self.edge_at = later(self.edge_at, now);
+                self.edge_at = now;
+            }
+            if std::mem::take(&mut self.top_touch) {
+                self.top_at = now;
             }
         }
     }
@@ -234,20 +285,21 @@ impl Lifts {
     /// days and more) is none, not a lift just now: no touch at the right edge for that long must
     /// not hold every flash to the cap.
     pub(crate) fn since(&self, now: u32, down: bool) -> (Option<u32>, Option<u32>) {
-        let since = |at: u32| {
-            let ms = now.wrapping_sub(at) as i32;
-            match at {
-                0 => None,
-                _ if ms >= 0 => Some(ms as u32),
-                _ if ms > -1000 => Some(0),
-                _ => None,
-            }
-        };
-        (if down { None } else { since(self.lift_at) }, since(self.edge_at))
+        (if down { None } else { ms_since(now, self.lift_at) }, ms_since(now, self.edge_at))
+    }
+    /// The touches at the two edges at `now` (`AtEdges`); `down`: a finger is down now.
+    pub(crate) fn at_edges(&self, now: u32, down: bool) -> AtEdges {
+        AtEdges {
+            down: down && (self.edge_touch || self.top_touch),
+            began_ms: ms_since(now, self.at_edges_began),
+            right_ms: ms_since(now, self.edge_at),
+            top_ms: ms_since(now, self.top_at),
+        }
     }
     /// After a wake: a touch from before the sleep never gets its end, and is nobody's now.
     pub(crate) fn reset(&mut self) {
         self.edge_touch = false;
+        self.top_touch = false;
     }
     /// When the last finger lifted (now_ms), and whether that touch was the right edge's (the
     /// cover line, `system_came`).
@@ -256,12 +308,15 @@ impl Lifts {
     }
 }
 
-/// The later of two times of now_ms (0 for never), over the clock's wrap.
-fn later(a: u32, b: u32) -> u32 {
-    if a == 0 || (b.wrapping_sub(a) as i32) > 0 {
-        b
-    } else {
-        a
+/// Since `at` (now_ms, 0 for never) at `now` (ms): a time read a moment after `now` was taken is 0
+/// ms ago, and one from before the clock's last half turn is none (`Lifts::since`).
+fn ms_since(now: u32, at: u32) -> Option<u32> {
+    let ms = now.wrapping_sub(at) as i32;
+    match at {
+        0 => None,
+        _ if ms >= 0 => Some(ms as u32),
+        _ if ms > -1000 => Some(0),
+        _ => None,
     }
 }
 
@@ -377,7 +432,8 @@ pub(crate) struct Flashes {
 
 /// The word `poll` just gave: its line in the notes, its place in a row of repairs, the line's
 /// end (the time, the hold, the last touch), the window it replaced, and the flash it was (put
-/// back when the clean is stopped before the driver: `stopped`).
+/// back when the clean is stopped before the driver: `stopped`), when it was said and how long
+/// the gate had held it by then (`Pending::waited`: the second look counts on from it).
 #[derive(Debug)]
 struct LastSaid {
     line: String,
@@ -385,6 +441,8 @@ struct LastSaid {
     rest: String,
     before: Option<Window>,
     pending: Pending,
+    at: u32,
+    waited: u32,
 }
 
 /// What the said line adds of the fingers (the module's notes, 4): the last lift, when it was
@@ -455,7 +513,8 @@ impl Flashes {
         if p.burst_left(now) > 0 || (p.repair > 0 && waking) {
             return false;
         }
-        if let Some(hold) = gate(pen, p.waited(now, pen)) {
+        let waited_now = p.waited(now, pen);
+        if let Some(hold) = gate(pen, waited_now) {
             let first = p.held_at.is_none();
             if first {
                 p.held_at = Some(now);
@@ -491,21 +550,34 @@ impl Flashes {
             }
         }
         let before = self.window.replace(w);
-        self.last_said = Some(LastSaid { line, repair: p.repair, rest, before, pending: p });
+        self.last_said = Some(LastSaid { line, repair: p.repair, rest, before, pending: p, at: now, waited: waited_now });
         true
     }
 
     /// The word `poll` just gave, asked again once its region clean is staged, just before the
-    /// driver's call (lib.rs, clean_due; the module's notes, 4): what of the fingers holds it now,
-    /// with its wait counted as `poll` counts it (so the cap still ends it, and a hand resting on
-    /// the glass cannot keep a clean staged and stopped over and over). A finger that came down in
-    /// the staging may be the start of the system's side menu or status bar. The pen is not asked:
-    /// a region clean meets it without harm (the module's last note), and a clean stopped there
-    /// costs the panel's record (screen.rs, `region_clean_with`), which live ink by the rule needs.
-    pub(crate) fn finger_since_said(&self, now: u32, pen: &PenNow) -> Option<Hold> {
+    /// driver's call (lib.rs, clean_due; the module's notes, 4): why it must not go now, when a
+    /// touch at the right edge or the top edge (`edges`, where the system's side menu and status bar
+    /// start) holds it under the gate's rules. One that came down in the staging may be the start
+    /// of either. A finger anywhere else is not asked, nor is the pen: a region clean meets them
+    /// without harm (the module's last note), and a clean stopped there costs the panel's record
+    /// (screen.rs, `region_clean_with`), which live ink by the rule needs.
+    ///
+    /// The wait is `poll`'s, counted on through the staging, so the cap's word on a finger down
+    /// stands: a tip that lands meanwhile does not count it again, and a hand resting at an edge
+    /// cannot keep a clean staged and stopped over and over. A touch at an edge that began since
+    /// the word is no hand the cap let the clean go under: it is asked as for a fresh flash.
+    pub(crate) fn finger_since_said(&self, now: u32, edges: &AtEdges) -> Option<String> {
         let said = self.last_said.as_ref()?;
-        let fingers = PenNow { touching: false, near: false, quiet_ms: None, ..*pen };
-        gate(&fingers, said.pending.waited(now, pen))
+        let since_said = ago(now, said.at);
+        // (one read in the word's own millisecond was read before it: the gate saw it)
+        let fresh = edges.began_ms.is_some_and(|b| b < since_said);
+        let waited = if fresh { 0 } else { said.waited.saturating_add(since_said) };
+        let fingers = PenNow { finger: edges.down, finger_ms: edges.top_ms, edge_ms: edges.right_ms, ..PenNow::default() };
+        gate(&fingers, waited).map(|hold| match hold {
+            Hold::Finger => "a finger at the right edge or the top edge".to_string(),
+            Hold::FingerLifted(ms) => format!("finger lifted at the top edge {ms} ms"),
+            hold => hold.why(),
+        })
     }
 
     /// What `poll` just said went nowhere: the region clean was staged and stopped before the
@@ -632,13 +704,16 @@ impl Flashes {
             } else {
                 let waited = p.waited(now, pen);
                 let cap = HOVER_CAP_MS.saturating_sub(waited);
+                // (a hold after a touch's end runs to its own end, or to its own length past the
+                // cap when that comes sooner: `gate`; never a look every millisecond past the cap)
+                let past_cap = |hold: u32| (HOVER_CAP_MS + hold).saturating_sub(waited);
                 // (no record comes when a hold after a lift runs out: the loop looks again then,
                 // and the next poll names the next hold, if any)
                 match gate(pen, waited) {
                     Some(Hold::Touching) => {}
                     Some(Hold::Lifted(q)) => by(cap.min(PEN_AWAY_MS - q)),
-                    Some(Hold::EdgeLifted(e)) => by(cap.min(EDGE_AWAY_MS - e)),
-                    Some(Hold::FingerLifted(l)) => by(cap.min(FINGER_AWAY_MS - l)),
+                    Some(Hold::EdgeLifted(e)) => by((EDGE_AWAY_MS - e).min(past_cap(EDGE_AWAY_MS))),
+                    Some(Hold::FingerLifted(l)) => by((FINGER_AWAY_MS - l).min(past_cap(FINGER_AWAY_MS))),
                     Some(Hold::Near) | Some(Hold::Finger) => by(cap),
                     None => by(0),
                 }
@@ -1121,7 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_holds_after_a_fingers_lift_and_longer_after_a_touch_at_the_right_edge_under_the_same_cap() {
+    fn the_gate_holds_after_a_fingers_lift_and_longer_after_a_touch_at_the_right_edge_past_the_cap_by_their_own_length() {
         // the last finger's lift, or the system's cancel: FINGER_AWAY_MS
         assert_eq!(gate(&finger_lifted(0), 0), Some(Hold::FingerLifted(0)));
         assert_eq!(gate(&finger_lifted(FINGER_AWAY_MS - 1), 0), Some(Hold::FingerLifted(FINGER_AWAY_MS - 1)));
@@ -1133,11 +1208,24 @@ mod tests {
         // a later touch elsewhere: the right edge's still holds and is named, then the lift's
         assert_eq!(gate(&PenNow { finger_ms: Some(10), edge_ms: Some(400), ..away() }, 0), Some(Hold::EdgeLifted(400)));
         assert_eq!(gate(&PenNow { finger_ms: Some(10), edge_ms: Some(EDGE_AWAY_MS), ..away() }, 0), Some(Hold::FingerLifted(10)));
-        // the cap of a finger down, for both; a touching pen holds whatever the wait
-        for pen in [finger_lifted(0), edge_lifted(0), PenNow { finger: true, ..away() }] {
-            assert!(gate(&pen, HOVER_CAP_MS - 1).is_some(), "{pen:?}");
-            assert_eq!(gate(&pen, HOVER_CAP_MS), None, "{pen:?}");
-        }
+        // the cap ends a finger down, and not the holds after a touch's end, which each outlast it
+        // by its own length at most (a hand that keeps lifting holds no longer: port issue #10's
+        // review); a touching pen holds whatever the wait
+        let finger = PenNow { finger: true, ..away() };
+        assert_eq!(gate(&finger, HOVER_CAP_MS - 1), Some(Hold::Finger));
+        assert_eq!(gate(&finger, HOVER_CAP_MS), None);
+        assert_eq!(gate(&finger_lifted(0), HOVER_CAP_MS), Some(Hold::FingerLifted(0)));
+        assert_eq!(gate(&finger_lifted(0), HOVER_CAP_MS + FINGER_AWAY_MS - 1), Some(Hold::FingerLifted(0)));
+        assert_eq!(gate(&finger_lifted(0), HOVER_CAP_MS + FINGER_AWAY_MS), None);
+        assert_eq!(gate(&edge_lifted(0), HOVER_CAP_MS), Some(Hold::EdgeLifted(0)));
+        assert_eq!(gate(&edge_lifted(0), HOVER_CAP_MS + EDGE_AWAY_MS - 1), Some(Hold::EdgeLifted(0)));
+        assert_eq!(gate(&edge_lifted(0), HOVER_CAP_MS + EDGE_AWAY_MS), None);
+        // past the cap: the lift's where the right edge's has run out; and near, a finger down and
+        // the pen gone a moment hold nothing, so a hold after a touch's end is named
+        assert_eq!(gate(&PenNow { finger_ms: Some(10), edge_ms: Some(EDGE_AWAY_MS), ..away() }, HOVER_CAP_MS + 200), Some(Hold::FingerLifted(10)));
+        let all = PenNow { near: true, finger: true, quiet_ms: Some(200), finger_ms: None, edge_ms: Some(40), ..away() };
+        assert_eq!(gate(&all, HOVER_CAP_MS - 1), Some(Hold::Near));
+        assert_eq!(gate(&all, HOVER_CAP_MS), Some(Hold::EdgeLifted(40)));
         assert_eq!(gate(&PenNow { touching: true, ..edge_lifted(0) }, 10 * HOVER_CAP_MS), Some(Hold::Touching));
         // named first: near, a finger down, the pen gone a moment
         assert_eq!(gate(&PenNow { near: true, ..edge_lifted(0) }, 0), Some(Hold::Near));
@@ -1155,38 +1243,38 @@ mod tests {
         let mut l = Lifts::default();
         assert_eq!((l.since(1000, false), l.last()), ((None, None), None), "no touch yet");
         // a touch elsewhere: nothing while it is down, then from its lift
-        l.touch(900, true, false, false);
-        l.touch(950, false, false, false);
+        l.touch(900, true, false, false, false);
+        l.touch(950, false, false, false, false);
         assert_eq!(l.since(960, true), (None, None));
-        l.touch(1000, false, false, true);
+        l.touch(1000, false, false, false, true);
         assert_eq!(l.since(1000, false), (Some(0), None));
         assert_eq!(l.since(1299, false), (Some(299), None));
         // one with a contact in the band, also one that only moved there: both from its end
-        l.touch(2000, true, false, false);
-        l.touch(2050, false, true, false);
-        l.touch(2080, false, false, false);
-        l.touch(2100, false, false, true);
+        l.touch(2000, true, false, false, false);
+        l.touch(2050, false, true, false, false);
+        l.touch(2080, false, false, false, false);
+        l.touch(2100, false, false, false, true);
         assert_eq!(l.since(2101, false), (Some(1), Some(1)));
         assert_eq!(l.last(), Some((2100, true)));
         // a touch elsewhere after it: the lift's time moves on, and the right edge's hold does not
         // end any sooner
-        l.touch(2200, true, false, false);
-        l.touch(2300, false, false, true);
+        l.touch(2200, true, false, false, false);
+        l.touch(2300, false, false, false, true);
         assert_eq!(l.since(2301, false), (Some(1), Some(201)));
         assert_eq!(l.last(), Some((2300, false)));
         // the system's cancel ends a touch as its last lift does
-        l.touch(3000, true, true, false);
-        l.touch(3010, false, false, true);
+        l.touch(3000, true, true, false, false);
+        l.touch(3010, false, false, false, true);
         assert_eq!(l.since(3010, false), (Some(0), Some(0)));
         // a touch at the right edge that never had its end is over when the next one begins
-        l.touch(4000, true, true, false);
-        l.touch(4500, true, false, false);
+        l.touch(4000, true, true, false, false);
+        l.touch(4500, true, false, false, false);
         assert_eq!(l.since(4600, true), (None, Some(100)));
-        l.touch(4600, false, false, true);
+        l.touch(4600, false, false, false, true);
         // after a wake, a touch from before the sleep is no touch at the right edge
-        l.touch(5000, true, true, false);
+        l.touch(5000, true, true, false, false);
         l.reset();
-        l.touch(5100, false, false, true);
+        l.touch(5100, false, false, false, true);
         assert_eq!(l.since(5100, false), (Some(0), Some(600)));
         // a record read a moment after `now` was taken is now; one from before the clock's last
         // half turn is none (a right edge untouched for 25 days must not hold every flash)
@@ -1194,12 +1282,84 @@ mod tests {
         assert_eq!(l.since(5100u32.wrapping_add(1 << 31), false), (None, None));
         // over the clock's wrap, and its 0 kept as a time
         let mut l = Lifts::default();
-        l.touch(u32::MAX - 5, true, true, false);
-        l.touch(u32::MAX - 1, false, false, true);
+        l.touch(u32::MAX - 5, true, true, false, false);
+        l.touch(u32::MAX - 1, false, false, false, true);
         assert_eq!(l.since(3, false), (Some(5), Some(5)));
-        l.touch(0, true, false, false);
-        l.touch(0, false, false, true);
+        l.touch(0, true, false, false, false);
+        l.touch(0, false, false, false, true);
         assert_eq!(l.since(2, false), (Some(1), Some(4)));
+    }
+
+    #[test]
+    fn a_touch_more_than_half_the_clocks_turn_after_the_last_is_written_down() {
+        // (the later of two times was once picked by the clock's half turn, so a time 24.8 days or
+        // more after the one before lost to it: no hold for as long again)
+        let day = 86_400_000u32;
+        // a slide's contact at the right edge 25 days after the last touch at the right edge, in one
+        // run of the core: its end holds, and its lift is the last
+        let mut l = Lifts::default();
+        l.touch(1000, true, true, false, false);
+        l.touch(1100, false, false, false, true);
+        let later = 1100u32.wrapping_add(25 * day);
+        assert!(later.wrapping_sub(1100) > 1 << 31);
+        l.touch(later, true, true, false, false);
+        l.touch(later + 50, false, false, false, true);
+        assert_eq!(l.since(later + 60, false), (Some(10), Some(10)));
+        assert_eq!(l.last(), Some((later + 50, true)));
+        assert_eq!(l.at_edges(later + 60, false).right_ms, Some(10));
+        // taps elsewhere every day meanwhile, and none at the right edge: the same
+        let mut l = Lifts::default();
+        l.touch(1000, true, true, false, false);
+        l.touch(1100, false, false, false, true);
+        for d in 1..25 {
+            l.touch(1100 + d * day, true, false, false, false);
+            l.touch(1100 + d * day + 20, false, false, false, true);
+        }
+        l.touch(later, true, true, false, false);
+        l.touch(later + 50, false, false, false, true);
+        assert_eq!(l.since(later + 60, false), (Some(10), Some(10)));
+        // and no lift at all for that long: the lift's hold is back too
+        let mut l = Lifts::default();
+        l.touch(1000, true, false, false, false);
+        l.touch(1100, false, false, false, true);
+        l.touch(later, true, false, true, false);
+        l.touch(later + 50, false, false, false, true);
+        assert_eq!(l.since(later + 60, false), (Some(10), None));
+        assert_eq!(l.at_edges(later + 60, false).top_ms, Some(10));
+    }
+
+    #[test]
+    fn the_touches_at_the_two_edges_where_the_systems_slides_start() {
+        let mut l = Lifts::default();
+        assert_eq!(l.at_edges(1000, false), AtEdges::default(), "no touch yet");
+        // a touch elsewhere is none of them
+        l.touch(1000, true, false, false, false);
+        assert_eq!(l.at_edges(1010, true), AtEdges::default());
+        l.touch(1050, false, false, false, true);
+        assert_eq!(l.at_edges(1060, false), AtEdges::default());
+        // a finger landing at the top edge: down, from its first down; then from its end
+        l.touch(2000, true, false, true, false);
+        assert_eq!(l.at_edges(2030, true), AtEdges { down: true, began_ms: Some(30), right_ms: None, top_ms: None });
+        l.touch(2040, false, false, false, true);
+        assert_eq!(l.at_edges(2050, false), AtEdges { down: false, began_ms: Some(50), right_ms: None, top_ms: Some(10) });
+        // one that only moves into the right-edge band: from its own first down, not from the move
+        l.touch(3000, true, false, false, false);
+        l.touch(3080, false, true, false, false);
+        assert_eq!(l.at_edges(3100, true), AtEdges { down: true, began_ms: Some(100), right_ms: None, top_ms: Some(1060) });
+        l.touch(3120, false, false, false, true);
+        assert_eq!(l.at_edges(3130, false), AtEdges { down: false, began_ms: Some(130), right_ms: Some(10), top_ms: Some(1090) });
+        // a touch elsewhere after them: a finger down there is none of them, and their times stay
+        l.touch(4000, true, false, false, false);
+        assert_eq!(l.at_edges(4010, true), AtEdges { down: false, began_ms: Some(1010), right_ms: Some(890), top_ms: Some(1970) });
+        l.touch(4020, false, false, false, true);
+        // any end ends one (the last lift's, or the system's cancel); after a wake, a touch from
+        // before the sleep is none of them
+        l.touch(5000, true, false, true, false);
+        l.touch(5010, false, false, false, true);
+        assert_eq!(l.at_edges(5010, false).top_ms, Some(0));
+        l.touch(6000, true, true, true, false);
+        l.reset();
+        assert!(!l.at_edges(6010, true).down);
     }
 
     #[test]
@@ -1216,8 +1376,13 @@ mod tests {
         assert_eq!(f.wake_in(at, &PenNow { finger_ms: Some(10), edge_ms: Some(450), ..away() }, false), Some(EDGE_AWAY_MS - 450));
         // the pen gone a moment and a lift at the edge: the pen's first
         assert_eq!(f.wake_in(at, &PenNow { quiet_ms: Some(900), ..edge_lifted(10) }, false), Some(PEN_AWAY_MS - 900));
-        // never past the cap
-        assert_eq!(f.wake_in(t + HOVER_CAP_MS - 20, &edge_lifted(0), false), Some(20));
+        // at its own end, also past the cap, or its own length past the cap when that is sooner; and
+        // past that, due (never a look every millisecond)
+        assert_eq!(f.wake_in(t + HOVER_CAP_MS - 20, &edge_lifted(0), false), Some(EDGE_AWAY_MS));
+        assert_eq!(f.wake_in(t + HOVER_CAP_MS + 100, &edge_lifted(50), false), Some(EDGE_AWAY_MS - 100));
+        assert_eq!(f.wake_in(t + HOVER_CAP_MS + 300, &edge_lifted(0), false), Some(EDGE_AWAY_MS - 300));
+        assert_eq!(f.wake_in(t + HOVER_CAP_MS + 100, &finger_lifted(0), false), Some(FINGER_AWAY_MS - 100));
+        assert_eq!(f.wake_in(t + HOVER_CAP_MS + FINGER_AWAY_MS, &finger_lifted(0), false), Some(1));
         // looked at again when it ends, it goes, and its line names the lift
         assert!(!f.poll(at + 399, &edge_lifted(499), false));
         assert!(f.poll(at + 400, &edge_lifted(500), false));
@@ -1239,16 +1404,30 @@ mod tests {
             f.notes.last().unwrap(),
             &format!("display: a flash said at {} ms after waiting {} ms for the pen; last touch 60000 ms ago; let go by the 5000 ms cap (finger)", t + HOVER_CAP_MS, HOVER_CAP_MS - FLASH_AFTER_MS)
         );
-        // a hold after a lift, with the lift named
+        // a hold after a lift is not the cap's to end (a slide's first contact lifting just before
+        // the cap: port issue #10's review): it holds past it, by its own length at most, so lifts
+        // that keep coming are let go there, with the lift named
         f.want(t + 10_000);
-        assert!(f.poll(t + 10_000 + HOVER_CAP_MS, &edge_lifted(30), false));
+        let at_cap = t + 10_000 + HOVER_CAP_MS;
+        assert!(!f.poll(at_cap, &edge_lifted(30), false));
+        assert_eq!(f.notes.last().unwrap(), "display: a flash waits for the pen (finger lifted at the right edge 30 ms)");
+        assert!(!f.poll(at_cap + EDGE_AWAY_MS - 1, &edge_lifted(30), false));
+        assert!(f.poll(at_cap + EDGE_AWAY_MS, &edge_lifted(30), false));
         assert_eq!(
             f.notes.last().unwrap(),
             &format!(
-                "display: a flash said at {} ms after waiting 0 ms for the pen; last touch 60000 ms ago; the last finger lifted 30 ms before, at the right edge; let go by the 5000 ms cap (finger lifted at the right edge 30 ms)",
-                t + 10_000 + HOVER_CAP_MS
+                "display: a flash said at {} ms after waiting {EDGE_AWAY_MS} ms for the pen; last touch 60000 ms ago; the last finger lifted 30 ms before, at the right edge; let go by the 5000 ms cap (finger lifted at the right edge 30 ms)",
+                at_cap + EDGE_AWAY_MS
             )
         );
+        // one lift before the cap: held to its own end, past the cap, and gone then with no word of
+        // the cap
+        f.want(t + 20_000);
+        let at_cap = t + 20_000 + HOVER_CAP_MS;
+        assert!(!f.poll(at_cap, &edge_lifted(30), false));
+        assert!(!f.poll(at_cap + 469, &edge_lifted(499), false));
+        assert!(f.poll(at_cap + 470, &edge_lifted(500), false));
+        assert!(!f.notes.last().unwrap().contains("cap"), "{:?}", f.notes);
     }
 
     /// Port issue #10's slide (2026-12-01 12:23:21), as the system's log and Grimoire's have it, in
@@ -1274,7 +1453,7 @@ mod tests {
             let now = P.wrapping_add_signed(ms);
             for &(at, x, first, ended) in &records {
                 if at == ms {
-                    l.touch(now, first, band(x), ended);
+                    l.touch(now, first, band(x), false, ended);
                     down = !ended;
                 }
             }
@@ -1390,11 +1569,11 @@ mod tests {
         for ms in want.min(s.contacts[0].1)..s.cover {
             for &(x, d, u) in s.contacts {
                 if ms == d + 1 {
-                    l.touch(at(ms), true, band(x), false);
+                    l.touch(at(ms), true, band(x), false, false);
                     down = true;
                 }
                 if u != i32::MAX && ms == u + 1 {
-                    l.touch(at(ms), false, band(x), true);
+                    l.touch(at(ms), false, band(x), false, true);
                     down = false;
                 }
             }
@@ -1415,7 +1594,7 @@ mod tests {
             }
         }
         if s.shell_cover {
-            l.touch(at(s.cover), false, false, true);
+            l.touch(at(s.cover), false, false, false, true);
             down = false;
         }
         let (finger_ms, edge_ms) = l.since(at(s.cover), down);
@@ -1507,19 +1686,25 @@ mod tests {
         let said = t + 2000;
         assert!(f.poll(said, &finger_lifted(FINGER_AWAY_MS), false));
         assert_eq!(f.said, 2);
-        // asked again once staged: a finger that came down meanwhile holds it, and so does a tap's
-        // lift; the pen is not asked
-        assert_eq!(f.finger_since_said(said + 80, &down), Some(Hold::Finger));
-        assert_eq!(f.finger_since_said(said + 80, &edge_lifted(3)), Some(Hold::EdgeLifted(3)));
-        for pen in [touching(), near(0), lifted(0), finger_lifted(FINGER_AWAY_MS), away()] {
-            assert_eq!(f.finger_since_said(said + 80, &pen), None, "{pen:?}");
+        // asked again once staged: a finger at the right edge or the top edge that came down
+        // meanwhile holds it, and so does the end of a touch there; a finger anywhere else, which
+        // `AtEdges` leaves out, does not (the pen is not asked at all)
+        let came = AtEdges { down: true, began_ms: Some(40), ..AtEdges::default() };
+        assert_eq!(f.finger_since_said(said + 80, &came).as_deref(), Some("a finger at the right edge or the top edge"));
+        let right = AtEdges { began_ms: Some(50), right_ms: Some(3), ..AtEdges::default() };
+        assert_eq!(f.finger_since_said(said + 80, &right).as_deref(), Some("finger lifted at the right edge 3 ms"));
+        let top = AtEdges { began_ms: Some(50), top_ms: Some(3), ..AtEdges::default() };
+        assert_eq!(f.finger_since_said(said + 80, &top).as_deref(), Some("finger lifted at the top edge 3 ms"));
+        let long_ago = AtEdges { began_ms: Some(5000), right_ms: Some(EDGE_AWAY_MS), top_ms: Some(FINGER_AWAY_MS), down: false };
+        for edges in [AtEdges::default(), long_ago] {
+            assert_eq!(f.finger_since_said(said + 80, &edges), None, "{edges:?}");
         }
-        f.stopped(said + 80, "finger");
+        f.stopped(said + 80, "a finger at the right edge or the top edge");
         assert_eq!(f.said, 1);
         assert_eq!(f.window, window, "the earlier flash's window is back");
         assert_eq!(
             f.notes.last().unwrap(),
-            &format!("display: a region clean stopped before the driver (finger) at {said} ms after waiting 700 ms for the pen; last touch 60000 ms ago; the last finger lifted 300 ms before")
+            &format!("display: a region clean stopped before the driver (a finger at the right edge or the top edge) at {said} ms after waiting 700 ms for the pen; last touch 60000 ms ago; the last finger lifted 300 ms before")
         );
         // it waits again from its first word (the cap counts from it) and its hold's start
         assert!(!f.poll(said + 100, &down, false));
@@ -1531,14 +1716,28 @@ mod tests {
             "{:?}",
             f.notes
         );
-        // the cap: a hand resting on the glass cannot keep a clean staged and stopped for ever
+        // the cap: a hand resting at an edge since before the word cannot keep a clean staged and
+        // stopped for ever: the second look counts on from the gate's wait (port issue #10's review:
+        // it took the pen as it was then, so a tip that landed in the staging counted the wait
+        // again, and the hold the cap had let go stopped the clean)
         f.want(t + 10_000);
-        assert!(f.poll(t + 10_000 + HOVER_CAP_MS, &down, false), "the gate's cap");
-        assert_eq!(f.finger_since_said(t + 10_000 + HOVER_CAP_MS + 80, &down), None, "and the second look's");
+        let at_cap = t + 10_000 + HOVER_CAP_MS;
+        assert!(f.poll(at_cap, &down, false), "the gate's cap");
+        let resting = AtEdges { down: true, began_ms: Some(HOVER_CAP_MS + 2000), ..AtEdges::default() };
+        assert_eq!(f.finger_since_said(at_cap + 80, &resting), None, "and the second look's");
+        // its end in the staging holds as at the gate, past the cap by its own length at most
+        let ended = AtEdges { down: false, began_ms: Some(HOVER_CAP_MS + 2000), right_ms: Some(10), top_ms: None };
+        assert_eq!(f.finger_since_said(at_cap + 80, &ended).as_deref(), Some("finger lifted at the right edge 10 ms"));
+        assert_eq!(f.finger_since_said(at_cap + EDGE_AWAY_MS, &ended), None);
+        // a touch at an edge that began since the word is no hand the cap let it go under: it holds
+        let fresh = AtEdges { down: true, began_ms: Some(30), ..AtEdges::default() };
+        assert_eq!(f.finger_since_said(at_cap + 80, &fresh).as_deref(), Some("a finger at the right edge or the top edge"));
+        let tapped = AtEdges { down: false, began_ms: Some(30), top_ms: Some(5), right_ms: None };
+        assert_eq!(f.finger_since_said(at_cap + EDGE_AWAY_MS, &tapped).as_deref(), Some("finger lifted at the top edge 5 ms"));
         // nothing said: nothing to ask, nothing to take back
         let mut f = Flashes::default();
-        assert_eq!(f.finger_since_said(t, &down), None);
-        f.stopped(t, "finger");
+        assert_eq!(f.finger_since_said(t, &fresh), None);
+        f.stopped(t, "a finger at the right edge or the top edge");
         assert!(f.pending.is_none() && f.notes.is_empty());
     }
 
