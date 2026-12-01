@@ -1,14 +1,17 @@
 package io.github.ganten1998.grimoire.shell
 
+import java.io.File
+import java.io.FileOutputStream
 import java.io.OutputStream
 
 /**
- * One run's log file (Core.start makes it): the program's lines (LogPump) and the shell's notes for
- * the run, each line in one write. It is opened at the start, just after the last run's log was set
- * aside, and kept open: a note the run writes late (its end, a program that did not leave in time)
- * lands in its own log even when a later start has set that aside under the last run's name. (An
+ * One run's log file (Core.start makes it, begin()): the program's lines (LogPump) and the shell's
+ * notes for the run, each line in one write. It is opened at the start, just after the last run's log
+ * was set aside, and kept open: a note the run writes late (its end, a program that did not leave in
+ * time) lands in its own log even when a later start has set that aside under the last run's name. (An
  * activity that is gone can still be ending its program while the next one's Core starts; by the
- * log's name, that note would land in the next run's log.)
+ * log's name, that note would land in the next run's log.) A start that fails takes the file it made
+ * away again (failed()), so the last run's log stays the last run's.
  *
  * The file is the log's second home, never a reason to stop: a file that cannot be opened, or that
  * fails a write, is said to `report` (the system's log), and what comes meanwhile goes to the system's
@@ -20,7 +23,13 @@ import java.io.OutputStream
  * Context-free, so the tests can fail its file. Times are the caller's clock (uptime ms in the app).
  * Its writers are on several threads (the log thread, the main thread, the end thread), one at a time.
  */
-class RunLog(private val open: () -> OutputStream, private val report: (String) -> Unit, private val clock: () -> Long) {
+class RunLog(
+    private val open: () -> OutputStream,
+    private val report: (String) -> Unit,
+    private val clock: () -> Long,
+    /** Takes the file away (failed()): nothing, unless the file is the start's own (begin()). */
+    private val remove: () -> Unit = { },
+) {
     private var out: OutputStream? = null
     /** Since when the file takes no lines (the caller's clock), NONE while it takes them; and why. */
     private var stoppedAt = NONE
@@ -89,11 +98,19 @@ class RunLog(private val open: () -> OutputStream, private val report: (String) 
         if (writers > 0 && --writers == 0) shut()
     }
 
-    /** Closed now, whoever was still to write (a start that failed). */
+    /**
+     * The start failed (Core.start: the program could not be started, or not served): closed now,
+     * whoever was still to write, and the file the start made taken away. Left there, even empty, it
+     * would be the live log at the next start (Try again, or a resume), which sets the live log aside
+     * under the last run's name, over the log of the run before: the one a report needs, often a
+     * crash's. What the file held (the start's notes, the program's first lines) went to the system's
+     * log too.
+     */
     @Synchronized
-    fun close() {
+    fun failed() {
         writers = 0
         shut()
+        try { remove() } catch (_: Throwable) { }
     }
 
     private fun shut() {
@@ -108,5 +125,18 @@ class RunLog(private val open: () -> OutputStream, private val report: (String) 
         const val RETRY_MS = 5_000L
         /** The most failures and returns said. */
         private const val REPORTS_MAX = 16
+
+        /**
+         * A start's log (Core.start): the live log set aside under the last run's name, once (the one
+         * there before is gone), and this run's opened under the live log's. A start that fails says so
+         * (failed()), and the next start then finds no live log to set aside: the last run's stays. Only
+         * a file the start made is its own to take away: one a failed rename left under the live log's
+         * name is still the last run's.
+         */
+        fun begin(live: File, last: File, report: (String) -> Unit, clock: () -> Long): RunLog {
+            try { if (live.exists()) live.renameTo(last) } catch (_: Throwable) { }
+            val made = !live.exists()
+            return RunLog({ FileOutputStream(live, true) }, report, clock) { if (made) live.delete() }
+        }
     }
 }

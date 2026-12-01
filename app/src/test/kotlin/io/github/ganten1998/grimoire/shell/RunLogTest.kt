@@ -5,12 +5,16 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
-/** A run's log file (RunLog.kt): its own after a later start set it aside, and a file that fails for a while. */
+/**
+ * A run's log file (RunLog.kt): its own after a later start set it aside, a start that fails, and a file
+ * that fails for a while.
+ */
 class RunLogTest {
     @get:Rule val tmp = TemporaryFolder()
 
@@ -41,6 +45,51 @@ class RunLogTest {
         )
         assertEquals("the next run's log as it was", "shell: the device note\n", live.readText())
         assertEquals(reports.toString(), 0, reports.size)
+    }
+
+    private val last: File get() = File(tmp.root, "grimoire.log.1")
+
+    /** A start's log, as Core.start opens it. */
+    private fun start() = RunLog.begin(live, last, { reports.add(it) }, { now })
+
+    @Test
+    fun aStartThatFailsNeverCostsTheLastRunsLog() {
+        // Run 0 crashed, and its log is the live one. "Start again" sets it aside and then cannot start the
+        // program (a fork refused under memory pressure): the notice says to try again. The next start has a
+        // note of its own before an exec is refused, the one after gets the program going but cannot serve
+        // it (a thread that will not start), and the last one works. Each calls RunLog as Core.start does.
+        // Run 0's log, the one a report needs, stays the last run's throughout.
+        last.writeText("the run before run 0\n")
+        live.writeText("09:00:00.000 Grimoire 2.3.1 starting\n09:20:00.000 core: a crash\nshell: the program ended with status 139\n")
+        val crash = live.readText()
+        start().failed()
+        assertEquals("run 0's log is the last run's", crash, last.readText())
+        start().apply {
+            note("shell: the widgets' fetcher could not be linked: java.io.IOException: EACCES")
+            failed()
+        }
+        assertEquals("still, after a second start that failed", crash, last.readText())
+        start().apply {
+            line("09:30:00.000 Grimoire 2.3.1 starting")
+            failed()
+            line("09:30:00.001 core: a line the log thread read after the start failed")
+        }
+        assertEquals("and a third", crash, last.readText())
+        assertFalse("no live log after a start that failed", live.exists())
+        start().note("shell: the device note")
+        assertEquals("and after the start that works", crash, last.readText())
+        assertEquals("shell: the device note\n", live.readText())
+    }
+
+    @Test
+    fun aStartThatFailsTakesAwayOnlyALogItMade() {
+        // (the last run's name taken by a folder with something in it: the rename fails, and the live log is
+        // still run 0's)
+        live.writeText("09:20:00.000 core: a crash\n")
+        last.mkdirs()
+        File(last, "x").writeText("x\n")
+        start().failed()
+        assertEquals("run 0's log, where it was", "09:20:00.000 core: a crash\n", live.readText())
     }
 
     /** The log file's stream on a disk that fills while `full`: a write lands its first half and then fails. */

@@ -36,12 +36,14 @@ import java.util.concurrent.atomic.AtomicBoolean
  * all of it through the shared storage (and the cloud's sync). While the copy is still the tail of the
  * same live file (by the file's identity key; forgotten at a start, the last log's too), only what came
  * since goes on its end, so the bytes a reader already has (it takes the size first, as USB does) do
- * not change under it. Past PUBLISH_MAX it is cut back to the file's last PUBLISH_KEEP bytes, from a
- * line start, and grows from there again: written from its start once in every PUBLISH_MAX -
- * PUBLISH_KEEP of log, not at every copy. Written from its start (a new file, a copy changed from
- * outside, a cut), it is written over in place and then cut to its length, never truncated first:
- * whoever reads it meanwhile never finds it empty, and an empty live log leaves it as it was. A file
- * not changed since its last copy (the last run's, at every pause) is not copied again.
+ * not change under it. Past PUBLISH_MAX the live log's copy is cut back to the file's last PUBLISH_KEEP
+ * bytes, from a line start, and grows from there again: written from its start once in every
+ * PUBLISH_MAX - PUBLISH_KEEP of log, not at every copy. The last run's log has stopped growing, so its
+ * copy keeps the whole PUBLISH_MAX, as much of a run that went wrong as a Kindle keeps. Written from
+ * its start (a new file, a copy changed from outside, a cut), a copy is written over in place and then
+ * cut to its length, never truncated first: whoever reads it meanwhile never finds it empty, and an
+ * empty live log leaves it as it was. A file not changed since its last copy (the last run's, at every
+ * pause) is not copied again.
  *
  * Context-free, so the tests can replay a day with it. Times are the caller's clock (uptime ms in the
  * app). The moments and tick() come on one thread (the main thread). The copies are one Side for these
@@ -119,7 +121,16 @@ class LogCopy(live: File, last: File, root: File, report: (String) -> Unit, copi
         private val waiting = AtomicBoolean(false)
         /** The live log was set aside and begun again since the last copy (begun()). */
         private val fresh = AtomicBoolean(false)
-        private val pairs = listOf(live to File(root, live.name), last to File(root, last.name))
+        /**
+         * Each log, its copy, and how much of a log past PUBLISH_MAX a copy written whole keeps. The live
+         * log's copy is cut back to PUBLISH_KEEP, so that it can grow at its end. The last run's log has
+         * stopped growing (a start set it aside: what its run writes after that is a few late lines), so its
+         * copy keeps the whole PUBLISH_MAX.
+         */
+        private val logs = listOf(
+            Triple(live, File(root, live.name), PUBLISH_KEEP),
+            Triple(last, File(root, last.name), PUBLISH_MAX),
+        )
 
         fun begun() = fresh.set(true)
 
@@ -137,9 +148,9 @@ class LogCopy(live: File, last: File, root: File, report: (String) -> Unit, copi
             // A start renamed the live log onto the last one: both names are other files now, and the one
             // the last name had is gone, so a later file can be given its identity key.
             if (fresh.getAndSet(false)) { copied.remove(live); copied.remove(last) }
-            for ((from, to) in pairs) {
+            for ((from, to, keep) in logs) {
                 try {
-                    copyOne(from, to)
+                    copyOne(from, to, keep)
                 } catch (t: Throwable) {
                     // (it may be part new and part old now: the next copy writes it whole)
                     copied.remove(from)
@@ -148,7 +159,7 @@ class LogCopy(live: File, last: File, root: File, report: (String) -> Unit, copi
             }
         }
 
-        private fun copyOne(from: File, to: File) {
+        private fun copyOne(from: File, to: File, keep: Long) {
             if (!from.isFile) return
             // What the file is now: it may grow while it is copied, and the copy takes this much of it.
             val length = from.length()
@@ -171,8 +182,8 @@ class LogCopy(live: File, last: File, root: File, report: (String) -> Unit, copi
                 }
                 grown.copy + (length - grown.length)
             } else {
-                // Written whole: the file while it fits, else its last PUBLISH_KEEP bytes from a line start.
-                val at = if (length > PUBLISH_MAX) length - PUBLISH_KEEP else 0L
+                // Written whole: the file while it fits, else its last `keep` bytes from a line start.
+                val at = if (length > PUBLISH_MAX) length - keep else 0L
                 val bytes = read(from, at, length)
                 val line = if (at == 0L) 0 else bytes.indexOf('\n'.code.toByte()).let { if (it < 0) bytes.size else it + 1 }
                 val n = bytes.size - line
@@ -218,7 +229,10 @@ class LogCopy(live: File, last: File, root: File, report: (String) -> Unit, copi
         const val NONE = Long.MAX_VALUE
         /** The most a copy holds: as much as a Kindle keeps (grimoire.sh sets its log aside past 1 MiB). */
         const val PUBLISH_MAX = 1L shl 20
-        /** What a copy past PUBLISH_MAX is cut back to, from a line start; it grows at its end from there. */
+        /**
+         * What the live log's copy past PUBLISH_MAX is cut back to, from a line start; it grows at its end from
+         * there. (The last run's copy keeps PUBLISH_MAX: that log has stopped growing.)
+         */
         const val PUBLISH_KEEP = 3L shl 18
         /**
          * From a pause to its second copy (ms): the core's answer to the pause is usually in the log by

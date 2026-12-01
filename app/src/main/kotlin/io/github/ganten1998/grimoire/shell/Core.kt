@@ -11,7 +11,6 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import java.io.File
-import java.io.FileOutputStream
 import java.io.FileWriter
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
@@ -112,12 +111,11 @@ class Core(private val context: Context, private val listener: Listener, root: F
     fun start(x: Int, y: Int, w: Int, h: Int, dpi: Int, root: File, screenFile: File): Boolean {
         if (run != null) return true
         val program = File(context.applicationInfo.nativeLibraryDir, "libgrimoire.so")
-        // The last run's log is kept once.
-        try { if (logFile.exists()) logFile.renameTo(lastLog) } catch (_: Throwable) { }
+        // The last run's log is kept once, and this run's log file is open from now on: what the run writes
+        // lands in it even once a later start has set it aside. A start that fails takes it away again, so
+        // the next start keeps the last run's log (RunLog).
+        val file = RunLog.begin(logFile, lastLog, { Log.w(TAG, it) }, { SystemClock.uptimeMillis() })
         copies.begun()
-        // This run's log file, open from now on: what the run writes lands in it even once a later start
-        // has set it aside (RunLog).
-        val file = RunLog({ FileOutputStream(logFile, true) }, { Log.w(TAG, it) }, { SystemClock.uptimeMillis() })
         var started: Process? = null
         return try {
             val builder = ProcessBuilder(program.path).directory(context.filesDir)
@@ -160,7 +158,8 @@ class Core(private val context: Context, private val listener: Listener, root: F
             // not left running with nobody reading it; its writer, if it has one, is let go.
             run?.let { it.open = false; it.queue.clear(); it.queue.offer(CLOSE) }
             started?.let { try { signal(it, pidOf(it), hard = true) } catch (_: Throwable) { } }
-            file.close()
+            // (its log file goes too: left there, the next start would set it aside over the last run's log)
+            file.failed()
             run = null
             false
         }

@@ -266,6 +266,39 @@ class LogCopyTest {
     }
 
     @Test
+    fun theLastRunsCopyKeepsTheWholeWindow() {
+        // A run that stayed up for a day and went wrong, its log some 1.7 MB. The tester opens Grimoire once
+        // and copies grimoire.log.1 (docs/NOMAD-TEST.md). That log has stopped growing, but for a few late
+        // lines of its run, so its copy keeps the last PUBLISH_MAX of it, as a Kindle keeps: the live log's
+        // copy is cut back to PUBLISH_KEEP only so that it can grow at its end.
+        val c = logCopy()
+        val filler = "display: a region clean, no flash, " + "x".repeat(60)
+        live.appendText("${stamp(1)} $filler\n".repeat(16_000))
+        // Core.start: the live log set aside, a new one begun, and the start's copy after its first note.
+        live.renameTo(last)
+        c.begun()
+        live.writeText("shell: the device note\n")
+        c.copy()
+        val lastCopy = File(root, "grimoire.log.1")
+        assertEquals("the start's copy", windowOf(last), lastCopy.readText())
+        // The run's late lines, once the start set its log aside: a note that fits on the copy's end, then its
+        // program's last lines and its end, which do not.
+        last.appendText("shell: the program did not leave in time; ending it\n")
+        c.copy()
+        assertEquals("with a late note", windowOf(last), lastCopy.readText())
+        last.appendText("${stamp(2)} $filler\n".repeat(30) + "shell: the program ended with status 0\n")
+        c.copy()
+        assertEquals("with the run's end", windowOf(last), lastCopy.readText())
+    }
+
+    /** The last PUBLISH_MAX bytes of a log from the first line start in them (the whole log while it fits). */
+    private fun windowOf(f: File): String {
+        val whole = f.readText()
+        val cut = whole.length - LogCopy.PUBLISH_MAX.toInt()
+        return if (cut <= 0) whole else whole.substring(whole.indexOf('\n', cut) + 1)
+    }
+
+    @Test
     fun aNewRunsLogIsCopiedAfreshNotOntoTheLastOne() {
         val c = logCopy()
         live.appendText("shell: pause\n"); c.paused(0)
