@@ -292,11 +292,51 @@ fn readme_template_ok() -> bool {
         && !README.replace("@NAME@", "").replace("@PAPERS@", "").contains('@')
 }
 
-/// The pack's name is one new folder in out-dir: a single plain path component, so never "." or ".." (whose
-/// folder is out-dir itself or the one above it, which the old pack's removal would empty), nor a path.
+/// The pack's name is one folder in out-dir: a single plain path component, so never "." or ".." (out-dir itself
+/// or the folder above it), nor a path.
 fn name_ok(name: &str) -> bool {
     let mut parts = Path::new(name).components();
     matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(n)), None) if n == std::ffi::OsStr::new(name))
+}
+
+/// The file every pack folder holds, written before anything else goes in. A run replaces <out>/<name>/ and the
+/// <out>/<name>.zip beside it only when that folder holds it: the tool never removes or overwrites what it did not
+/// make. It is not in the zip.
+const MARKER: &str = ".made-by-paper-pack";
+const MARKER_TEXT: &str = "This folder was made by tools/paper-pack.sh (grimoire-supernote). A later run of the\n\
+                           same name replaces it, with its zip, only while this file is in it.\n";
+
+/// What is at top (the pack's folder) and zip before a run: Ok(true) for an earlier pack, a folder holding MARKER,
+/// which the run replaces; Ok(false) when neither is there. Anything else there is not known to be the tool's: an
+/// error naming it, and the run leaves it alone.
+fn earlier_pack(top: &Path, zip: &Path) -> Result<bool, String> {
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let fix = "Remove it yourself, or choose another name or out-dir.";
+    let marked = match fs::symlink_metadata(top) {
+        Err(e) if gone(&e) => false,
+        Err(e) => return Err(format!("{}: {e}", top.display())),
+        // (a real folder holding the marker as a real file: a link to either is not taken for one)
+        Ok(m) if m.is_dir() && fs::symlink_metadata(top.join(MARKER)).is_ok_and(|m| m.is_file()) => true,
+        Ok(_) => return Err(format!("{} is not a pack folder made by paper-pack (it has no {MARKER}), so it is left alone. {fix}", top.display())),
+    };
+    if !marked {
+        match fs::symlink_metadata(zip) {
+            Err(e) if gone(&e) => {}
+            Err(e) => return Err(format!("{}: {e}", zip.display())),
+            Ok(_) => return Err(format!("{} is there without a pack folder made by paper-pack beside it, so it is left alone. {fix}", zip.display())),
+        }
+    }
+    Ok(marked)
+}
+
+/// Removes an earlier pack's folder and zip (earlier_pack said Ok(true)): the zip as a name (a link goes, not what
+/// it points at), and none is fine.
+fn remove_pack(top: &Path, zip: &Path) -> std::io::Result<()> {
+    fs::remove_dir_all(top)?;
+    match fs::remove_file(zip) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
 }
 
 fn main() {
@@ -311,10 +351,14 @@ fn main() {
     if !readme_template_ok() {
         die("README.txt must hold @NAME@ and @PAPERS@ once each and no other '@'");
     }
-    // (the pack's own folder from an earlier run, and nothing else: name_ok)
+    // (name_ok keeps top one folder in out-dir; earlier_pack lets a run replace what is there only when it is a pack
+    // this tool made)
     let top = out.join(name);
-    if top.exists() {
-        fs::remove_dir_all(&top).unwrap_or_else(|e| die(&format!("{}: {e}", top.display())));
+    let zpath = out.join(format!("{name}.zip"));
+    match earlier_pack(&top, &zpath) {
+        Ok(true) => remove_pack(&top, &zpath).unwrap_or_else(|e| die(&format!("{}: {e}", top.display()))),
+        Ok(false) => {}
+        Err(e) => die(&e),
     }
     if font_init() != 0 {
         die("the fonts did not load");
@@ -356,6 +400,8 @@ fn main() {
     let readme = README.replace("@PAPERS@", list.trim_end()).replace("@NAME@", name);
     entries.push(("README.txt".to_string(), readme.into_bytes(), true));
 
+    // The marker first: a run that stops midway leaves a folder the next run may still replace.
+    write(&top.join(MARKER), MARKER_TEXT.as_bytes());
     let mut zbuf = Buf::default();
     {
         let mut z = zip_begin(&mut zbuf);
@@ -369,8 +415,109 @@ fn main() {
             die("zip: not written");
         }
     }
-    let zpath = out.join(format!("{name}.zip"));
     write(&zpath, &zbuf.data);
     println!("{} files in {}", entries.len(), top.display());
     println!("{} ({} bytes)", zpath.display(), zbuf.data.len());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// A fresh, empty folder of the test's own under the system's temporary folder.
+    fn scratch(test: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("paper-pack-test-{}-{test}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn names_are_one_folder() {
+        for bad in ["", ".", "..", "a/b", "./x", "x/", "/abs", "x/."] {
+            assert!(!name_ok(bad), "{bad:?}");
+        }
+        for good in ["grimoire-papers-2026-12-01", "...", ".x", "grimoire-papers@2.3.0", "a\\b"] {
+            assert!(name_ok(good), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn the_readme_template_has_its_placeholders() {
+        assert!(readme_template_ok());
+    }
+
+    #[test]
+    fn nothing_there_is_a_fresh_pack() {
+        let d = scratch("fresh");
+        assert_eq!(earlier_pack(&d.join("p"), &d.join("p.zip")), Ok(false));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_earlier_pack_is_replaced() {
+        let d = scratch("earlier");
+        let (top, zip) = (d.join("p"), d.join("p.zip"));
+        fs::create_dir_all(top.join("Manta")).unwrap();
+        fs::write(top.join(MARKER), MARKER_TEXT).unwrap();
+        fs::write(top.join("Manta/01 Narrow rule.png"), b"png").unwrap();
+        fs::write(&zip, b"zip").unwrap();
+        fs::write(d.join("beside.txt"), b"keep").unwrap();
+        assert_eq!(earlier_pack(&top, &zip), Ok(true));
+        remove_pack(&top, &zip).unwrap();
+        assert!(!top.exists() && !zip.exists());
+        // (and nothing beside them)
+        assert_eq!(fs::read(d.join("beside.txt")).unwrap(), b"keep");
+        // An earlier pack whose zip is gone is replaced too.
+        fs::create_dir_all(&top).unwrap();
+        fs::write(top.join(MARKER), MARKER_TEXT).unwrap();
+        assert_eq!(earlier_pack(&top, &zip), Ok(true));
+        remove_pack(&top, &zip).unwrap();
+        assert!(!top.exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_folder_the_tool_did_not_make_is_left_alone() {
+        let d = scratch("unmarked");
+        let (top, zip) = (d.join("Documents"), d.join("Documents.zip"));
+        fs::create_dir_all(&top).unwrap();
+        fs::write(top.join("letter.txt"), b"mine").unwrap();
+        let e = earlier_pack(&top, &zip).unwrap_err();
+        assert!(e.contains("left alone") && e.contains(MARKER), "{e}");
+        assert_eq!(fs::read(top.join("letter.txt")).unwrap(), b"mine");
+        // The marker as a folder is not the marker.
+        fs::create_dir_all(top.join(MARKER)).unwrap();
+        assert!(earlier_pack(&top, &zip).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_file_or_a_link_of_the_name_is_left_alone() {
+        let d = scratch("other");
+        let (top, zip) = (d.join("p"), d.join("p.zip"));
+        fs::write(&top, b"a file").unwrap();
+        assert!(earlier_pack(&top, &zip).is_err());
+        fs::remove_file(&top).unwrap();
+        // A link to a pack folder is not one: the folder it points at is not out-dir's to replace.
+        let real = d.join("real");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join(MARKER), MARKER_TEXT).unwrap();
+        std::os::unix::fs::symlink(&real, &top).unwrap();
+        assert!(earlier_pack(&top, &zip).is_err());
+        assert!(real.join(MARKER).exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_zip_without_its_pack_folder_is_left_alone() {
+        let d = scratch("zip");
+        let (top, zip) = (d.join("p"), d.join("p.zip"));
+        fs::write(&zip, b"someone's zip").unwrap();
+        let e = earlier_pack(&top, &zip).unwrap_err();
+        assert!(e.contains("left alone"), "{e}");
+        assert_eq!(fs::read(&zip).unwrap(), b"someone's zip");
+        fs::remove_dir_all(&d).unwrap();
+    }
 }

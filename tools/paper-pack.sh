@@ -6,6 +6,8 @@
 #
 # Writes <out-dir>/<name>/ (the PNGs, the PDFs, contact-sheet.png, README.txt) and <out-dir>/<name>.zip.
 # out-dir is build/paper-pack when absent; name is grimoire-papers-<today>, or $PAPER_PACK_NAME.
+# A folder and zip of that name are replaced only when the folder is an earlier pack (it holds
+# .made-by-paper-pack); anything else of that name is refused and left alone.
 # A host build only: nothing here touches the tablet's build (tools/build-native.sh) or a device.
 set -eu
 here="$(pwd)"

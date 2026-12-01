@@ -8,7 +8,9 @@ draws its pages at on both tablets, so a page in the pack is the paper Grimoire 
 
 builds this crate with the pinned toolchain and writes `<out-dir>/grimoire-papers-<date>/` and its zip
 (`build/paper-pack` when no folder is given; `PAPER_PACK_NAME` sets another name). It needs only the core
-submodule, which the script checks out when it is missing.
+submodule, which the script checks out when it is missing. A run replaces a folder and zip of the same name
+only when the folder is an earlier pack, holding `.made-by-paper-pack`; it refuses anything else of that
+name and leaves it alone. `cargo test --manifest-path tools/paper-pack/Cargo.toml` runs the tool's tests.
 
 ## What it writes
 
@@ -19,6 +21,7 @@ submodule, which the script checks out when it is missing.
 | `PDF/Grimoire papers, <device>.pdf` | every paper as one page: the PNG's pixels, page size at 300 dpi, labelled with the paper's name |
 | `contact-sheet.png` | the Manta pages shrunk six times (`canvas_blit_fit`), named |
 | `README.txt` | `README.txt` here, with the list of papers filled in |
+| `.made-by-paper-pack` | marks the folder as this tool's (not in the zip) |
 
 The papers are the built-in ones less Blank (the notes app has its own) and the image papers (pictures kept in
 a notebook), plus three custom music layouts (`PAPERS` in `src/main.rs`). A custom layout gets fewer systems
