@@ -59,10 +59,12 @@
 //!    its window away. A region clean is asked again once it is staged, just before the driver's
 //!    call (lib.rs, clean_due): the system's word read meanwhile stops it there, and so does a touch
 //!    at the right edge or the top edge, where the system's slides start, that holds it as the gate
-//!    would (`finger_since_said`); a finger anywhere else does not, since a stop costs the panel's
-//!    record. The flash then waits for that touch at the gate, and past the cap its first stop
-//!    counts TOUCH_PAST_CAP_MS from the stop, so the touch that stopped it holds it to its own end
-//!    (`stopped`). And each cover read is written down with what was going on (`system_came`).
+//!    would after the stop (`finger_since_said`); a finger anywhere else does not, since a stop
+//!    costs the panel's record. The flash then waits for that touch at the gate (the end of one at
+//!    the top edge also while a later touch elsewhere is down), and past the cap its first stop since
+//!    the tip last touched counts TOUCH_PAST_CAP_MS from the stop, however late past the cap the
+//!    word was, so the touch that stopped it holds it to its own end (`stopped`). And each cover
+//!    read is written down with what was going on (`system_came`).
 //!
 //! Every flash said is written down with how long the pen held it and when the tip last touched,
 //! beside the shell's line for the call (same clock), so the log shows each of the gate's choices.
@@ -103,8 +105,9 @@ pub(crate) const EDGE_DOWN_MS: u32 = EDGE_AWAY_MS;
 /// HOVER_CAP_MS by this much at most (ms): a contact at the right edge from just before the cap,
 /// down for EDGE_DOWN_MS and held EDGE_AWAY_MS after its lift. It counts from the cap, or from a
 /// clean's first stop before the driver past it (`Flashes::stopped`), so a hand that keeps touching
-/// cannot hold a flash for ever: its holds let it go 2 x TOUCH_PAST_CAP_MS past the cap at the
-/// latest, and its clean goes after its staging.
+/// cannot hold a flash for ever: that stop comes a staging after the bound from the cap at the
+/// latest, so its holds let it go 2 x TOUCH_PAST_CAP_MS and a staging past the cap at the latest,
+/// and its clean goes after its own staging.
 pub(crate) const TOUCH_PAST_CAP_MS: u32 = EDGE_DOWN_MS + EDGE_AWAY_MS;
 /// The right-edge band, in from the upright window's right edge, and the top edge's, down from its
 /// top (mm): 60 pixels at 300 dpi. The side-menu slides' contacts were 8 to 38 pixels in (x 1882 to
@@ -152,6 +155,9 @@ pub(crate) struct PenNow {
     pub finger_ms: Option<u32>,
     /// since a touch with a contact in the right-edge band last ended so (ms); None for never
     pub edge_ms: Option<u32>,
+    /// since a touch with a contact at the top edge last ended so (ms), also while a later touch is
+    /// down; None for never (`AtEdges::top_ms`)
+    pub top_ms: Option<u32>,
     /// a finger is down, and the touch going on has had a contact in the right-edge band or at the
     /// top edge: since its first finger down (ms); None otherwise (`AtEdges::down_ms`)
     pub edge_down_ms: Option<u32>,
@@ -171,6 +177,8 @@ pub(crate) enum Hold {
     FingerLifted(u32),
     /// a touch with a contact in the right-edge band ended this long ago (ms)
     EdgeLifted(u32),
+    /// a touch with a contact at the top edge ended this long ago (ms), and a later one is down
+    TopLifted(u32),
 }
 
 impl Hold {
@@ -184,6 +192,7 @@ impl Hold {
             Hold::FingerLifted(_) => 5,
             Hold::EdgeLifted(_) => 6,
             Hold::EdgeDown(_) => 7,
+            Hold::TopLifted(_) => 8,
         }
     }
     pub(crate) fn why(self) -> String {
@@ -195,6 +204,7 @@ impl Hold {
             Hold::EdgeDown(ms) => format!("finger down at the right edge or the top edge {ms} ms"),
             Hold::FingerLifted(ms) => format!("finger lifted {ms} ms"),
             Hold::EdgeLifted(ms) => format!("finger lifted at the right edge {ms} ms"),
+            Hold::TopLifted(ms) => format!("finger lifted at the top edge {ms} ms"),
         }
     }
 }
@@ -235,12 +245,20 @@ pub(crate) fn gate(pen: &PenNow, waited_ms: u32) -> Option<Hold> {
     if let Some(e) = pen.edge_ms.filter(|&e| e < EDGE_AWAY_MS) {
         return Some(Hold::EdgeLifted(e));
     }
-    pen.finger_ms.filter(|&l| l < FINGER_AWAY_MS).map(Hold::FingerLifted)
+    if let Some(l) = pen.finger_ms.filter(|&l| l < FINGER_AWAY_MS) {
+        return Some(Hold::FingerLifted(l));
+    }
+    // (the end of a touch at the top edge holds as the last lift does, also while a later touch is
+    // down: the second look stops a clean for it, and past the cap a finger down holds nothing, so
+    // the gate would say it again at once, a staging and the panel's record lost each time; with no
+    // finger down the last lift is as recent, and is named)
+    pen.top_ms.filter(|&t| t < FINGER_AWAY_MS).map(Hold::TopLifted)
 }
 
 /// When the last finger lifted and when the last touch at the right edge ended, for the gate's
 /// holds after them, and the touches at the two edges where the system's slides start, for the
-/// gate's hold while one is down and the second look at a staged clean (the module's notes, 4).
+/// gate's holds while one is down and after one at the top edge, and the second look at a staged
+/// clean (the module's notes, 4).
 /// pens.rs keeps one with the times its records were read; a test walks one with times of its own.
 /// A touch runs from its first finger down to its last lift or the system's cancel, and is the
 /// right edge's (or the top edge's) when any contact of any of its records was in that band (one
@@ -264,8 +282,9 @@ pub(crate) struct Lifts {
 }
 
 /// The touches at the two edges where the system's own slides start, as the second look at a staged
-/// clean asks about them (`Flashes::finger_since_said`): the right-edge band (its side menu) and the
-/// top edge (its status bar), EDGE_BAND_MM each.
+/// clean asks about them (`Flashes::finger_since_said`), and the gate (PenNow's `edge_down_ms` and
+/// `top_ms`): the right-edge band (its side menu) and the top edge (its status bar), EDGE_BAND_MM
+/// each.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct AtEdges {
     /// a finger is down, and the touch going on has had a contact at one of the two edges
@@ -376,7 +395,9 @@ struct Pending {
     held_at: Option<u32>,
     held_by: u8,
     holds_noted: u8,
-    /// when its clean was first stopped before the driver past the cap (now_ms; `Flashes::stopped`)
+    /// when its clean was first stopped before the driver past the cap (now_ms; `Flashes::stopped`),
+    /// since rule 2's count last began: a tip's touch begins it again, and the next cap is a new one
+    /// (`Flashes::poll`)
     stopped_at: Option<u32>,
 }
 
@@ -557,6 +578,11 @@ impl Flashes {
             return false;
         }
         let waited_now = p.waited(now, pen);
+        // (a tip that touched since the stop began rule 2's count again: the wait is the touch's now,
+        // and a stop past the next cap is that cap's first, which counts the bound from itself)
+        if p.stopped_at.is_some_and(|at| waited_now < HOVER_CAP_MS.saturating_add(ago(now, at))) {
+            p.stopped_at = None;
+        }
         if let Some(hold) = gate(pen, waited_now) {
             let first = p.held_at.is_none();
             if first {
@@ -606,17 +632,20 @@ impl Flashes {
     /// note), and a clean stopped there costs the panel's record (screen.rs, `region_clean_with`),
     /// which live ink by the rule needs.
     ///
-    /// The wait is `poll`'s, counted on through the staging: a tip that lands meanwhile does not
-    /// count it again, a hand resting at an edge (down longer than EDGE_DOWN_MS) holds nothing past
-    /// the cap here either, and past TOUCH_PAST_CAP_MS no touch stops it, as no touch holds it at the
-    /// gate, which would say it again at once.
+    /// The wait is the one the gate would count on after a stop now: `poll`'s, counted on through the
+    /// staging (a tip that lands meanwhile does not count it again, and a hand resting at an edge,
+    /// down longer than EDGE_DOWN_MS, holds nothing past the cap here either), but no more than
+    /// HOVER_CAP_MS when this would be the first stop past the cap (`stopped`: it counts the bound
+    /// from itself, so the gate holds for its touch however late past the cap the word was). Past
+    /// TOUCH_PAST_CAP_MS from a first stop no touch stops it again, as no touch holds it at the gate,
+    /// which would say it again at once.
     pub(crate) fn finger_since_said(&self, now: u32, edges: &AtEdges) -> Option<String> {
         let said = self.last_said.as_ref()?;
         let waited = said.waited.saturating_add(ago(now, said.at));
-        let fingers = PenNow { edge_down_ms: edges.down_ms(), finger_ms: edges.top_ms, edge_ms: edges.right_ms, ..PenNow::default() };
+        let waited = if said.pending.stopped_at.is_none() { waited.min(HOVER_CAP_MS) } else { waited };
+        let fingers = PenNow { edge_down_ms: edges.down_ms(), top_ms: edges.top_ms, edge_ms: edges.right_ms, ..PenNow::default() };
         gate(&fingers, waited).map(|hold| match hold {
             Hold::EdgeDown(_) => "a finger at the right edge or the top edge".to_string(),
-            Hold::FingerLifted(ms) => format!("finger lifted at the top edge {ms} ms"),
             hold => hold.why(),
         })
     }
@@ -629,8 +658,9 @@ impl Flashes {
     /// it holds it at the gate as at the second look. Past the cap, the first stop counts the wait
     /// on from the cap again (`Pending::waited`): TOUCH_PAST_CAP_MS then runs from the stop, so that
     /// touch holds the flash to its own end also when the clean went late past the cap (an earlier
-    /// touch's hold kept it till then). Only the first: a hand that keeps touching cannot keep a
-    /// flash stopped and held for ever.
+    /// touch's hold kept it till then). Only the first since rule 2's count last began (a tip's touch
+    /// begins it again, and the next cap is a new one: `poll`): a hand that keeps touching cannot
+    /// keep a flash stopped and held for ever.
     pub(crate) fn stopped(&mut self, now: u32, why: &str) {
         let Some(said) = self.last_said.take() else { return };
         self.window = said.before;
@@ -764,7 +794,7 @@ impl Flashes {
                     Some(Hold::Lifted(q)) => by(cap.min(PEN_AWAY_MS - q)),
                     Some(Hold::EdgeDown(d)) => by((EDGE_DOWN_MS - d).min(past_cap)),
                     Some(Hold::EdgeLifted(e)) => by((EDGE_AWAY_MS - e).min(past_cap)),
-                    Some(Hold::FingerLifted(l)) => by((FINGER_AWAY_MS - l).min(past_cap)),
+                    Some(Hold::FingerLifted(l)) | Some(Hold::TopLifted(l)) => by((FINGER_AWAY_MS - l).min(past_cap)),
                     Some(Hold::Near) | Some(Hold::Finger) => by(cap),
                     None => by(0),
                 }
@@ -1809,10 +1839,14 @@ mod tests {
         assert!(f.poll(at_cap, &down, false), "the gate's cap");
         let resting = AtEdges { down: true, began_ms: Some(HOVER_CAP_MS + 2000), ..AtEdges::default() };
         assert_eq!(f.finger_since_said(at_cap + 80, &resting), None, "and the second look's");
-        // its end in the staging holds as at the gate, past the cap by TOUCH_PAST_CAP_MS at most
+        // its end in the staging holds as at the gate; and however late past the cap the clean was
+        // let go, a first stop there counts the bound from itself (`stopped`), so it is asked as the
+        // gate would ask it after that stop (port issue #10's second verification: TOUCH_PAST_CAP_MS
+        // past the cap, the second look let the clean go into a slide begun in its staging)
         let ended = AtEdges { down: false, began_ms: Some(HOVER_CAP_MS + 2000), right_ms: Some(10), top_ms: None };
-        assert_eq!(f.finger_since_said(at_cap + 80, &ended).as_deref(), Some("finger lifted at the right edge 10 ms"));
-        assert_eq!(f.finger_since_said(at_cap + TOUCH_PAST_CAP_MS, &ended), None);
+        for look in [80, TOUCH_PAST_CAP_MS, 3 * TOUCH_PAST_CAP_MS] {
+            assert_eq!(f.finger_since_said(at_cap + look, &ended).as_deref(), Some("finger lifted at the right edge 10 ms"), "{look}");
+        }
         // a touch at an edge down for less than EDGE_DOWN_MS may be a slide's start: it holds
         let fresh = AtEdges { down: true, began_ms: Some(30), ..AtEdges::default() };
         assert_eq!(f.finger_since_said(at_cap + 80, &fresh).as_deref(), Some("a finger at the right edge or the top edge"));
@@ -1822,9 +1856,17 @@ mod tests {
         assert_eq!(f.finger_since_said(at_cap + 80, &rested), None);
         let tapped = AtEdges { down: false, began_ms: Some(30), top_ms: Some(5), right_ms: None };
         assert_eq!(f.finger_since_said(at_cap + EDGE_AWAY_MS, &tapped).as_deref(), Some("finger lifted at the top edge 5 ms"));
-        // past TOUCH_PAST_CAP_MS a touch at an edge stops nothing, as it holds nothing at the gate
-        // (a stop there was said again at the next round: a staging and the panel's record lost)
-        assert_eq!(f.finger_since_said(at_cap + TOUCH_PAST_CAP_MS, &fresh), None);
+        // after a first stop past the cap, TOUCH_PAST_CAP_MS from it a touch at an edge stops nothing
+        // again, as it holds nothing at the gate (a stop there was said again at the next round: a
+        // staging and the panel's record lost)
+        let stop = at_cap + TOUCH_PAST_CAP_MS;
+        assert_eq!(f.finger_since_said(stop, &fresh).as_deref(), Some("a finger at the right edge or the top edge"));
+        f.stopped(stop, "a finger at the right edge or the top edge");
+        assert!(f.poll(stop + 1, &down, false), "a finger down at no edge holds nothing past the cap");
+        assert_eq!(f.finger_since_said(stop + 80, &fresh).as_deref(), Some("a finger at the right edge or the top edge"));
+        f.stopped(stop + 80, "a finger at the right edge or the top edge");
+        assert!(f.poll(stop + TOUCH_PAST_CAP_MS, &down, false));
+        assert_eq!(f.finger_since_said(stop + TOUCH_PAST_CAP_MS + 80, &fresh), None);
         // nothing said: nothing to ask, nothing to take back
         let mut f = Flashes::default();
         assert_eq!(f.finger_since_said(t, &fresh), None);
@@ -1881,51 +1923,93 @@ mod tests {
         assert_eq!(f.pending.as_ref().map(|p| p.stopped_at), Some(None));
     }
 
-    /// Past the cap (the module's notes, 4; port issue #10's verification): a flash wanted at
-    /// C - HOVER_CAP_MS with the pen held over the glass and never touching, so that rule 2 holds it
-    /// to C, the cap. `contacts` are a hand's touches at the right edge, each (down, up) in ms from C
-    /// (up None: never lifted), read as they happen. The gate is asked every millisecond; a clean it
-    /// says is staged for `staging` ms, while the loop asks nothing, then asked again
-    /// (`finger_since_said`) and stopped or sent. (When it was sent, if it was before `until`; and
-    /// how many times it was stopped.)
-    fn past_the_cap(contacts: &[(i32, Option<i32>)], staging: i32, until: i32) -> (Option<i32>, u32) {
+    /// Where a hand's touch is (`walk_the_cap`): in the right-edge band, at the top edge, or elsewhere.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum At {
+        Right,
+        Top,
+        Mid,
+    }
+
+    /// Around a cap (the module's notes, 4; port issue #10's verifications), in ms from C, from
+    /// `from` to `until`. `words`: when the core wanted a flash (one before `from` is wanted before
+    /// the walk); `tips`: when the pen's tip was on the glass, each (down, up), the pen held over the
+    /// glass otherwise, its last touch long ago before the first; `contacts`: a hand's touches, each
+    /// (down, up, where; up None: never lifted), read as they happen. The gate is asked every
+    /// millisecond; a clean it says is staged for `staging` ms, while the loop asks nothing, then
+    /// asked again (`finger_since_said`) and stopped or sent. (When it was sent, if it was before
+    /// `until`; and when it was stopped.)
+    fn walk_the_cap(from: i32, words: &[i32], tips: &[(i32, i32)], contacts: &[(i32, Option<i32>, At)], staging: i32, until: i32) -> (Option<i32>, Vec<i32>) {
         let at = |ms: i32| 50_000_000u32.wrapping_add_signed(ms);
         // (each lift before the next touch's first down in the same millisecond)
-        let mut records: Vec<(i32, bool)> = contacts.iter().flat_map(|&(d, u)| [Some((d, true)), u.map(|u| (u, false))]).flatten().collect();
-        records.sort_unstable();
+        let mut records: Vec<(i32, bool, At)> = contacts.iter().flat_map(|&(d, u, w)| [Some((d, true, w)), u.map(|u| (u, false, w))]).flatten().collect();
+        records.sort_unstable_by_key(|r| (r.0, r.1));
         let mut records = records.into_iter().peekable();
         let mut f = Flashes::default();
         let mut l = Lifts::default();
         let mut down = false;
         let mut staged = None;
-        let mut stops = 0;
-        f.want(at(-(HOVER_CAP_MS as i32)));
-        for ms in contacts.iter().map(|c| c.0).min().unwrap_or(0).min(0) - 1..until {
-            while let Some((_, first)) = records.next_if(|r| r.0 == ms) {
-                l.touch(at(ms), first, true, false, !first);
+        let mut stops = Vec::new();
+        for &w in words.iter().filter(|&&w| w < from) {
+            f.want(at(w));
+        }
+        for ms in from..until {
+            while let Some((_, first, w)) = records.next_if(|r| r.0 == ms) {
+                l.touch(at(ms), first, w == At::Right, w == At::Top, !first);
                 down = first;
             }
             if let Some(said) = staged {
+                assert!(!words.contains(&ms), "a word at {ms} ms, in a staging");
                 if ms - said == staging {
                     staged = None;
                     match f.finger_since_said(at(ms), &l.at_edges(at(ms), down)) {
                         Some(why) => {
                             f.stopped(at(ms), &why);
-                            stops += 1;
+                            stops.push(ms);
                         }
                         None => return (Some(ms), stops),
                     }
                 }
                 continue;
             }
+            if words.contains(&ms) {
+                f.want(at(ms));
+            }
+            let touching = tips.iter().any(|&(d, u)| d <= ms && ms < u);
+            let touch_ms = match tips.iter().filter(|t| t.1 <= ms).map(|t| (ms - t.1) as u32).min() {
+                _ if touching => 0,
+                Some(t) => t,
+                None => 60_000,
+            };
             let (finger_ms, edge_ms) = l.since(at(ms), down);
-            let edge_down_ms = l.at_edges(at(ms), down).down_ms();
-            let pen = PenNow { near: true, quiet_ms: Some(5), touch_ms: Some(60_000), finger: down, finger_ms, edge_ms, edge_down_ms, ..PenNow::default() };
+            let edges = l.at_edges(at(ms), down);
+            let pen = PenNow {
+                touching,
+                near: !touching,
+                quiet_ms: Some(if touching { 0 } else { 5 }),
+                touch_ms: Some(touch_ms),
+                finger: down,
+                finger_ms,
+                edge_ms,
+                edge_down_ms: edges.down_ms(),
+                top_ms: edges.top_ms,
+            };
             if f.poll(at(ms), &pen, false) {
                 staged = Some(ms);
             }
         }
         (None, stops)
+    }
+
+    /// Past the cap (port issue #10's verification): a flash wanted at C - HOVER_CAP_MS with the pen
+    /// held over the glass and never touching, so that rule 2 holds it to C, the cap, and a hand's
+    /// touches at the right edge (`walk_the_cap`), from the first of them or the cap. (When it was
+    /// sent, if it was before `until`; and how many times it was stopped.)
+    fn past_the_cap(contacts: &[(i32, Option<i32>)], staging: i32, until: i32) -> (Option<i32>, u32) {
+        let from = contacts.iter().map(|c| c.0).min().unwrap_or(0).min(0) - 1;
+        let contacts: Vec<(i32, Option<i32>, At)> = contacts.iter().map(|&(d, u)| (d, u, At::Right)).collect();
+        let (sent, stops) = walk_the_cap(from, &[-(HOVER_CAP_MS as i32)], &[], &contacts, staging, until);
+        (sent, stops.len() as u32)
     }
 
     #[test]
@@ -1959,37 +2043,124 @@ mod tests {
 
     #[test]
     fn past_the_cap_a_slide_begun_while_its_clean_is_staged_holds_it_to_its_own_end_however_late_the_cap_let_it_go() {
-        // The stop's own hold (port issue #10's verification). The cap lets the clean go at the cap,
-        // or 490 ms past it after a tap at the right edge lifted 10 ms before it, or 800 ms past it
-        // after a slow contact down across it; a slide's first contact lands while the clean is
-        // staged, at every millisecond of the staging. Stopped once, then held to the slide's own
-        // end, also where that is more than TOUCH_PAST_CAP_MS past the cap.
+        // The stop's own hold (port issue #10's verifications). The clean is let go at the cap, or
+        // 490 ms past it after a tap at the right edge lifted 10 ms before it, or 800 or 900 ms past
+        // it after a slow contact down across it, or at the bound (TOUCH_PAST_CAP_MS past it) after
+        // taps that keep coming, or past the bound when a word came in the last of those holds and
+        // its burst ran on; a slide's first contact lands while the clean is staged, at every
+        // millisecond of the staging. Stopped once, then held to the slide's own end, also where
+        // that is more than TOUCH_PAST_CAP_MS past the cap. (The second verification: a clean let go
+        // in the last staging's length before the bound, or later, was sent into the slide, since
+        // its second look took the bound from the cap and not from the stop it would make.)
         let shapes = [vec![(0, 53)], vec![(0, 118)], vec![(0, 250)], vec![(0, 450)], vec![(0, 118), (142, 195)]];
+        let word = -(HOVER_CAP_MS as i32);
+        let taps = vec![(-100, Some(300)), (350, Some(400)), (450, Some(520))];
+        let befores = [
+            (vec![], vec![word], 0),
+            (vec![(-60, Some(-10))], vec![word], 490),
+            (vec![(-100, Some(300))], vec![word], 800),
+            (vec![(-100, Some(400))], vec![word], 900),
+            (taps, vec![word], TOUCH_PAST_CAP_MS as i32),
+            (vec![(-100, Some(400))], vec![word, 850], 850 + FLASH_AFTER_MS as i32),
+        ];
         let (mut slides, mut wrong) = (0, Vec::new());
         for staging in [79, 149] {
-            for (before, let_go) in [(vec![], 0), (vec![(-60, Some(-10))], 490), (vec![(-100, Some(300))], 800)] {
+            for (before, words, let_go) in &befores {
+                let walk = |contacts: &[(i32, Option<i32>)]| {
+                    let contacts: Vec<(i32, Option<i32>, At)> = contacts.iter().map(|&(d, u)| (d, u, At::Right)).collect();
+                    let (sent, stops) = walk_the_cap(-101, words, &[], &contacts, staging, 4000);
+                    (sent, stops.len() as u32)
+                };
                 // (when the clean is let go with no slide: the slides land in its staging)
-                let alone = past_the_cap(&before, staging, 3000);
+                let alone = walk(before);
                 if alone != (Some(let_go + staging), 0) {
-                    wrong.push(format!("{before:?} alone, staged {staging} ms: {alone:?}, not let go at {let_go} ms"));
+                    wrong.push(format!("{before:?} alone, words {words:?}, staged {staging} ms: {alone:?}, not let go at {let_go} ms"));
                 }
-                let let_go = alone.0.map_or(let_go, |sent| sent - staging);
+                let let_go = alone.0.map_or(*let_go, |sent| sent - staging);
                 for shape in &shapes {
                     for start in let_go + 1..=let_go + staging {
                         let slide = shape.iter().map(|&(d, u)| (start + d, Some(start + u)));
                         let contacts: Vec<(i32, Option<i32>)> = before.iter().copied().chain(slide).collect();
                         let last_lift = start + shape.last().unwrap().1;
-                        let (sent, stops) = past_the_cap(&contacts, staging, 4000);
+                        let (sent, stops) = walk(&contacts);
                         let sent = sent.unwrap_or(i32::MAX);
                         slides += 1;
-                        if stops != 1 || sent < last_lift + EDGE_AWAY_MS as i32 || sent > 2 * TOUCH_PAST_CAP_MS as i32 + staging {
-                            wrong.push(format!("{shape:?} from {start} ms after {before:?}, staged {staging} ms: sent at {sent} ms, {stops} stops"));
+                        if stops != 1 || sent < last_lift + EDGE_AWAY_MS as i32 || sent > let_go + TOUCH_PAST_CAP_MS as i32 + 2 * staging {
+                            wrong.push(format!("{shape:?} from {start} ms after {before:?}, words {words:?}, staged {staging} ms: sent at {sent} ms, {stops} stops"));
                         }
                     }
                 }
             }
         }
         assert!(wrong.is_empty(), "{} of {slides} slides: {:?}", wrong.len(), &wrong[..wrong.len().min(6)]);
+    }
+
+    #[test]
+    fn a_tips_touch_after_a_stop_past_the_cap_makes_the_next_caps_first_stop_count_the_bound_from_itself() {
+        // Port issue #10's second verification: the first stop past the cap was the pending's, kept
+        // through a tip's touch that began rule 2's count again, so a stop past the next cap counted
+        // nothing again and that cap's bound cut a slide's hold. Wanted at -20 s: the first cap at
+        // -15 s lets the clean go, and a slide's contact at the right edge lands in its staging and
+        // stops it. The pen then writes from -14.7 s to -5 s (a word at -10 s joins the flash
+        // waiting) and is held over the glass: the next cap at 0. A tap at the right edge across that
+        // cap (-100 to 300 ms) holds the clean to 800 ms; a slide's contact (118 ms) lands at 840 ms,
+        // in its staging.
+        let slide = |d: i32| (d, Some(d + 118), At::Right);
+        let contacts = [slide(-14_950), (-100, Some(300), At::Right), slide(840)];
+        for staging in [79, 149] {
+            let (sent, stops) = walk_the_cap(-20_001, &[-20_000, -10_000], &[(-14_700, -5_000)], &contacts, staging, 4000);
+            assert_eq!(stops, [-15_000 + staging, 800 + staging], "staged {staging} ms");
+            // held to that slide's own end, EDGE_AWAY_MS after its lift (the bound from the cap's
+            // first stop is at 1800 ms and more), and sent after the staging
+            assert_eq!(sent, Some(840 + 118 + EDGE_AWAY_MS as i32 + staging), "staged {staging} ms");
+        }
+        // with no touch of the tip between the two, one cap: its first stop's bound stands, and the
+        // second stop counts nothing again
+        let mut f = Flashes::default();
+        let t = 70_000;
+        let near = PenNow { near: true, quiet_ms: Some(5), touch_ms: Some(60_000), ..PenNow::default() };
+        f.want(t);
+        assert!(f.poll(t + HOVER_CAP_MS, &near, false));
+        f.stopped(t + HOVER_CAP_MS + 100, "a finger at the right edge or the top edge");
+        assert!(f.poll(t + HOVER_CAP_MS + 700, &near, false));
+        assert!(f.last_said.as_ref().is_some_and(|said| said.pending.stopped_at == Some(t + HOVER_CAP_MS + 100)));
+        f.stopped(t + HOVER_CAP_MS + 800, "a finger at the right edge or the top edge");
+        assert_eq!(f.pending.as_ref().and_then(|p| p.stopped_at), Some(t + HOVER_CAP_MS + 100));
+        // a tip's touch: the stop is forgotten at the gate's next look, the wait being the touch's
+        let touched = PenNow { touch_ms: Some(10), ..near };
+        assert!(!f.poll(t + HOVER_CAP_MS + 900, &touched, false));
+        assert_eq!(f.pending.as_ref().map(|p| p.stopped_at), Some(None));
+    }
+
+    #[test]
+    fn past_the_cap_the_end_of_a_touch_at_the_top_edge_holds_a_flash_while_a_later_touch_is_down() {
+        // Port issue #10's second verification: the second look stopped a clean for a touch at the
+        // top edge that had ended, and the gate held it only for the last lift, none while a later
+        // touch elsewhere is down, nor a finger down past the cap: it was said again at once and
+        // stopped again, a staging and the panel's record lost each time, until that end was
+        // FINGER_AWAY_MS old.
+        let top_then_down = |t: u32| PenNow { finger: true, top_ms: Some(t), ..away() };
+        assert_eq!(gate(&top_then_down(20), HOVER_CAP_MS - 1), Some(Hold::Finger));
+        assert_eq!(gate(&top_then_down(20), HOVER_CAP_MS), Some(Hold::TopLifted(20)));
+        assert_eq!(gate(&top_then_down(FINGER_AWAY_MS - 1), HOVER_CAP_MS), Some(Hold::TopLifted(FINGER_AWAY_MS - 1)));
+        assert_eq!(gate(&top_then_down(FINGER_AWAY_MS), HOVER_CAP_MS), None);
+        assert_eq!(gate(&top_then_down(0), HOVER_CAP_MS + TOUCH_PAST_CAP_MS), None, "the bound");
+        // with no finger down the last lift is as recent, and named; the right edge's first
+        assert_eq!(gate(&PenNow { finger_ms: Some(20), top_ms: Some(20), ..away() }, HOVER_CAP_MS), Some(Hold::FingerLifted(20)));
+        assert_eq!(gate(&PenNow { edge_ms: Some(20), ..top_then_down(10) }, HOVER_CAP_MS), Some(Hold::EdgeLifted(20)));
+        assert_eq!(Hold::TopLifted(9).why(), "finger lifted at the top edge 9 ms");
+        let mut f = Flashes::default();
+        f.want(80_000);
+        assert_eq!(f.wake_in(80_000 + HOVER_CAP_MS + 100, &top_then_down(40), false), Some(FINGER_AWAY_MS - 40));
+        // the cap lets the clean go; a flick from the top edge lands and lifts in its staging, and a
+        // finger lands mid-page after it and stays (a page turned, a hand come to rest): stopped
+        // once, and sent FINGER_AWAY_MS after the flick's end, the finger still down
+        for staging in [79, 149] {
+            let contacts = [(10, Some(40), At::Top), (60, Some(2000), At::Mid)];
+            let (sent, stops) = walk_the_cap(-1, &[-(HOVER_CAP_MS as i32)], &[], &contacts, staging, 3000);
+            assert_eq!(stops, [staging], "staged {staging} ms");
+            assert_eq!(sent, Some(40 + FINGER_AWAY_MS as i32 + staging), "staged {staging} ms");
+        }
     }
 
     #[test]
@@ -2014,14 +2185,14 @@ mod tests {
                 }
             }
             // Taps at the right edge that keep coming, 50 ms each, every 100 to 600 ms from anywhere
-            // around the cap: let go TOUCH_PAST_CAP_MS past the cap, or past its first stop there, at
-            // the latest, and sent after the staging.
+            // around the cap: let go TOUCH_PAST_CAP_MS past the cap, or past its first stop there (a
+            // staging past that at the latest), and sent after the staging.
             for every in [100, 150, 300, 600] {
                 for start in (-1000..=900).step_by(3) {
                     let taps: Vec<(i32, Option<i32>)> = (0..).map(|k| start + k * every).take_while(|&d| d < 3000).map(|d| (d, Some(d + 50))).collect();
                     let sent = past_the_cap(&taps, staging, 3000).0.unwrap_or(i32::MAX);
                     hands += 1;
-                    if sent > 2 * TOUCH_PAST_CAP_MS as i32 + staging {
+                    if sent > 2 * (TOUCH_PAST_CAP_MS as i32 + staging) {
                         wrong.push(format!("taps every {every} ms from {start} ms, staged {staging} ms: sent at {sent} ms"));
                     }
                 }

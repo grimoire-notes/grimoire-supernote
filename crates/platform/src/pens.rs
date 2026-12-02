@@ -513,6 +513,7 @@ impl Pens {
         // (a record read after `now` was taken may be a millisecond ahead of it)
         let ago = |at: u32| (at != 0).then(|| (now.wrapping_sub(at) as i32).max(0) as u32);
         let (finger_ms, edge_ms) = self.lifts.since(now, self.fingers);
+        let edges = self.at_edges(now);
         PenNow {
             touching: self.tpen.touching,
             near: self.tpen.prox && !self.tpen.touching,
@@ -521,7 +522,8 @@ impl Pens {
             touch_ms: ago(self.tip_at),
             finger_ms,
             edge_ms,
-            edge_down_ms: self.at_edges(now).down_ms(),
+            edge_down_ms: edges.down_ms(),
+            top_ms: edges.top_ms,
         }
     }
 

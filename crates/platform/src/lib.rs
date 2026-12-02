@@ -1671,6 +1671,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn past_the_cap_a_flick_from_the_top_edge_that_stopped_a_clean_holds_it_while_a_finger_is_down_elsewhere() {
+        // Port issue #10's second verification: a flick from the top edge ended in the staging of a
+        // clean the cap let go, and a finger landed mid-page after it. The second look stopped the
+        // clean for the flick's end, but the gate held only for the last lift (none while a finger
+        // is down) and a finger down holds nothing past the cap: the next round said it again at
+        // once, and its second look stopped it again, each stop a staging and the panel's record.
+        use screen::tests::took;
+        let (mut s, w, r, planes, path, _ev) = hovering("top-then-mid");
+        let cleans = took(planes).len();
+        let now = now_ms();
+        s.flashes.want(now.wrapping_sub(flash::HOVER_CAP_MS + 400));
+        let pen = s.pens.pen_now(now);
+        assert!(s.flashes.poll(now, &pen, false), "the cap");
+        send(w, &[finger_at(wire::TOUCH_DOWN, 1329.0, 11.0), finger_at(wire::TOUCH_UP, 1329.0, 40.0), finger_at(wire::TOUCH_DOWN, 900.0, 1200.0)]);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        clean_due(&mut s, now_ms());
+        assert_eq!(took(planes).len(), cleans, "stopped");
+        assert!(s.flashes.notes.iter().any(|l| l.starts_with("display: a region clean stopped before the driver (finger lifted at the top edge ")), "{:?}", s.flashes.notes);
+        // the flick's end holds it at the gate while the finger mid-page is down
+        let now = now_ms();
+        let edges = s.pens.at_edges(now);
+        assert!(!edges.down && s.pens.pen_now(now).finger, "{edges:?}");
+        let flicked = now.wrapping_sub(edges.top_ms.unwrap());
+        for ms in [10, 150, flash::FINGER_AWAY_MS - 1] {
+            let pen = s.pens.pen_now(flicked.wrapping_add(ms));
+            assert!(!s.flashes.poll(flicked.wrapping_add(ms), &pen, false), "{ms} ms after the flick ({:?})", s.flashes.notes);
+        }
+        // and FINGER_AWAY_MS after it the clean goes, once, the finger still down
+        flash_round_at(&mut s, flicked.wrapping_add(flash::FINGER_AWAY_MS));
+        assert_eq!(took(planes).len(), cleans + 1, "{:?}", s.flashes.notes);
+        assert!(s.pens.pen_now(now_ms()).finger);
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+        close(r);
+        close(w);
+    }
+
     /// `through_the_driver` with the pen held over the glass (near, never touching), as while
     /// reading: rule 2 holds a flash HOVER_CAP_MS, and the cap lets it go.
     #[allow(clippy::type_complexity)]
@@ -1699,9 +1737,13 @@ mod tests {
         // end past the cap), and its second look took the contact for one from before the word: the
         // clean went to the driver in the middle of the slide. The gate lets it go 400 ms past the
         // cap, or 900 ms past it, as when an earlier touch's hold kept it till then (the stop then
-        // counts the bound past the cap from itself: from the cap, 100 ms of it would be left).
+        // counts the bound past the cap from itself: from the cap, 100 ms of it would be left), or
+        // at the bound, TOUCH_PAST_CAP_MS past the cap, or 1500 ms past it, as when a word came late
+        // in the last hold and its burst ran on (the second verification: the second look took the
+        // bound from the cap, so with a staging longer than the stand-in's few ms one let go in the
+        // last staging's length before the bound, or later, was not stopped).
         use screen::tests::took;
-        for past in [400, 900] {
+        for past in [400, 900, flash::TOUCH_PAST_CAP_MS, 1500] {
             let (mut s, w, r, planes, path, mut ev) = hovering("staged-slide");
             let cleans = took(planes).len();
             let now = now_ms();
