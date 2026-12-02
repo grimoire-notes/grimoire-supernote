@@ -9,6 +9,7 @@
 //! the two-finger sessions (pinch, pan) and the gestures (two fingers down opens the Graph).
 
 use crate::flash::{AtEdges, Lifts, PenNow, EDGE_BAND_MM};
+use crate::hand::{self, HandJudge};
 use crate::penstats::PenStats;
 use crate::trace::{self, Trace};
 use crate::wire::{self, Record};
@@ -25,7 +26,8 @@ const TURNS_TOLD: u32 = 8;
 const LEANS_TOLD: u32 = 40;
 /// The first touches after a start whose summary goes into the log (`TouchSummary`): how many contacts,
 /// how large the largest was, and what became of it. A palm's size against a fingertip's is what
-/// port issue #2 needs, from the testers' tablets too, which keep no touch trace (trace.rs).
+/// port issue #2 needs, from the testers' tablets too, which keep no touch trace (trace.rs), and so
+/// is what the hand judge saw of a pair as it formed and why it ruled (hand.rs).
 const TOUCHES_TOLD: u32 = 40;
 
 /// One touch, from its first contact to its last lift or the system's cancel, for the log
@@ -44,6 +46,10 @@ struct TouchSummary {
     moved: i32,
     /// the recognizer's last decision in it
     outcome: TgOutcome,
+    /// the hand judge's ruling: the touch was taken for a hand at rest (hand.rs)
+    hand: Option<hand::Verdict>,
+    /// its pair of contacts as it formed, when one did (the last one)
+    pair: Option<hand::Landing>,
 }
 
 /// The log's line for touch number `n`, ended at `k_ms` (by the system's cancel when `cancelled`).
@@ -54,13 +60,20 @@ fn touch_line(n: u32, t: &TouchSummary, k_ms: u32, cancelled: bool) -> String {
         3 => "swiped",
         _ => "moved nothing",
     };
-    let outcome = match t.outcome {
-        TgOutcome::None => String::new(),
-        TgOutcome::Fired(id) => format!(", fired {}", touchgest_gesture_name(id)),
-        TgOutcome::Rejected(r) => format!(", refused ({})", touchgest_reject_name(r)),
+    let outcome = match (t.outcome, t.hand) {
+        (TgOutcome::None, _) => String::new(),
+        (TgOutcome::Fired(id), _) => format!(", fired {}", touchgest_gesture_name(id)),
+        (TgOutcome::Rejected(TgReject::Hand), Some(v)) => format!(", refused (hand: {v})"),
+        (TgOutcome::Rejected(r), _) => format!(", refused ({})", touchgest_reject_name(r)),
     };
+    // (a ruling the recognizer's own decision in the same frame wrote over)
+    let hand = match (t.outcome, t.hand) {
+        (TgOutcome::Rejected(TgReject::Hand), _) | (_, None) => String::new(),
+        (_, Some(v)) => format!(", taken for a hand ({v})"),
+    };
+    let pair = t.pair.map_or(String::new(), |l| format!(", {l}"));
     format!(
-        "touch: #{n}, {} contact{} at most, the largest {} (the panel's 0..255), {} ms, the pen {}, {moved}{outcome}{}",
+        "touch: #{n}, {} contact{} at most, the largest {} (the panel's 0..255), {} ms, the pen {}, {moved}{outcome}{hand}{pair}{}",
         t.most,
         if t.most == 1 { "" } else { "s at once" },
         t.major,
@@ -136,6 +149,10 @@ pub(crate) struct Pens {
     /// the core's touch recognizer, and the pen as it wants to know it
     tg: TouchGest,
     tpen: TgPen,
+    /// the hand at rest told from fingers, before the recognizer (hand.rs), and what the screen in
+    /// front allows a touch, as the core last pushed it (its keyboard's keys)
+    hand: HandJudge,
+    view: TgView,
     /// a touch record came in this read: the recognizer's clock needs no tick
     touched: bool,
     /// the shell said the screen is not the app's now (asleep, or another app in front)
@@ -209,6 +226,8 @@ impl Default for Pens {
             dpi: 300.0,
             tg: TouchGest::default(),
             tpen: TgPen::default(),
+            hand: HandJudge::default(),
+            view: TgView::default(),
             touched: false,
             away: false,
             exposed: false,
@@ -326,7 +345,17 @@ impl Pens {
 
     /// What the screen in front allows a touch (the core pushes it as it changes).
     pub(crate) fn set_view(&mut self, v: TgView) {
+        self.view = v;
         touchgest_set_view(&mut self.tg, v);
+    }
+
+    /// The core's logical screen (px): the panel's sides swapped when it is turned a quarter.
+    fn logical_size(&self) -> (f32, f32) {
+        if self.rot & 1 != 0 {
+            (self.h, self.w)
+        } else {
+            (self.w, self.h)
+        }
     }
 
     /// The core asks for its touch trace at `path`, or for none (trace.rs).
@@ -587,6 +616,7 @@ impl Pens {
             let mut out = TgOut::default();
             touchgest_cancel(&mut self.tg, k_ms, &mut out);
             self.push_out(&out);
+            self.hand.stop();
         }
         // (the trace's order of the core's devices: one word a sample)
         let what = if near && !self.tpen.prox {
@@ -716,6 +746,7 @@ impl Pens {
         if t.action == wire::TOUCH_CANCEL {
             // The system took the contacts away (its own palm rejection as the pen comes near):
             // whatever was going on ends without a lift in its place, and nothing is down.
+            self.hand.clear();
             touchgest_cancel(&mut self.tg, k_ms, &mut out);
             self.push_out(&out);
             self.touch_seen(None, &out, k_ms);
@@ -744,7 +775,16 @@ impl Pens {
                 frame.n += 1;
             }
         }
+        // A hand at rest (its heel and the fingers beside it) is flagged a palm before the
+        // recognizer sees the frame: its own palm paths then end the touch with nothing moved. The
+        // ruling goes into the trace and the log as the refusal it is.
+        let (w, h) = self.logical_size();
+        let ruled = self.hand.judge(&mut frame, self.view.keys, w, h, self.dpi);
         touchgest_frame(&mut self.tg, &frame, &self.tpen, &mut out);
+        self.hand.answered(&out);
+        if ruled.is_some() && out.outcome == TgOutcome::None {
+            out.outcome = TgOutcome::Rejected(TgReject::Hand);
+        }
         self.push_out(&out);
         self.touch_seen(Some(&frame), &out, k_ms);
         if t.action == wire::TOUCH_UP {
@@ -777,6 +817,13 @@ impl Pens {
         }
         if out.outcome != TgOutcome::None {
             t.outcome = out.outcome;
+        }
+        // (the judge forgets them at the last lift, before this frame's line is written)
+        if let Some(v) = self.hand.verdict() {
+            t.hand = Some(v);
+        }
+        if let Some(l) = self.hand.landing() {
+            t.pair = Some(l);
         }
     }
 
@@ -937,6 +984,7 @@ impl Pens {
         if !self.touched && touchgest_busy(&self.tg) {
             let mut out = TgOut::default();
             touchgest_tick(&mut self.tg, now_ms(), &mut out);
+            self.hand.answered(&out);
             self.push_out(&out);
         }
         self.touched = false;
@@ -978,6 +1026,7 @@ impl Pens {
         let mut out = TgOut::default();
         touchgest_cancel(&mut self.tg, now_ms(), &mut out);
         touchgest_frame(&mut self.tg, &TgFrame { k_ms: now_ms(), ..TgFrame::default() }, &TgPen::default(), &mut out);
+        self.hand.clear();
         self.tpen = TgPen::default();
         self.fingers = false;
         self.lifts.reset();
@@ -1321,7 +1370,7 @@ mod tests {
 
     #[test]
     fn a_touchs_line_says_its_contacts_size_time_pen_and_end() {
-        let t = TouchSummary { began: 100, most: 2, major: 200, pen: false, moved: 2, outcome: TgOutcome::Rejected(TgReject::Hand) };
+        let t = TouchSummary { began: 100, most: 2, major: 200, pen: false, moved: 2, outcome: TgOutcome::Rejected(TgReject::Hand), ..TouchSummary::default() };
         assert_eq!(
             touch_line(3, &t, 450, false),
             "touch: #3, 2 contacts at once at most, the largest 200 (the panel's 0..255), 350 ms, the pen away, panned, refused (hand)"
@@ -1331,6 +1380,122 @@ mod tests {
             touch_line(1, &t, 80, true),
             "touch: #1, 1 contact at most, the largest 5 (the panel's 0..255), 80 ms, the pen near, moved nothing, ended by the system's cancel"
         );
+    }
+
+    #[test]
+    fn a_ruled_touchs_line_says_why_and_what_its_pair_was() {
+        let v = hand::Verdict { score: 7, why: 0b1011, after_ms: 0 };
+        let pair = hand::Landing { edge_mm: 5.0, sizes: (18, 18), apart_mm: 113.0, gap_ms: 0 };
+        let t = TouchSummary { began: 0, most: 2, major: 18, outcome: TgOutcome::Rejected(TgReject::Hand), hand: Some(v), pair: Some(pair), ..TouchSummary::default() };
+        assert_eq!(
+            touch_line(4, &t, 900, false),
+            "touch: #4, 2 contacts at once at most, the largest 18 (the panel's 0..255), 900 ms, the pen away, moved nothing, refused (hand: edge+big+wide 7, +0 ms), the pair: 5 mm from the bottom, sizes 18/18, 113 mm apart, landed 0 ms apart"
+        );
+        // a pair that was not ruled still says what it was
+        let t = TouchSummary { most: 2, major: 9, moved: 1, pair: Some(hand::Landing { edge_mm: 80.0, sizes: (9, 8), apart_mm: 45.0, gap_ms: 13 }), ..TouchSummary::default() };
+        assert!(touch_line(5, &t, 400, false).ends_with("zoomed, the pair: 80 mm from the bottom, sizes 9/8, 45 mm apart, landed 13 ms apart"));
+    }
+
+    #[test]
+    fn the_logical_screen_turns_with_the_tablet() {
+        let mut p = Pens { w: 1920.0, h: 2560.0, ..Pens::default() };
+        for (rot, size) in [(0, (1920.0, 2560.0)), (1, (2560.0, 1920.0)), (2, (1920.0, 2560.0)), (3, (2560.0, 1920.0))] {
+            p.rot = rot;
+            assert_eq!(p.logical_size(), size, "rot {rot}");
+        }
+    }
+
+    /// The owner's grip as the shell sends it, in the panel's px: a heel at `heel`, ring and
+    /// pinky landing in the same ms at `ring`, both settling and the heel sliding a little.
+    fn grip_records(heel: (f32, f32), ring: (f32, f32), slide: (f32, f32)) -> Vec<Record> {
+        let ms = |t: i64| 5_000_000_000 + t * 1_000_000;
+        let f = |id, (x, y): (f32, f32), size: f32| Finger { id, x, y, major: size * 12.55, pressure: 0.3 };
+        let touch = |action, index, t, fingers: Vec<Finger>| Record::Touch(Touch { action, index, t_ns: ms(t), fingers });
+        let mut r = vec![touch(wire::TOUCH_DOWN, 0, 0, vec![f(0, heel, 18.0)]), touch(wire::TOUCH_MORE, 1, 0, vec![f(0, heel, 18.0), f(1, ring, 18.0)])];
+        for i in 1..=40i64 {
+            let u = i as f32 / 40.0;
+            let h = (heel.0 + slide.0 * u, heel.1 + slide.1 * u);
+            r.push(touch(wire::TOUCH_MOVE, 0, i * 15, vec![f(0, h, 15.0), f(1, ring, 14.0)]));
+        }
+        let h = (heel.0 + slide.0, heel.1 + slide.1);
+        r.push(touch(wire::TOUCH_UP, 0, 615, vec![f(0, h, 15.0), f(1, ring, 14.0)]));
+        r
+    }
+
+    /// The records through Pens: its events, and the trace's lines.
+    fn through_pens(rot: i32, records: &[Record]) -> (Vec<InEvent>, Vec<String>) {
+        static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("grimoire-pens-hand-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("touch-trace.txt").to_string_lossy().into_owned();
+        let (r, w) = pipe();
+        let mut p = Pens { fd: r, w: 1920.0, h: 2560.0, dpi: 300.0, ..Pens::default() };
+        assert_eq!(p.open(), 0);
+        p.set_view(TgView { zoom_ok: true, gestures_on: true, ink: true, ..TgView::default() });
+        p.set_rotation(rot);
+        p.trace_to(Some(&path));
+        send(w, records);
+        let ev = drain(&mut p);
+        p.trace_to(None);
+        let lines = std::fs::read_to_string(&path).unwrap().lines().map(str::to_owned).collect();
+        // SAFETY: closing the two descriptors this test made.
+        unsafe { libc::close(r); libc::close(w); }
+        let _ = std::fs::remove_dir_all(&dir);
+        (ev, lines)
+    }
+
+    /// The trace's frames with two contacts: whether both were flagged palms.
+    fn palms(lines: &[String]) -> Vec<bool> {
+        lines.iter().filter_map(|l| match touchgest_trace_parse_line(l) {
+            Ok(TgTraceLine::Frame(f)) if f.n == 2 => Some(f.c[..2].iter().all(|c| c.tool == 2)),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn the_grip_sent_as_records_moves_nothing_and_its_trace_says_it_was_a_hand() {
+        let (ev, lines) = through_pens(0, &grip_records((1300.0, 2500.0), (1000.0, 1200.0), (-350.0, 0.0)));
+        assert!(!ev.iter().any(|e| e.type_ == InType::PinchMove && e.value > 0 || e.type_ == InType::Gesture), "{ev:?}");
+        // flagged from the frame the ring finger landed in, the ruling right after it
+        let flags = palms(&lines);
+        assert!(flags.len() > 30 && flags.iter().all(|&p| p), "{lines:?}");
+        let first = lines.iter().position(|l| l.starts_with("F ") && l.split(' ').count() == 4).unwrap();
+        assert!(lines[first + 1].ends_with(" rejected hand"), "{lines:?}");
+    }
+
+    #[test]
+    fn the_bottom_band_follows_the_tablet_turned() {
+        // the heel 5 mm from the panel's right edge, mid-height; ring and pinky 110 mm across
+        let grip = grip_records((1860.0, 1300.0), (561.0, 1300.0), (0.0, -150.0));
+        // turned a quarter, the panel's right edge is the logical bottom: a hand
+        let (ev, lines) = through_pens(1, &grip);
+        let flags = palms(&lines);
+        assert!(flags.len() > 30 && flags.iter().all(|&p| p), "{lines:?}");
+        assert!(lines.iter().any(|l| l.ends_with(" rejected hand")), "{lines:?}");
+        assert!(!ev.iter().any(|e| e.type_ == InType::PinchMove && e.value > 0), "{ev:?}");
+        // upright, the same contacts are mid-screen (big and wide, 4): not ruled
+        let (_, lines) = through_pens(0, &grip);
+        let flags = palms(&lines);
+        assert!(flags.len() > 30 && flags.iter().all(|&p| !p), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.ends_with(" rejected hand")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_two_finger_swipe_sent_as_records_still_fires() {
+        let ms = |t: i64| 5_000_000_000 + t * 1_000_000;
+        let f = |id, x: f32, y: f32| Finger { id, x, y, major: 9.0 * 12.55, pressure: 0.3 };
+        let touch = |action, index, t, fingers: Vec<Finger>| Record::Touch(Touch { action, index, t_ns: ms(t), fingers });
+        let mut r = vec![touch(wire::TOUCH_DOWN, 0, 0, vec![f(0, 1200.0, 1300.0)]), touch(wire::TOUCH_MORE, 1, 5, vec![f(0, 1200.0, 1300.0), f(1, 1200.0, 1650.0)])];
+        for i in 1..=10i64 {
+            let x = 1200.0 - i as f32 * 80.0;
+            r.push(touch(wire::TOUCH_MOVE, 0, 5 + i * 13, vec![f(0, x, 1300.0), f(1, x, 1650.0)]));
+        }
+        r.push(touch(wire::TOUCH_UP, 0, 150, vec![f(0, 400.0, 1300.0), f(1, 400.0, 1650.0)]));
+        let (ev, lines) = through_pens(0, &r);
+        assert!(ev.iter().any(|e| e.type_ == InType::Gesture && e.value == G_2_LEFT), "{ev:?} {lines:?}");
+        assert!(palms(&lines).iter().all(|&p| !p));
     }
 
     #[test]
