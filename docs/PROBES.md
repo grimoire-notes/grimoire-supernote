@@ -122,6 +122,23 @@ Display
   redraws its page view and syncs its pen service's background buffer). Whether it answers the
   broadcast or the refresh itself, the log does not say. Until the action is known and heard,
   Grimoire learns nothing of the full refresh and keeps its record of the panel through it.
+  (One more of the launcher's screen refreshes came 0.9 s after a power-key wake with Grimoire in
+  front, 2026-12-01: one sighting, so whether one follows every wake is not known.)
+- The two slides' timing, from the system's log and Grimoire's of 2026-12-01 (30 of the system's
+  slides: 12 side menus, 17 status bars, 1 full refresh; issue #10). The strip reports its place
+  about every 30 ms, and the side menu is decided at the first report at least 150 ms after the
+  strip's press with about 90 units of travel (61 to 64 were not enough), so a slower slide is
+  decided later, with no fixed limit. The finger on the strip touches the panel's right edge too:
+  every side menu with Grimoire in front had contacts at x 1882 to 1912 of 1920 (y 565 to 1215)
+  before the decision, which reach the app as short finger touches, the first 66 to 283 ms before
+  it. Key 310 was down at every decision with the strip's keys in the log, and came up 9 to 111 ms
+  after. The launcher's broadcast reached Grimoire 2 to 5 ms after the decision, the menu's window
+  came 42 to 92 ms after it, and the focus went 81 to 121 ms after it. The status bar was decided
+  53 to 103 ms after a finger landed at the top edge (y 3 to 19), while it was still moving; its
+  window came 4 to 7 ms after. Grimoire's flash gate holds a flash or a clean through both
+  (`crates/platform/src/flash.rs`, note 4). The full refresh (one, with another app in front)
+  added no window and no broadcast Grimoire hears; key 310 was down from 578 ms before it to 103 ms
+  after.
 - The framework's two lists of mode names (`EPD_*` and `EINK_SHOW_MODE_*`) both call 2 the full
   gray update and 7 a partial or automatic one. A region update in mode 2 is accepted and does
   not flash (build 0.7): the picture stays as a mode 7 update leaves it. Those names do not
