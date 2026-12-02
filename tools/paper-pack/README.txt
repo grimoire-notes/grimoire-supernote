@@ -40,4 +40,7 @@ The PDFs are optional. Copied into MyStyle, a PDF offers each of its pages as
 a template. A PDF cannot be the default template for new notes; a PNG can.
 
 
-LICENCE: TO BE DECIDED
+LICENCE: CC0 1.0 Universal. To the extent possible under law, the authors have
+waived all copyright and related rights to these templates. Use, copy, change
+and share them freely, for any purpose, with or without credit.
+https://creativecommons.org/publicdomain/zero/1.0/
