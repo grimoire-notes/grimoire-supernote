@@ -26,6 +26,7 @@ pub mod lab;
 pub mod wire;
 
 mod flash;
+mod hand;
 mod pens;
 mod penstats;
 mod screen;
