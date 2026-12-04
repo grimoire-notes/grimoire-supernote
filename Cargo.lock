@@ -295,6 +295,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "grimoire-noteimport"
+version = "0.0.0"
+dependencies = [
+ "grimoire",
+ "grimoire-platform",
+ "libc",
+]
+
+[[package]]
 name = "grimoire-platform"
 version = "0.0.0"
 dependencies = [
@@ -308,6 +317,7 @@ name = "grimoire-tablet"
 version = "0.0.0"
 dependencies = [
  "grimoire",
+ "grimoire-noteimport",
  "grimoire-platform",
  "libc",
 ]

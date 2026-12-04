@@ -305,7 +305,7 @@ const FIT_SPREAD: f64 = 2.25;
 /// both p10s agree (29.9 here; 28.4 to 30.6 there). His p50 and p90 are lower here (35.5 and 40.4
 /// against about 40 and 44 to 47), which makes the pencil narrower and darker (brush.rs,
 /// tilt_size and tilt_opacity), not lighter.
-pub(crate) fn pressure_fit(q: f32) -> f32 {
+pub fn pressure_fit(q: f32) -> f32 {
     // (NaN, and anything at or below 0, is no pressure; 1 and above is full)
     if q.is_nan() || q <= 0.0 {
         return 0.0;

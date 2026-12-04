@@ -1,7 +1,7 @@
 # The port's Rust side. Built for the tablet with cargo-ndk (tools/build-native.sh).
 [workspace]
 resolver = "2"
-members = ["crates/fasteink-sys", "crates/inkchild", "crates/platform", "crates/grimoire-tablet", "crates/fetch"]
+members = ["crates/fasteink-sys", "crates/inkchild", "crates/platform", "crates/grimoire-tablet", "crates/fetch", "crates/noteimport"]
 
 [workspace.package]
 edition = "2021"

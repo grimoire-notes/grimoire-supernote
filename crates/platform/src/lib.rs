@@ -32,6 +32,10 @@ mod penstats;
 mod screen;
 mod trace;
 
+/// The tip's raw pressure as the core is given it (pens.rs): also what an imported stroke's pressure goes
+/// through (crates/noteimport), so a stroke written with the tablet's own notes app comes in as Grimoire's own.
+pub use pens::pressure_fit;
+
 use grimoire::platform::Platform;
 use grimoire::prelude::*;
 use grimoire::util::qlog_str;

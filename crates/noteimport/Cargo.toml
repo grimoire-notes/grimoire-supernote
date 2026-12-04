@@ -1,0 +1,26 @@
+# Supernote `.note` notebooks read into Grimoire notebooks: the library (the reader, the conversion and
+# the writer of the notebook folder), the drop folder's import the tablet runs at its start, and a host
+# CLI (`noteimport`). README.md has the format as this crate reads it.
+[package]
+name = "grimoire-noteimport"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "noteimport"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noteimport"
+path = "src/bin/noteimport.rs"
+
+[dependencies]
+# The core, never a copy: its page, notebook and picture writers, so what this writes is what the core
+# writes (README, "The core").
+grimoire = { path = "../../core/rust", features = ["external-platform"] }
+# The tablet's pressure fit (pens.rs), which a stroke's pressure goes through as the tablet's pen does.
+grimoire-platform = { path = "../platform" }
+libc = "0.2"
