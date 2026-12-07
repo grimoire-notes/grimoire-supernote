@@ -4393,7 +4393,7 @@ pub(crate) mod tests {
         let mut asked = 0;
         assert_eq!(s.region_clean_with(&mut || {
             asked += 1;
-            Some("the pen came back (near)".to_string())
+            Some("the panel went away".to_string())
         }), Cleaned::Stopped);
         assert_eq!((asked, s.warm_flipped, took(planes).len()), (1, Some([0, 255]), frames));
         // the next one goes, over the area kept, asked after each of its four strips
