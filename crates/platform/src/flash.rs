@@ -56,15 +56,18 @@
 //!    resting on the strip sends them all the time: pens.rs). A flash the system's window covers
 //!    waits under it (lib.rs, panel_ours) and starts its burst again when the window is gone
 //!    (`exposed`), so it follows the exposure's repaint instead of going out while the system takes
-//!    its window away. A region clean is asked again once it is staged, just before the driver's
-//!    call (lib.rs, clean_due): the system's word read meanwhile stops it there, and so does a touch
-//!    at the right edge or the top edge, where the system's slides start, that holds it as the gate
-//!    would after the stop (`finger_since_said`); a finger anywhere else does not, since a stop
-//!    costs the panel's record. The flash then waits for that touch at the gate (the end of one at
-//!    the top edge also while a later touch elsewhere is down), and past the cap its first stop since
-//!    the tip last touched counts TOUCH_PAST_CAP_MS from the stop, however late past the cap the
-//!    word was, so the touch that stopped it holds it to its own end (`stopped`). And each cover
-//!    read is written down with what was going on (`system_came`).
+//!    its window away. A region clean is asked again after each strip of its staging, the last time
+//!    once it is staged, just before the driver's call (lib.rs, clean_due): the system's word read
+//!    meanwhile stops it there, and so does a touch at the right edge or the top edge, where the
+//!    system's slides start, that holds it as the gate would after the stop (`finger_since_said`);
+//!    a finger anywhere else does not, since a stop costs the panel's record. The flash then waits
+//!    for that touch at the gate (the end of one at the top edge also while a later touch elsewhere
+//!    is down), and past the cap its first stop since the tip last touched counts TOUCH_PAST_CAP_MS
+//!    from the stop, however late past the cap the word was, so the touch that stopped it holds it
+//!    to its own end (`stopped`). Since 2.3.1+wave.2 (the staging in strips, 2026-12-07) the pen
+//!    coming back stops it too, as rule 2 holds for it (`pen_since_said`): the tip landing, or the
+//!    pen near again before the cap; a pen held near since before the word, which only the cap let
+//!    go, does not. And each cover read is written down with what was going on (`system_came`).
 //!
 //! Every flash said is written down with how long the pen held it and when the tip last touched,
 //! beside the shell's line for the call (same clock), so the log shows each of the gate's choices.
@@ -628,9 +631,9 @@ impl Flashes {
     /// touch at the right edge or the top edge (`edges`, where the system's side menu and status bar
     /// start) holds it as it would at the gate: one down there for less than EDGE_DOWN_MS (one that
     /// came down in the staging may be the start of either), or the end of one. A finger anywhere
-    /// else is not asked, nor is the pen: a region clean meets them without harm (the module's last
-    /// note), and a clean stopped there costs the panel's record (screen.rs, `region_clean_with`),
-    /// which live ink by the rule needs.
+    /// else is not asked: a region clean meets it without harm (the module's last note), and a clean
+    /// stopped there costs the panel's record (screen.rs, `region_clean_with`), which live ink by the
+    /// rule needs. The pen is asked apart (`pen_since_said`).
     ///
     /// The wait is the one the gate would count on after a stop now: `poll`'s, counted on through the
     /// staging (a tip that lands meanwhile does not count it again, and a hand resting at an edge,
@@ -648,6 +651,19 @@ impl Flashes {
             Hold::EdgeDown(_) => "a finger at the right edge or the top edge".to_string(),
             hold => hold.why(),
         })
+    }
+
+    /// The word `poll` just gave, asked after each strip of its region clean's staging and once it is
+    /// staged (lib.rs, clean_due): why it must not go now, when the pen came back since (rule 2: a
+    /// clean is due only while the pen is away). The gate's pen holds, with the gate's own wait
+    /// (`Pending::waited`): the tip on the glass, and the pen near or gone under PEN_AWAY_MS while
+    /// that wait is under HOVER_CAP_MS. So a pen held near since before the word, which only the cap
+    /// let go, stops nothing, and the gate, which holds for whatever stopped it, never says it again
+    /// at once; its tip landing does stop it. The fingers are `finger_since_said`'s.
+    pub(crate) fn pen_since_said(&self, now: u32, pen: &PenNow) -> Option<String> {
+        let said = self.last_said.as_ref()?;
+        let pen = PenNow { touching: pen.touching, near: pen.near, quiet_ms: pen.quiet_ms, touch_ms: pen.touch_ms, ..PenNow::default() };
+        gate(&pen, said.pending.waited(now, &pen)).map(|hold| format!("the pen came back ({})", hold.why()))
     }
 
     /// What `poll` just said went nowhere: the region clean was staged and stopped before the
