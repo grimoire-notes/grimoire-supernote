@@ -1446,7 +1446,7 @@ mod tests {
         screen.present(&plain(sw, sh, 200), Rect { x: 0, y: 0, w: sw, h: sh }, RefreshMode::Ui, false);
         let mut pens = pens::Pens::default();
         (pens.fd, pens.w, pens.h, pens.dpi) = (r, 1920.0, 2560.0, 300.0);
-        let mut s = State { screen, pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0, clean_busy: 0 };
+        let mut s = State { screen, pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0, clean_busy: 0, links: false };
         assert_eq!(s.pens.open(), 0);
         assert!(s.screen.picture_known());
         (s, w, r, gray, planes, path)
