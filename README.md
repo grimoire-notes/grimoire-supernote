@@ -6,7 +6,9 @@ Live view, apps and widgets are Grimoire's own: this repo holds only the Android
 the e-ink presenter and the Supernote's platform code, and builds against Grimoire's core as a
 dependency.
 
-**Status: stable on the Supernote Manta.** The latest release is 2.3.1, built on Grimoire's own 2.3.1. The first public release was 2.3.0-beta.1.
+**Status: stable on the Supernote Manta.** The latest stable release is 2.3.1, built on Grimoire's own
+2.3.1. The latest beta is 2.4.0-beta.1, built on Grimoire's own 2.4.0-beta.1. The first public
+release was 2.3.0-beta.1.
 
 **Supported devices:** the Supernote Manta, confirmed and stable. The Supernote Nomad is included
 but not yet considered stable: it has not been tested on a Nomad yet, and feedback is welcome in
@@ -67,7 +69,7 @@ Problems and questions about the Supernote build go to this repo's issues; Grimo
 
 Grimoire's core is a dependency, never a copy: `core` is a submodule of
 [grimoire-notes/grimoire-scribe](https://github.com/grimoire-notes/grimoire-scribe), at its release
-tag (2.3.1 here).
+tag (2.4.0-beta.1 here).
 
 ```
 git clone --recurse-submodules https://github.com/grimoire-notes/grimoire-supernote.git
