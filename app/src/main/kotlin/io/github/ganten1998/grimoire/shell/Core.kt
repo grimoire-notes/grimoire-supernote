@@ -10,11 +10,8 @@ import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
-import java.io.BufferedWriter
 import java.io.File
-import java.io.FileOutputStream
 import java.io.FileWriter
-import java.io.RandomAccessFile
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -27,11 +24,17 @@ import java.util.concurrent.TimeUnit
  * Nothing the program does can hold up the main thread: its input is written by a thread of its
  * own, its end is decided by another (which also ends a program that has stopped going round, by
  * its heartbeat), and the main thread only hears of both.
+ *
+ * Each run's log goes into a file of its own (RunLog), and that log and the last run's are copied into
+ * `root`, the notebooks' folder (LogCopy).
  */
-class Core(private val context: Context, private val listener: Listener) {
+class Core(private val context: Context, private val listener: Listener, root: File) {
     interface Listener {
-        /** The core opened its display: w x h pixels. */
-        fun onReady(w: Int, h: Int)
+        /**
+         * The core opened its display: w x h pixels, the view's size. The shared screen is the panel's
+         * pixels: the view is it turned `turn` quarters clockwise (Layer.kt; 0 from a platform that says none).
+         */
+        fun onReady(w: Int, h: Int, turn: Int)
         /** Without the driver: this rect of the shared screen changed and the shell must draw it. */
         fun onDamage(r: Rect)
         /** The whole panel should be refreshed. */
@@ -52,7 +55,7 @@ class Core(private val context: Context, private val listener: Listener) {
      * One run of the program and what the shell keeps of it. Each of the run's threads serves this
      * run alone, so one whose program has ended can never touch the next.
      */
-    private class Run(val p: Process, val pid: Int, val program: File) {
+    private class Run(val p: Process, val pid: Int, val program: File, val file: RunLog) {
         /** Records on their way to the program's input, in the order sent: the run's writer takes them. */
         val queue = ArrayBlockingQueue<ByteArray>(QUEUE_SENDS)
         /** It takes input: false once its pipe failed, it ended, or the shell said goodbye. */
@@ -65,8 +68,8 @@ class Core(private val context: Context, private val listener: Listener) {
         @Volatile var lastBeat = SystemClock.uptimeMillis()
         /** A run of this same program file has beaten before: this build beats, so one that never does is stuck. */
         var beats = false
-        /** The thread that copies its log into the log file. */
-        var log: Thread? = null
+        /** The thread that reads its log (LogPump) into the system's log and `file`. */
+        var pump: Thread? = null
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -75,6 +78,22 @@ class Core(private val context: Context, private val listener: Listener) {
     val logFile = File(context.filesDir, "grimoire.log")
     private val lastLog = File(context.filesDir, "grimoire.log.1")
     val running: Boolean get() = run != null
+
+    /**
+     * The log's copies in the notebooks' folder, where USB and the Files app reach them (LogCopy.kt
+     * has the rules). Copied at moments, never line by line: a line at a time on the shared storage
+     * is a round trip each, and a file that changes all the time is what makes the cloud's sync keep
+     * conflict copies. The moments: a start, the end, a pause (at once, and again 500 ms later, which
+     * usually has the core's answer to it), and while a computer is connected over USB, in front or
+     * not (at the connection, then every 10 s if the log changed): with none connected, nothing more
+     * is copied. A copy is the log's tail from the start of a line, LogCopy.PUBLISH_MAX bytes at most.
+     * The moments come on the main thread; the copies run on a thread of their own, one for the
+     * process, whichever activity's Core asks.
+     */
+    private val copies = LogCopy(logFile, lastLog, root, { Log.w(TAG, it) })
+    private val copyTick = Runnable { copies.tick(SystemClock.uptimeMillis()); scheduleCopies() }
+    /** The activity is gone (stop()): its copies' timer is not posted again. */
+    private var gone = false
     private val prefs by lazy { context.getSharedPreferences("core", Context.MODE_PRIVATE) }
 
     /**
@@ -92,8 +111,11 @@ class Core(private val context: Context, private val listener: Listener) {
     fun start(x: Int, y: Int, w: Int, h: Int, dpi: Int, root: File, screenFile: File): Boolean {
         if (run != null) return true
         val program = File(context.applicationInfo.nativeLibraryDir, "libgrimoire.so")
-        // The last run's log is kept once.
-        try { if (logFile.exists()) logFile.renameTo(lastLog) } catch (_: Throwable) { }
+        // The last run's log is kept once, and this run's log file is open from now on: what the run writes
+        // lands in it even once a later start has set it aside. A start that fails takes it away again, so
+        // the next start keeps the last run's log (RunLog).
+        val file = RunLog.begin(logFile, lastLog, { Log.w(TAG, it) }, { SystemClock.uptimeMillis() })
+        copies.begun()
         var started: Process? = null
         return try {
             val builder = ProcessBuilder(program.path).directory(context.filesDir)
@@ -117,13 +139,13 @@ class Core(private val context: Context, private val listener: Listener) {
             env["TMPDIR"] = context.cacheDir.path
             val locale = Locale.getDefault()
             env["LANG"] = "${locale.language}_${locale.country.ifEmpty { "US" }}.UTF-8"
-            fetcher(env)
+            fetcher(env, file)
             val p = builder.start()
             started = p
-            val r = Run(p, pidOf(p), program)
+            val r = Run(p, pidOf(p), program, file)
             r.beats = beatsKnown(program)
             run = r
-            r.log = Thread({ log(p) }, "grimoire-log").apply { start() }
+            r.pump = Thread({ log(p, file) }, "grimoire-log").apply { start() }
             Thread({ words(r) }, "grimoire-words").start()
             Thread({ write(r) }, "grimoire-input").start()
             // (last: once it runs, onExit follows)
@@ -136,6 +158,8 @@ class Core(private val context: Context, private val listener: Listener) {
             // not left running with nobody reading it; its writer, if it has one, is let go.
             run?.let { it.open = false; it.queue.clear(); it.queue.offer(CLOSE) }
             started?.let { try { signal(it, pidOf(it), hard = true) } catch (_: Throwable) { } }
+            // (its log file goes too: left there, the next start would set it aside over the last run's log)
+            file.failed()
             run = null
             false
         }
@@ -180,7 +204,7 @@ class Core(private val context: Context, private val listener: Listener) {
      * start, since the library folder moves with each update of the app and the last one's link
      * points nowhere. A failure leaves the widgets without their fetcher, never the program unstarted.
      */
-    private fun fetcher(env: MutableMap<String, String>) {
+    private fun fetcher(env: MutableMap<String, String>, file: RunLog) {
         val bin = File(context.filesDir, "bin")
         try {
             bin.mkdirs()
@@ -188,7 +212,7 @@ class Core(private val context: Context, private val listener: Listener) {
             link.delete() // (also a link into an earlier install's folder, which exists() calls missing)
             val fetch = File(context.applicationInfo.nativeLibraryDir, "libgrimoire_fetch.so")
             if (fetch.isFile) Os.symlink(fetch.path, link.path)
-        } catch (t: Throwable) { note("shell: the widgets' fetcher could not be linked: $t") }
+        } catch (t: Throwable) { note(file, "shell: the widgets' fetcher could not be linked: $t") }
         // (the core runs nothing else by its name alone: its other helpers have whole paths)
         env["PATH"] = bin.path + ":" + (System.getenv("PATH")?.takeIf { it.isNotEmpty() } ?: "/system/bin")
     }
@@ -203,7 +227,11 @@ class Core(private val context: Context, private val listener: Listener) {
                     when (parts[0]) {
                         // (at most every 2 s, judged by the end thread: nothing for the main thread)
                         "beat" -> beat(r)
-                        "ready" -> { val w = parts[1].toInt(); val h = parts[2].toInt(); main.post { listener.onReady(w, h) } }
+                        "ready" -> {
+                            val w = parts[1].toInt(); val h = parts[2].toInt()
+                            val turn = parts.getOrNull(3)?.toIntOrNull() ?: 0
+                            main.post { listener.onReady(w, h, turn) }
+                        }
                         "damage" -> {
                             val rect = Rect(parts[1].toInt(), parts[2].toInt(), parts[1].toInt() + parts[3].toInt(),
                                 parts[2].toInt() + parts[4].toInt())
@@ -255,14 +283,14 @@ class Core(private val context: Context, private val listener: Listener) {
                 // holds it blocked, goes on: SIGKILL ends both. Nothing ends one stuck in the kernel.)
                 if (now >= hardAt) {
                     hardAt = Long.MAX_VALUE
-                    note("shell: the program did not end on SIGTERM: SIGKILL" + if (r.pid > 0) "" else " (no pid: Process.destroyForcibly)")
+                    note(r.file, "shell: the program did not end on SIGTERM: SIGKILL" + if (r.pid > 0) "" else " (no pid: Process.destroyForcibly)")
                     signal(p, r.pid, hard = true)
                 }
                 continue
             }
             val quiet = now - r.lastBeat
             if (judging && (if (r.sawBeat) quiet > STALE_MS else r.beats && quiet > FIRST_MS)) {
-                note("shell: no heartbeat for ${quiet / 1000}s, ending the program")
+                note(r.file, "shell: no heartbeat for ${quiet / 1000}s, ending the program")
                 signal(p, r.pid, hard = false)
                 hardAt = now + HARD_AFTER_MS
             }
@@ -273,8 +301,11 @@ class Core(private val context: Context, private val listener: Listener) {
         r.queue.clear(); r.queue.offer(CLOSE)
         // Its last lines (a crash's own among them) into the log first: the notice shows the log's tail.
         // Not for longer: a child of it may hold its log open for as long as the child runs.
-        try { r.log?.join(LOG_DRAIN_MS) } catch (_: Throwable) { }
-        Log.i(TAG, "the program ended with status $status")
+        try { r.pump?.join(LOG_DRAIN_MS) } catch (_: Throwable) { }
+        // (into the run's own file too, even once a later start has set it aside: a report's copy says
+        // how the run ended)
+        note(r.file, "shell: the program ended with status $status")
+        r.file.done()
         main.post {
             if (run === r) run = null
             listener.onExit(status)
@@ -299,67 +330,52 @@ class Core(private val context: Context, private val listener: Listener) {
         Thread({ try { if (hard) p.destroyForcibly() else p.destroy() } catch (_: Throwable) { } }, "grimoire-kill").start()
     }
 
-    /** The program's log: into the app's own file, and the system's log. */
-    private fun log(p: Process) {
-        try {
-            BufferedWriter(FileWriter(logFile, true)).use { out ->
-                p.errorStream.bufferedReader().forEachLine { line ->
-                    Log.i(TAG, line)
-                    out.write(line); out.newLine(); out.flush()
-                }
-            }
-        } catch (_: Throwable) { }
-    }
+    /**
+     * The program's log: into the system's log and the run's own file. Read to its end whatever the
+     * file does (LogPump): a file that fails is said and tried again later (RunLog), never a reason to
+     * leave the program's pipe unread or to close it.
+     */
+    private fun log(p: Process, file: RunLog) = LogPump.pump(p.errorStream, file) { Log.i(TAG, it) }
 
-    /** A line of the shell's own into the program's log file (and the system's log): rare things only. */
-    fun note(line: String) {
+    /** A line of the shell's own into the running program's log file (and the system's log): rare things only. */
+    fun note(line: String) = note(run?.file, line)
+
+    /**
+     * A line of the shell's own into a run's log file (its RunLog: that run's own, even once a later
+     * start has set it aside), or by the log's name when there is no run; and into the system's log.
+     */
+    private fun note(file: RunLog?, line: String) {
         Log.i(TAG, line)
+        if (file != null) { file.note(line); return }
         try { FileWriter(logFile, true).use { it.write("$line\n") } } catch (_: Throwable) { }
     }
 
     /**
-     * Copies the log, and the last run's, into the notebooks' folder, where USB and the Files app
-     * reach them: a Kindle keeps grimoire.log in its data folder, and the core's texts say "see
-     * grimoire.log". Copies at moments (a pause, the end, a start), never the live log there: a line
-     * at a time on the shared storage is a round trip each, and a file that changes all the time is
-     * what makes the cloud's sync keep conflict copies. On a thread of its own; a failure is silent
-     * and leaves the copy as it was.
-     *
-     * A copy is the file's last PUBLISH_MAX bytes at most, from the start of a line: the live log is
-     * only set aside at a start, so a run that stays up for days has a long one, and each pause would
-     * write all of it through the shared storage (and the cloud's sync). A file not changed since its
-     * last copy (the last run's, at a pause) is not copied again.
+     * The log's copies brought up to date now: after a start's first note (the run before this one,
+     * as its log was when it ended or the app was killed under it), and at the program's end (a
+     * crash's last lines too, where the notice's "see grimoire.log" can be followed).
      */
-    fun publish(root: File) {
-        Thread({
-            synchronized(published) {
-                for ((from, to) in listOf(logFile to File(root, "grimoire.log"), lastLog to File(root, "grimoire.log.1"))) {
-                    try {
-                        if (!from.isFile) continue
-                        val stamp = from.length() to from.lastModified()
-                        val was = published[from.name]
-                        if (was != null && was.first == stamp && to.length() == was.second) continue
-                        published[from.name] = stamp to copyTail(from, stamp.first, to)
-                    } catch (_: Throwable) { }
-                }
-            }
-        }, "grimoire-publish").start()
-    }
-    /** What each log file was (length, time) when it was last copied, and the copy's length. */
-    private val published = HashMap<String, Pair<Pair<Long, Long>, Long>>()
+    fun publish() = copies.copy()
 
     /**
-     * Writes the last PUBLISH_MAX bytes of `from`'s first `length` (what it was a moment ago: the log
-     * may grow meanwhile), from the start of a line, over `to`, and says how many it wrote. Over it in
-     * place: the same file for USB and the sync, not a new one each time.
+     * The activity's pause (a sleep, Home or another app: the moment USB or the tablet's own file
+     * manager may look): a copy now, and another 500 ms later, which usually has the core's answer to
+     * the pause (one that long work holds back comes with a later copy).
      */
-    private fun copyTail(from: File, length: Long, to: File): Long {
-        val at = maxOf(0L, length - PUBLISH_MAX)
-        val bytes = ByteArray((length - at).toInt())
-        RandomAccessFile(from, "r").use { it.seek(at); it.readFully(bytes) }
-        val line = if (at == 0L) 0 else bytes.indexOf('\n'.code.toByte()).let { if (it < 0) bytes.size else it + 1 }
-        FileOutputStream(to).use { it.write(bytes, line, bytes.size - line) }
-        return (bytes.size - line).toLong()
+    fun paused() { copies.paused(SystemClock.uptimeMillis()); scheduleCopies() }
+
+    /**
+     * Whether a computer is connected over USB (the system's USB state: a host that configured the
+     * tablet), when it can read the copies: they follow the log meanwhile, in front or not.
+     */
+    fun host(on: Boolean) { copies.host(on, SystemClock.uptimeMillis()); scheduleCopies() }
+
+    /** The copies' timer, on the main thread, at the copies' next due time (uptime, the Handler's clock). */
+    private fun scheduleCopies() {
+        main.removeCallbacks(copyTick)
+        if (gone) return
+        val due = copies.nextDue()
+        if (due != LogCopy.NONE) main.postAtTime(copyTick, due)
     }
 
     /**
@@ -416,8 +432,14 @@ class Core(private val context: Context, private val listener: Listener) {
         try { out.close() } catch (_: Throwable) { }
     }
 
-    /** Says goodbye and closes the program's input; it saves and leaves by itself. */
+    /**
+     * Says goodbye and closes the program's input; it saves and leaves by itself. The activity is going:
+     * its copies' timer goes with it (the next activity's Core has its own; the program's end still
+     * brings a copy, through onExit).
+     */
     fun stop(wire: Wire) {
+        gone = true
+        main.removeCallbacks(copyTick)
         val r = run ?: return
         if (r.open) {
             wire.clear(); wire.life(Wire.LIFE_QUIT)
@@ -433,7 +455,7 @@ class Core(private val context: Context, private val listener: Listener) {
         val p = r.p
         main.postDelayed({
             if (p.isAlive) {
-                Log.w(TAG, "the program did not leave in time; ending it")
+                note(r.file, "shell: the program did not leave in time; ending it")
                 signal(p, r.pid, hard = false)
                 main.postDelayed({ if (p.isAlive) signal(p, r.pid, hard = true) }, HARD_AFTER_MS)
             }
@@ -462,8 +484,6 @@ class Core(private val context: Context, private val listener: Listener) {
         /** At the end, how long the log may take to bring in the program's last lines. */
         private const val LOG_DRAIN_MS = 500L
         private const val BEATS = "beats"
-        /** The most of a log publish copies: as much as a Kindle keeps (grimoire.sh sets its log aside past 1 MiB). */
-        private const val PUBLISH_MAX = 1L shl 20
         /**
          * Whether the program is given the whole shared storage (storage()). Only with a core that also
          * reads the storage's places (GRIMOIRE_PLACE_*, GRIMOIRE_STORAGE_SYSTEM) and keeps Document in

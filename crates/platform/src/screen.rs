@@ -82,10 +82,15 @@
 //!    pictures are both forced, with one flash, after the second (`Waking`); `repaint` waits
 //!    until they are out.
 //!
-//! Turned: the core draws a logical screen (the panel's size, or its sides swapped when the tablet
+//! Turned: the core draws a logical screen (the window's size, or its sides swapped when the tablet
 //! is held sideways) and names rects on it. The panel, the driver's sessions, the shared screen
-//! and the shell's window stay upright: `stage` turns the pixels as it copies them, and everything
-//! past it is in the panel's own pixels.
+//! and the shell's window stay put: `stage` turns the pixels as it copies them, and everything
+//! past it is in the panel's own pixels, which are the driver buffer's. Where the driver scans the
+//! panel sideways under the upright window (the Nomad: `place`, `SCAN_TURN`), the panel is that
+//! buffer and the window is it turned a quarter, so the core's screen is the panel turned by how
+//! the tablet is held and that quarter together (`turn`). The shared screen is in the panel's
+//! pixels too: the shell turns it the same quarter when it paints its layer (lib.rs says which at
+//! ready). The pen's place comes in the window's pixels (pens.rs), so input knows nothing of this.
 //!
 //! A fast update of an eighth of the panel or more (a pinch's or a pan's whole-screen frame) is not
 //! the pen's and does not go through the vendored core's session: its three passes over the pixels
@@ -316,6 +321,30 @@ fn to_fb(rot: i32, pw: i32, ph: i32, lx: i32, ly: i32) -> (i32, i32) {
     }
 }
 
+/// How a driver that scans the panel sideways sits under the upright window: the window is its
+/// buffer turned this many quarters clockwise. The Nomad's firmware turns its 1872x1404 buffer
+/// by hwrota=270 onto the 1404x1872 screen: the screen's (x, y) is the buffer's (y, 1403 - x)
+/// (third_party/fasteink/DEVICES.md, observed 2026-10-05), which is `to_fb`'s quarter turn.
+/// Its digitizer reports the pen's lean in the buffer's frame too (MonoPaint's Device.java,
+/// landscapeTilt, checked by hand on a Nomad in all four turns, 2026-10-06), so pens.rs turns the
+/// lean by the same quarter (`Pens::base`). The pen's place comes upright from the system.
+pub(crate) const SCAN_TURN: i32 = 1;
+
+/// Where the window's rectangle (the shell's view, in the screen's upright pixels) is on a driver
+/// buffer of `buffer` (its width and height in its own scan order), and the quarters the window is
+/// that rectangle turned (`Screen::base`). A buffer that is landscape under a portrait window is
+/// scanned sideways (`SCAN_TURN`); any other is taken as the screen's own, as the Manta's is. The
+/// turned rectangle is the core's `to_fb` of the window's, the buffer's height being the screen's
+/// width. Whether it fits the buffer is the sessions' to check.
+pub(crate) fn place(window: Rect, buffer: (i32, i32)) -> (Rect, i32) {
+    let (bw, bh) = buffer;
+    if bw > bh && window.h > window.w {
+        (Rect { x: window.y, y: bh - (window.x + window.w), w: window.h, h: window.w }, SCAN_TURN)
+    } else {
+        (window, 0)
+    }
+}
+
 /// The screen both processes map: one byte a pixel, row after row, as ink (255 black, 0 white),
 /// which is what the shell's layer draws with.
 pub(crate) struct Shared {
@@ -372,8 +401,19 @@ pub(crate) struct Screen {
     pub dpi: f32,
     pub firmware: String,
     pub screen_file: Option<String>,
-    /// the core's logical screen is the panel turned this many quarters clockwise
+    /// how the tablet is held: the core's logical screen is the window turned this many quarters
+    /// clockwise (and the panel `turn` quarters)
     rot: i32,
+    /// the window (the shell's view, upright) is the panel turned this many quarters clockwise:
+    /// `SCAN_TURN` where the driver scans the panel sideways under an upright window (the Nomad's
+    /// 1872x1404 buffer under its 1404x1872 screen), 0 where the two match (`place`)
+    base: i32,
+    /// what the driver's answer says of the panel, whether or not the driver draws: `SCAN_TURN`
+    /// for a buffer scanned sideways (the pen's lean comes in its frame: pens.rs), else 0
+    scan: i32,
+    /// the window's rectangle as the shell gave it (`x`, `y`, `w` and `h` before the first `open`,
+    /// in the window's upright pixels), kept for every later `open` to place again
+    window: Option<Rect>,
     open: bool,
     gray: Option<Session>,
     /// the driver's planes, for the large fast frames this half writes itself
@@ -497,6 +537,9 @@ pub(crate) enum Cleaned {
     Busy,
     /// the driver refused it, or it cannot be had here
     Refused,
+    /// staged and stopped before the driver's call (`region_clean_with`): the area is kept, and the
+    /// record is not trusted, as for Busy
+    Stopped,
 }
 
 /// A region update of the panel's planes in a mode and flags the display lab may have picked:
@@ -685,6 +728,27 @@ impl Screen {
             qlog_str("display: no panel rectangle was configured");
             return -1;
         }
+        // Where the window is on the driver's buffer, and turned how (`place`). Without the
+        // driver's answer it stays the window's own pixels: the shell draws then, from the shared
+        // screen as the window has it. (The gray session's refusal below says why.)
+        let window = *self.window.get_or_insert(Rect { x: self.x, y: self.y, w: self.w, h: self.h });
+        let (panel, scan) = match fasteink_sys::buffer_size(&self.firmware) {
+            Ok(buffer) => {
+                let (panel, scan) = place(window, buffer);
+                if scan != 0 {
+                    qlog_str(&format!(
+                        "display: the driver scans the panel sideways ({}x{} under a {}x{} window): the window is its {}x{} at ({},{}), turned {scan} quarter",
+                        buffer.0, buffer.1, window.w, window.h, panel.w, panel.h, panel.x, panel.y
+                    ));
+                }
+                (panel, scan)
+            }
+            Err(e) => {
+                qlog_str(&format!("display: the driver's buffer is not known ({e}): the window's own pixels"));
+                (window, 0)
+            }
+        };
+        (self.x, self.y, self.w, self.h, self.base, self.scan) = (panel.x, panel.y, panel.w, panel.h, scan, scan);
         let n = self.w as usize * self.h as usize;
         self.rgba = vec![255u8; n * 4];
         self.shared = None;
@@ -702,6 +766,11 @@ impl Screen {
         match Session::open(Mode::Gray, &self.firmware, self.x, self.y, &self.rgba, self.w, self.h) {
             Ok(s) => self.gray = Some(s),
             Err(e) => qlog_str(&format!("display: no gray session ({e})")),
+        }
+        if self.gray.is_none() && self.base != 0 {
+            // (the shell draws, in the window's own pixels: the shared screen is the window's again,
+            // of the same size)
+            (self.x, self.y, self.w, self.h, self.base) = (window.x, window.y, window.w, window.h, 0);
         }
         if self.gray.is_some() {
             match Session::open(Mode::FastBinary, &self.firmware, self.x, self.y, &self.rgba, self.w, self.h) {
@@ -731,11 +800,12 @@ impl Screen {
             return -1;
         }
         qlog_str(&format!(
-            "display: {}x{} at ({},{}) of the panel, {}",
+            "display: {}x{} at ({},{}) of the panel{}, {}",
             self.w,
             self.h,
             self.x,
             self.y,
+            if self.base != 0 { " (the window turned onto it)" } else { "" },
             match (self.gray.is_some(), self.fast.is_some()) {
                 (true, true) => "through the driver (gray and fast)",
                 (true, false) => "through the driver (gray only)",
@@ -752,8 +822,8 @@ impl Screen {
         self.free_told_at = 0;
         // (the sessions were seeded with white; the panel shows whatever was there)
         self.gray_stale = Rect { x: 0, y: 0, w: self.w, h: self.h };
-        *w = self.w;
-        *h = self.h;
+        // (the core's screen is the window's, upright)
+        (*w, *h) = self.logical();
         *dpi = self.dpi;
         0
     }
@@ -770,7 +840,7 @@ impl Screen {
 
     /// The logical screen's size: the panel's, sides swapped when held sideways.
     fn logical(&self) -> (i32, i32) {
-        if self.rot & 1 != 0 {
+        if self.turn() & 1 != 0 {
             (self.h, self.w)
         } else {
             (self.w, self.h)
@@ -801,6 +871,23 @@ impl Screen {
     /// that changes nothing).
     pub(crate) fn rotation(&self) -> i32 {
         self.rot
+    }
+
+    /// The quarters the panel is turned from the core's logical screen: how it is held, and how
+    /// the driver scans the panel under the window (`base`).
+    fn turn(&self) -> i32 {
+        (self.rot + self.base) & 3
+    }
+
+    /// How the shared screen sits under the shell's window: the window is it turned this many
+    /// quarters clockwise (`base`). The shell paints its layer that way (lib.rs says it at ready).
+    pub(crate) fn layer_turn(&self) -> i32 {
+        self.base
+    }
+
+    /// What the driver's answer said of the panel (`scan`): the quarter the pen's lean is turned by.
+    pub(crate) fn scan_turn(&self) -> i32 {
+        self.scan
     }
 
     /// How long until a turn's clean is due (`turn_clean_at`): 0 when it is, None when none is.
@@ -846,7 +933,7 @@ impl Screen {
     /// A rect of the logical screen as the panel's (the core's own mapping of a pixel, to_fb: 1 is
     /// (ly, H-1-lx), 2 is (W-1-lx, H-1-ly), 3 is (W-1-ly, lx), W and H the panel's).
     fn to_panel(&self, r: Rect) -> Rect {
-        match self.rot & 3 {
+        match self.turn() {
             1 => Rect { x: r.y, y: self.h - (r.x + r.w), w: r.h, h: r.w },
             2 => Rect { x: self.w - (r.x + r.w), y: self.h - (r.y + r.h), w: r.w, h: r.h },
             3 => Rect { x: self.w - (r.y + r.h), y: r.x, w: r.h, h: r.w },
@@ -1305,7 +1392,13 @@ impl Screen {
     /// A full queue gets the gray update's short wait. Each is written down. The record keeps the
     /// staged grays only in a mode and flags probe 0.9 saw show them (lab.rs, `keeps_grays`); after
     /// any other it is not known until a whole gray picture.
-    pub(crate) fn region_clean(&mut self) -> Cleaned {
+    ///
+    /// `go_on` is asked once the area is staged, just before the driver's call (lib.rs, clean_due):
+    /// staging the whole panel takes 79 to 149 ms on the Manta, and what came meanwhile may say the
+    /// clean must not go now (flash.rs, the notes, 4). Some(why) stops it there: no call, the area
+    /// kept for the next clean, and the record not trusted, as after a full queue (the plane holds
+    /// the staged grays, the panel what it showed before).
+    pub(crate) fn region_clean_with(&mut self, go_on: &mut dyn FnMut() -> Option<String>) -> Cleaned {
         let Some((mode, flags)) = self.lab.clean_mode() else { return Cleaned::Nothing };
         if !self.driver() {
             return Cleaned::Nothing;
@@ -1325,6 +1418,7 @@ impl Screen {
         let mut staged = false;
         let planes = self.planes.as_mut().unwrap();
         let (pstride, index) = (planes.stride, planes.binary_plane);
+        let staging = std::time::Instant::now();
         if let Some(shared) = self.shared.as_mut() {
             let ink = shared.bytes();
             let plane = planes.plane(index);
@@ -1346,6 +1440,16 @@ impl Screen {
             }
             staged = true;
         }
+        let staged_ms = staging.elapsed().as_millis();
+        if staged && !rect_is_empty(rect_intersect(area, Rect { x: self.w - 2, y: self.h - 1, w: 2, h: 1 })) {
+            // (the keep-awake's two pixels are the core's own gray now, as after a repaint)
+            self.warm_flipped = None;
+        }
+        if let Some(why) = go_on() {
+            self.shadow.forget_refused("a region clean stopped before the driver");
+            told(format!("staged in {staged_ms} ms, stopped before the driver ({why})"));
+            return Cleaned::Stopped;
+        }
         let began = std::time::Instant::now();
         let (l, t, r, b) = (area.x + self.x, area.y + self.y, area.x + area.w + self.x, area.y + area.h + self.y);
         let mut asked = lab_update(planes, l, t, r, b, index, mode, flags);
@@ -1356,10 +1460,6 @@ impl Screen {
             asked = lab_update(planes, l, t, r, b, index, mode, flags);
         }
         let ms = began.elapsed().as_millis();
-        if staged && !rect_is_empty(rect_intersect(area, Rect { x: self.w - 2, y: self.h - 1, w: 2, h: 1 })) {
-            // (the keep-awake's two pixels are the core's own gray now, as after a repaint)
-            self.warm_flipped = None;
-        }
         match asked {
             Ok(true) => {
                 self.presents += 1;
@@ -1376,7 +1476,10 @@ impl Screen {
                 } else if staged && area == whole {
                     self.shadow.learn();
                 }
-                told(format!("sent{} (the driver's call took {ms} ms)", if staged { ", from the shared screen" } else { ", the plane as it stood" }));
+                told(format!(
+                    "sent{} (staged in {staged_ms} ms, the driver's call took {ms} ms)",
+                    if staged { ", from the shared screen" } else { ", the plane as it stood" }
+                ));
                 Cleaned::Sent(area)
             }
             Ok(false) => {
@@ -1393,6 +1496,11 @@ impl Screen {
                 Cleaned::Refused
             }
         }
+    }
+    /// `region_clean_with` with nothing to stop it (the tests of this file).
+    #[cfg(test)]
+    pub(crate) fn region_clean(&mut self) -> Cleaned {
+        self.region_clean_with(&mut || None)
     }
     pub(crate) fn pen_mode(&self) -> bool {
         self.pen_mode
@@ -1412,7 +1520,7 @@ impl Screen {
     fn stage(&mut self, screen: &Canvas, r: Rect, binary: bool) {
         let (w, invert) = (self.w as usize, self.invert);
         let (pw, ph, stride) = (self.w, self.h, screen.stride as isize);
-        let rot = self.rot & 3;
+        let rot = self.turn();
         let mut shared = self.shared.as_mut().map(|s| s.bytes());
         let kept = self.shadow.image.len() == w * ph as usize;
         let Shadow { image, sent, .. } = &mut self.shadow;
@@ -1449,7 +1557,7 @@ impl Screen {
 
     /// The panel rect `p` as the logical screen's (the inverse of `to_panel`).
     fn to_logical(&self, p: Rect) -> Rect {
-        match self.rot & 3 {
+        match self.turn() {
             1 => Rect { x: self.h - (p.y + p.h), y: p.x, w: p.h, h: p.w },
             2 => Rect { x: self.w - (p.x + p.w), y: self.h - (p.y + p.h), w: p.w, h: p.h },
             3 => Rect { x: p.y, y: self.w - (p.x + p.w), w: p.h, h: p.w },
@@ -1481,7 +1589,7 @@ impl Screen {
         let lr = self.to_logical(r);
         let (lw, _) = self.logical();
         let by_rule_until = self.by_rule_until(lw);
-        let (pw, ph, rot, invert, known) = (self.w, self.h, self.rot, self.invert, self.shadow.known);
+        let (pw, ph, rot, invert, known) = (self.w, self.h, self.turn(), self.invert, self.shadow.known);
         let (x0, y0) = (self.x as isize, self.y as isize);
         let stride = screen.stride as usize;
         let planes = self.planes.as_mut().unwrap();
@@ -1788,7 +1896,7 @@ impl Screen {
             // whole too).
             self.gray_stale = rect_union(self.gray_stale, r);
             self.shadow.forget("a large fast frame");
-            let (pw, ph, stride, invert, rot) = (self.w, self.h, screen.stride as isize, self.invert, self.rot);
+            let (pw, ph, stride, invert, rot) = (self.w, self.h, screen.stride as isize, self.invert, self.turn());
             let (x0, y0, w) = (self.x as usize, self.y as usize, self.w as usize);
             let planes = self.planes.as_mut().unwrap();
             let (pstride, index) = (planes.stride, planes.binary_plane);
@@ -2089,7 +2197,7 @@ impl Screen {
     /// as in `ink_rows`. With no tone this is the core's settle_strip_by_bytes over the record.
     pub(crate) fn settle_strip(&self, screen: &Canvas, scan: &SettleScan, y0: i32, y1: i32) -> Option<Rect> {
         let c = scan.c;
-        let (pw, ph, rot, image, lvl) = (self.w, self.h, self.rot, &self.shadow.image, &scan.lvl);
+        let (pw, ph, rot, image, lvl) = (self.w, self.h, self.turn(), &self.shadow.image, &scan.lvl);
         let flip = if self.invert { 255u8 } else { 0 };
         let mut found = RECT_EMPTY;
         if c.w <= 0 {
@@ -2161,7 +2269,7 @@ impl Screen {
     /// is what `repaint`, a region clean and an owed gray update send again: left as the last
     /// update had them, those would put the older value back on the panel.
     fn settle_adopt(&mut self, screen: &Canvas, c: Rect, d: Rect) {
-        let (pw, ph, rot) = (self.w, self.h, self.rot);
+        let (pw, ph, rot) = (self.w, self.h, self.turn());
         let flip = if self.invert { 255u8 } else { 0 };
         let Some(shared) = self.shared.as_mut() else { return };
         let ink = shared.bytes();
@@ -2441,13 +2549,19 @@ pub(crate) mod tests {
         pixels_of: *mut StandIn,
         wait_ms: u64,
         panel: Vec<u8>,
+        /// the buffer's width and height, in its own scan order: `MANTA`'s, or `NOMAD`'s
+        layout: (i32, i32),
     }
-    unsafe extern "C" fn si_query(_ctx: *mut std::ffi::c_void, info: *mut i32) -> std::ffi::c_int {
-        // SAFETY: the core hands 32 ints.
-        let info = unsafe { std::slice::from_raw_parts_mut(info, 32) };
-        info[1] = 1920 | (2560 << 16);
-        info[2] = 1920;
-        info[3] = 4_915_200;
+    /// The stand-ins' layouts: the Manta's buffer, the screen's own, and the Nomad's, scanned
+    /// sideways (third_party/fasteink/core/src/fasteink.c, LAYOUTS).
+    const MANTA: (i32, i32) = (1920, 2560);
+    const NOMAD: (i32, i32) = (1872, 1404);
+    unsafe extern "C" fn si_query(ctx: *mut std::ffi::c_void, info: *mut i32) -> std::ffi::c_int {
+        // SAFETY: the core hands 32 ints; ctx is the StandIn the test leaked for this driver.
+        let (info, (w, h)) = unsafe { (std::slice::from_raw_parts_mut(info, 32), (*(ctx as *mut StandIn)).layout) };
+        info[1] = w | (h << 16);
+        info[2] = w;
+        info[3] = w * h;
         0
     }
     unsafe extern "C" fn si_map(ctx: *mut std::ffi::c_void, length: usize) -> *mut u8 {
@@ -2485,7 +2599,7 @@ pub(crate) mod tests {
             o.panel.resize(o.buf.len(), 0);
         }
         for y in u.top.max(0)..u.bottom {
-            let at = u.offset as usize + y as usize * 1920;
+            let at = u.offset as usize + y as usize * o.layout.0 as usize;
             let (l, r) = (at + u.left.max(0) as usize, at + u.right.max(0) as usize);
             if r <= o.buf.len() && l <= r {
                 o.panel[l..r].copy_from_slice(&o.buf[l..r]);
@@ -2499,7 +2613,11 @@ pub(crate) mod tests {
     }
     /// A stand-in whose pixels are `pixels_of`'s (null: its own).
     fn stand_in_over(pixels_of: *mut StandIn) -> (fasteink_sys::fe_driver, *mut StandIn) {
-        let ctx = Box::into_raw(Box::new(StandIn { buf: Vec::new(), updates: Vec::new(), flags: Vec::new(), refuse: 0, fail: 0, pixels_of, wait_ms: 0, panel: Vec::new() }));
+        stand_in_as(pixels_of, MANTA)
+    }
+    /// A stand-in of a layout of the test's (`MANTA` or `NOMAD`), its pixels `pixels_of`'s.
+    fn stand_in_as(pixels_of: *mut StandIn, layout: (i32, i32)) -> (fasteink_sys::fe_driver, *mut StandIn) {
+        let ctx = Box::into_raw(Box::new(StandIn { buf: Vec::new(), updates: Vec::new(), flags: Vec::new(), refuse: 0, fail: 0, pixels_of, wait_ms: 0, panel: Vec::new(), layout }));
         let driver = fasteink_sys::fe_driver {
             ctx: ctx as *mut std::ffi::c_void,
             query: Some(si_query),
@@ -3058,11 +3176,11 @@ pub(crate) mod tests {
     /// The app's rect of plane 0 of the buffer the stand-ins share, row after row of the panel's w.
     pub(crate) fn plane_of(si: *mut StandIn, s: &Screen) -> Vec<u8> {
         // SAFETY: as in took.
-        let buf = unsafe { &(*si).buf };
+        let (buf, bw) = unsafe { (&(*si).buf, (*si).layout.0) };
         let mut out = Vec::with_capacity((s.w * s.h) as usize);
         for py in 0..s.h {
             for px in 0..s.w {
-                out.push(buf[((py + s.y) * 1920 + px + s.x) as usize]);
+                out.push(buf[((py + s.y) * bw + px + s.x) as usize]);
             }
         }
         out
@@ -3071,11 +3189,11 @@ pub(crate) mod tests {
     /// driver took copied there (0 where none has yet).
     pub(crate) fn panel_of(si: *mut StandIn, s: &Screen) -> Vec<u8> {
         // SAFETY: as in took.
-        let panel = unsafe { &(*si).panel };
+        let (panel, bw) = unsafe { (&(*si).panel, (*si).layout.0) };
         let mut out = Vec::with_capacity((s.w * s.h) as usize);
         for py in 0..s.h {
             for px in 0..s.w {
-                out.push(panel.get(((py + s.y) * 1920 + px + s.x) as usize).copied().unwrap_or(0));
+                out.push(panel.get(((py + s.y) * bw + px + s.x) as usize).copied().unwrap_or(0));
             }
         }
         out
@@ -3090,7 +3208,7 @@ pub(crate) mod tests {
     }
     /// Where logical (lx, ly) is among the panel's pixels: an index into `plane_of` and the record.
     fn panel_index(s: &Screen, lx: i32, ly: i32) -> usize {
-        let (px, py) = to_fb(s.rot, s.w, s.h, lx, ly);
+        let (px, py) = to_fb(s.turn(), s.w, s.h, lx, ly);
         (py * s.w + px) as usize
     }
     /// The core's gray v at logical (lx, ly) of `c`.
@@ -3102,6 +3220,132 @@ pub(crate) mod tests {
     fn dot_whole(v: u8, lx: i32, ly: i32, invert: bool) -> u8 {
         let d = live_dot(v, lx, ly);
         (if invert { 255 - d } else { d }) >> 4
+    }
+
+    // ---- a panel scanned sideways (the Nomad: `place`, `SCAN_TURN`) ----
+
+    #[test]
+    fn a_window_is_placed_on_a_buffer_scanned_sideways_as_the_screen_maps_onto_it() {
+        // The Manta's buffer is its screen's: the window stays as it is.
+        let manta = Rect { x: 0, y: 0, w: 1920, h: 2560 };
+        assert_eq!(place(manta, MANTA), (manta, 0));
+        // The Nomad's whole screen is its whole buffer, turned.
+        assert_eq!(place(Rect { x: 0, y: 0, w: 1404, h: 1872 }, NOMAD), (Rect { x: 0, y: 0, w: 1872, h: 1404 }, SCAN_TURN));
+        // A window that is not portrait is taken as the buffer's own (the shell starts upright).
+        let wide = Rect { x: 0, y: 0, w: 1872, h: 1404 };
+        assert_eq!(place(wide, NOMAD), (wide, 0));
+        // A window short of the screen: each of its pixels lands where the screen's own does (the
+        // screen's (x, y) is the buffer's (y, 1403 - x): DEVICES.md), at the same place in the rect.
+        let (bw, bh) = (20, 12); // a small buffer scanned sideways, under a 12x20 screen
+        for window in [Rect { x: 0, y: 0, w: 12, h: 20 }, Rect { x: 0, y: 3, w: 12, h: 17 }, Rect { x: 2, y: 1, w: 9, h: 15 }] {
+            let (p, turn) = place(window, (bw, bh));
+            assert_eq!(turn, SCAN_TURN);
+            for sy in window.y..window.y + window.h {
+                for sx in window.x..window.x + window.w {
+                    let (ix, iy) = to_fb(SCAN_TURN, p.w, p.h, sx - window.x, sy - window.y);
+                    assert_eq!((p.x + ix, p.y + iy), (sy, bh - 1 - sx), "{window:?} at {sx},{sy}");
+                }
+            }
+        }
+    }
+
+    /// A screen as `open` makes it on a Nomad: the window (its whole 1404x1872 screen) placed on
+    /// the driver's 1872x1404 buffer, turned (`place`); the gray session, the fast session and the
+    /// planes on one buffer (its plane 0), the record kept, a shared screen of the panel's pixels,
+    /// and live ink by the rule across the whole width (the default). The gray stand-in (whose
+    /// buffer it is), the planes' and the shared screen's path come back.
+    fn through_a_nomad(name: &str) -> (Screen, *mut StandIn, *mut StandIn, std::path::PathBuf) {
+        const FIRMWARE: &str = "Chauvet.E103.2610191001.2559_release";
+        let (gray_driver, gray) = stand_in_as(std::ptr::null_mut(), NOMAD);
+        let (fast_driver, _fast) = stand_in_as(gray, NOMAD);
+        let (planes_driver, planes) = stand_in_as(gray, NOMAD);
+        let (panel, turn) = place(Rect { x: 0, y: 0, w: 1404, h: 1872 }, NOMAD);
+        let (w, h) = (panel.w, panel.h);
+        let mut s = bare(w, h, 0);
+        (s.x, s.y, s.base, s.scan) = (panel.x, panel.y, turn, turn);
+        s.open = true;
+        s.gray = Some(Session::open_on(gray_driver, Mode::Gray, FIRMWARE, s.x, s.y, &s.rgba, w, h).expect("a gray session"));
+        s.fast = Some(Session::open_on(fast_driver, Mode::FastBinary, FIRMWARE, s.x, s.y, &s.rgba, w, h).expect("a fast session"));
+        s.planes = Some(Planes::open_on(planes_driver, FIRMWARE).expect("the planes"));
+        assert_eq!(s.planes.as_ref().map(|p| (p.width, p.height, p.binary_plane)), Some((1872, 1404, 0)));
+        let n = (w * h) as usize;
+        s.shadow = Shadow { image: vec![255; n], sent: vec![255; n], ..Shadow::default() };
+        let path = std::env::temp_dir().join(format!("grimoire-screen-nomad-{name}-{}", std::process::id()));
+        s.shared = Some(Shared::open(path.to_str().unwrap(), n).unwrap());
+        s.set_lab(Lab::default());
+        assert!(s.ink_by_rule());
+        (s, gray, planes, path)
+    }
+
+    /// Where the pen lands for logical (lx, ly) of the core's screen held `rot` quarters, in the
+    /// Nomad's upright window (pens.rs, the input's own mapping), and where the Nomad's buffer has
+    /// that window pixel (the screen's (x, y) is the buffer's (y, 1403 - x): DEVICES.md), as an
+    /// index into plane 0 and the shared screen. Written out apart from `to_fb` and `place`.
+    fn nomad_index(rot: i32, lx: i32, ly: i32) -> usize {
+        let mut pens = crate::pens::Pens::default();
+        (pens.w, pens.h, pens.rot) = (1404.0, 1872.0, rot);
+        let (wx, wy) = pens.to_panel(lx as f32, ly as f32);
+        let (bx, by) = (wy as i32, 1403 - wx as i32);
+        (by * 1872 + bx) as usize
+    }
+
+    #[test]
+    fn on_a_nomad_each_logical_pixel_is_shown_and_painted_where_the_pen_lands_on_it() {
+        for rot in 0..4 {
+            let (mut s, gray, _planes, path) = through_a_nomad(&format!("whole{rot}"));
+            s.set_rotation(rot);
+            let (lw, lh) = s.logical();
+            assert_eq!((lw, lh), if rot & 1 != 0 { (1872, 1404) } else { (1404, 1872) }, "rot {rot}: the core's screen is the window held so");
+            let c = numbered(lw, lh);
+            s.present(&c, Rect { x: 0, y: 0, w: lw, h: lh }, RefreshMode::Full, false);
+            assert_eq!(took(gray).last().map(|u| (u.0, u.1, u.2, u.3, u.4)), Some((0, 0, 1872, 1404, 7)), "rot {rot}: one gray update of the whole buffer");
+            let plane = plane_of(gray, &s);
+            let shared = s.shared.as_mut().unwrap().bytes().to_vec();
+            for ly in (0..lh).step_by(3) {
+                for lx in (0..lw).step_by(3) {
+                    let (at, v) = (nomad_index(rot, lx, ly), gray_at(&c, lx, ly));
+                    assert_eq!(plane[at], s.lut.get(v) >> 4, "rot {rot}: the panel at logical {lx},{ly}");
+                    // (the shell paints the window's pixel from the shared screen's there: ScreenView,
+                    // the layer turned a quarter)
+                    assert_eq!(shared[at], 255 - v, "rot {rot}: the shell's layer at logical {lx},{ly}");
+                }
+            }
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn on_a_nomad_the_pens_ink_goes_to_the_buffers_rect_under_the_pen() {
+        for rot in 0..4 {
+            let (mut s, gray, planes, path) = through_a_nomad(&format!("pen{rot}"));
+            s.set_rotation(rot);
+            let (lw, lh) = s.logical();
+            s.present(&plain(lw, lh, 255), Rect { x: 0, y: 0, w: lw, h: lh }, RefreshMode::Full, false);
+            assert!(s.picture_known(), "rot {rot}: a whole gray picture is the record");
+            // a black dab near the logical top left, as live ink
+            let mut c = plain(lw, lh, 255);
+            let r = Rect { x: 40, y: 60, w: 9, h: 7 };
+            for y in r.y..r.y + r.h {
+                for x in r.x..r.x + r.w {
+                    c.px[(y * c.stride + x) as usize] = 0;
+                }
+            }
+            s.present(&c, r, RefreshMode::Fast, false);
+            // the buffer's rect under the dab: its corners through the pen's mapping and the buffer's
+            let corners = [nomad_index(rot, r.x, r.y), nomad_index(rot, r.x + r.w - 1, r.y + r.h - 1)];
+            let (xs, ys) = (corners.map(|i| i as i32 % 1872), corners.map(|i| i as i32 / 1872));
+            let want = (xs[0].min(xs[1]), ys[0].min(ys[1]), xs[0].max(xs[1]) + 1, ys[0].max(ys[1]) + 1, DIRECT_MODE);
+            assert_eq!(took(planes).last().copied(), Some(want), "rot {rot}: the pen's update");
+            // the dab is black there, and the paper around it as it was
+            let plane = plane_of(gray, &s);
+            for ly in r.y - 2..r.y + r.h + 2 {
+                for lx in r.x - 2..r.x + r.w + 2 {
+                    let inside = lx >= r.x && lx < r.x + r.w && ly >= r.y && ly < r.y + r.h;
+                    assert_eq!(plane[nomad_index(rot, lx, ly)], if inside { 0 } else { s.lut.get(255) >> 4 }, "rot {rot} at logical {lx},{ly}");
+                }
+            }
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// A pencil stroke by the core's own brush, drawn a frame at a time as the editor sends its
@@ -3968,6 +4212,55 @@ pub(crate) mod tests {
         // without the driver: nothing
         s.open = false;
         assert_eq!(s.region_clean(), Cleaned::Nothing);
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_region_clean_is_asked_again_once_staged_and_one_stopped_there_keeps_its_area() {
+        let (w, h) = (160, 120);
+        let (mut s, gray, _fast, planes) = through_one_plane(w, h, 8, 4);
+        let path = share(&mut s, "clean-stopped");
+        s.set_lab(Lab::default());
+        let c = numbered(w, h);
+        s.present(&c, Rect { x: 0, y: 0, w, h }, RefreshMode::Ui, false);
+        s.flashed();
+        let a = Rect { x: 10, y: 10, w: 30, h: 20 };
+        s.present(&c, a, RefreshMode::Ui, false);
+        assert!(s.shadow.known);
+        assert_eq!(s.clean_area, a);
+        // what live ink left in the plane inside the area: the staging puts the shared screen's gray
+        // back there before the clean is asked again
+        let at = ((4 + 15) * 1920 + 8 + 15) as usize;
+        s.planes.as_mut().unwrap().plane(0)[at] = 1;
+        let ink = s.shared.as_mut().unwrap().bytes()[(15 * w + 15) as usize];
+        let frames = took(planes).len();
+        let mut asked = 0;
+        let got = s.region_clean_with(&mut || {
+            asked += 1;
+            // SAFETY: as in took: the stand-in is leaked, and only this thread touches it.
+            let staged = unsafe { (&(*gray).buf)[at] };
+            assert_eq!(staged, (255 - ink) >> 4, "staged before it is asked");
+            assert_eq!(took(planes).len(), frames, "asked before the driver's call");
+            Some("the system's window came over the app".to_string())
+        });
+        // stopped there: no call, the area waits for the next clean, the record is not trusted
+        assert_eq!((got, asked), (Cleaned::Stopped, 1));
+        assert_eq!(took(planes).len(), frames);
+        assert_eq!(s.clean_area, a);
+        assert!(!s.shadow.known);
+        assert_eq!(s.shadow.lost_to, "a region clean stopped before the driver");
+        // the next one goes, over the same area
+        assert_eq!(s.region_clean_with(&mut || None), Cleaned::Sent(a));
+        assert_eq!(&took(planes)[frames..], &[(8 + a.x, 4 + a.y, 8 + a.x + a.w, 4 + a.y + a.h, 3)][..]);
+        // none to make (the lab's flash): not asked at all
+        s.set_lab(Lab { clean: lab::Clean::Flash, ..Lab::default() });
+        let mut asked = 0;
+        assert_eq!(s.region_clean_with(&mut || {
+            asked += 1;
+            None
+        }), Cleaned::Nothing);
+        assert_eq!(asked, 0);
         drop(s);
         let _ = std::fs::remove_file(&path);
     }

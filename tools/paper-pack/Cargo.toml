@@ -1,0 +1,26 @@
+# The paper pack: Grimoire's papers as page templates for the tablet's own notes app, drawn by the
+# core's paper code (core/rust/src/paper.rs). A host tool, run by tools/paper-pack.sh.
+#
+# Its own workspace (the empty [workspace] below), so the port's workspace, its Cargo.lock and
+# tools/build-native.sh's Android build never see it. Its Cargo.lock was seeded from the port's, so
+# the core and its dependencies are the versions the tablet's build uses.
+[package]
+name = "paper-pack"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.97"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[dependencies]
+# The host build of the core: no platform features (the library and the host tools, as cargo test).
+grimoire = { path = "../../core/rust" }
+# Both already in the core's tree, at these versions: the PNG encoder and the PDF pages' deflate.
+png = "=0.18.1"
+miniz_oxide = "=0.8.9"
+
+[profile.release]
+opt-level = 2
+debug = false

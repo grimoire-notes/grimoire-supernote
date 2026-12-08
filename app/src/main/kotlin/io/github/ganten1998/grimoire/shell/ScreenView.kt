@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.view.MotionEvent
 import android.view.View
@@ -27,61 +28,23 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
     private var firstY = 0f
     /** The touch under way became the system's (two fingers from the top): the core hears no more of it. */
     private var systems = false
-    /**
-     * Something of the system's is over the app, or was since the core last had the whole panel
-     * (its toolbar, its side menu): the core was told (LIFE_COVERED), and trusts nothing it knew
-     * of the panel meanwhile. When the focus comes back, or at the next pen or finger that is the
-     * app's, it is told the system's window is gone (LIFE_EXPOSED) and draws its picture again,
-     * cleanly. Only what the system really shows counts: the side strip's keys, which a hand
-     * resting on the strip sends too, are not a cover (crates/platform/src/pens.rs). (A pause and
-     * a resume end the core's cover; this one stays until the focus is back, as before, and the
-     * core lets that exposure go while the wake's own pictures are coming.)
-     */
-    private var covered = false
+    /** Whether something of the system's is over the app, and what the core is told of it (SystemCover.kt). */
+    private val cover = SystemCover({ life -> wire.life(life); sink(wire) }, { line -> android.util.Log.i(Core.TAG, line) })
 
     /** Something of the system's is coming over the app (`why`, for the log): the core is told once. */
-    fun systemCovers(why: String) {
-        if (covered) return
-        covered = true
-        android.util.Log.i(Core.TAG, "shell: $why; the core is told the system's window is over the app")
-        wire.life(Wire.LIFE_COVERED)
-        sink(wire)
-    }
+    fun systemCovers(why: String) = cover.covers(why)
 
-    /**
-     * The system's side bar or status bar shows, by its own word (ShellActivity, systemBars), and
-     * has not said it is gone. Cleared at a pause, when its word is not heard, and when the focus
-     * comes back (`systemGaveBack`).
-     */
-    private var barsShowing = false
+    /** The system's side bar or status bar shows, or is gone, by its own word (ShellActivity, systemBars). */
+    fun systemBarsShow() = cover.barsShow()
+    fun systemBarsGone() = cover.barsGone(hasWindowFocus())
+    /** Its word is not heard (a pause). */
+    fun barsForgotten() = cover.barsForgotten()
 
-    fun systemBarsShow() {
-        barsShowing = true
-        systemCovers("the system's side bar or status bar shows")
-    }
-
-    fun systemBarsGone() {
-        barsShowing = false
-        exposed("the system's side bar or status bar is gone")
-    }
-
-    fun barsForgotten() { barsShowing = false }
+    /** Something of the system's is over the app as far as the shell knows (SystemCover, `over`). */
+    val systemOver: Boolean get() = cover.over
 
     /** A pen or finger that is the app's. */
-    private fun uncover() = exposed("input is the app's again")
-
-    /**
-     * The system's window is gone (`why`, for the log), unless the focus is still away or the
-     * system's bar still shows: a pen over the part of the app the side menu leaves free is not
-     * its going. The focus coming back is (`systemGaveBack`).
-     */
-    private fun exposed(why: String) {
-        if (!covered || barsShowing || !hasWindowFocus()) return
-        covered = false
-        android.util.Log.i(Core.TAG, "shell: $why; asking the core for a clean picture")
-        wire.life(Wire.LIFE_EXPOSED)
-        sink(wire)
-    }
+    private fun uncover() = cover.exposed("input is the app's again", hasWindowFocus())
 
     /**
      * The window lost the focus to something of the system's (its toolbar comes with a finger at
@@ -97,36 +60,34 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
             wire.touch(Wire.TOUCH_CANCEL, 0, 0, System.nanoTime())
             sink(wire)
         }
-        systemCovers("the window lost the focus")
+        cover.covers("the window lost the focus")
     }
 
     /** The system's window is gone again: the panel is owed the app's picture, cleanly. */
-    fun systemGaveBack() {
-        android.util.Log.i(Core.TAG, "shell: the focus is back; asking the core for a clean picture")
-        covered = false
-        // (the system's window that had the focus is gone, whatever its bar last said: a "gone"
-        // missed, from onPause to onResume or out of order, would otherwise hold off every later
-        // exposure by input, including the one after a two-finger cover whose toolbar never takes
-        // the focus)
-        barsShowing = false
-        wire.life(Wire.LIFE_EXPOSED)
-        sink(wire)
-    }
+    fun systemGaveBack() = cover.gaveBack()
     private var fingerDown = false
     private var mapped: MappedByteBuffer? = null
     private var ink: Bitmap? = null
+    /** The shared screen onto this view: as it is, or turned where the panel is scanned sideways (Layer.kt). */
+    private val layer = Matrix()
     private val black = Paint().apply { color = Color.BLACK; isAntiAlias = false; isFilterBitmap = false }
     private val leave = Runnable { sendLeave() }
     private var leaveAt = floatArrayOf(0f, 0f)
     private var leaveEraser = false
 
-    /** Maps the shared screen (one byte a pixel, as ink: 255 black) once the core has made it. */
-    fun attach(file: File, w: Int, h: Int) {
+    /**
+     * Maps the shared screen (one byte a pixel, as ink: 255 black) once the core has made it: w x h
+     * pixels as the view has them, the panel's own, of which the view is a turn of `turn` quarters
+     * (Layer.kt).
+     */
+    fun attach(file: File, w: Int, h: Int, turn: Int = 0) {
         try {
             RandomAccessFile(file, "r").use { f ->
                 mapped = f.channel.map(FileChannel.MapMode.READ_ONLY, 0, w.toLong() * h)
             }
-            ink = Bitmap.createBitmap(w, h, Bitmap.Config.ALPHA_8)
+            val (bw, bh) = Layer.size(turn, w, h)
+            ink = Bitmap.createBitmap(bw, bh, Bitmap.Config.ALPHA_8)
+            layer.setValues(Layer.matrix(turn, w, h))
         } catch (t: Throwable) {
             android.util.Log.w(Core.TAG, "the shared screen could not be mapped: ${t.message}")
             mapped = null; ink = null
@@ -141,7 +102,7 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
         val b = ink ?: return
         m.rewind()
         b.copyPixelsFromBuffer(m)
-        canvas.drawBitmap(b, 0f, 0f, black)
+        canvas.drawBitmap(b, layer, black)
     }
 
     // ---- input ----------------------------------------------------------------------------
@@ -223,8 +184,17 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
                 } else if (!systems) touch(e, Wire.TOUCH_MORE)
             }
             MotionEvent.ACTION_MOVE -> if (!systems && fingerDown) touch(e, Wire.TOUCH_MOVE)
-            MotionEvent.ACTION_POINTER_UP -> if (!systems && fingerDown) touch(e, Wire.TOUCH_LESS)
-            MotionEvent.ACTION_UP -> { if (!systems && fingerDown) touch(e, Wire.TOUCH_UP); systems = false; fingerDown = false }
+            MotionEvent.ACTION_POINTER_UP -> {
+                // (the lifts beside the downs: the system's log times its gestures by both)
+                android.util.Log.i(Core.TAG, "shell: finger ${e.actionIndex + 1} of ${e.pointerCount} up at " +
+                    "${e.getX(e.actionIndex).toInt()},${e.getY(e.actionIndex).toInt()}")
+                if (!systems && fingerDown) touch(e, Wire.TOUCH_LESS)
+            }
+            MotionEvent.ACTION_UP -> {
+                android.util.Log.i(Core.TAG, "shell: finger up at ${e.x.toInt()},${e.y.toInt()}")
+                if (!systems && fingerDown) touch(e, Wire.TOUCH_UP)
+                systems = false; fingerDown = false
+            }
             MotionEvent.ACTION_CANCEL -> {
                 // The system took the fingers away: its own gesture (the toolbar), or the pen coming near.
                 android.util.Log.i(Core.TAG, "shell: the system cancelled a touch of ${e.pointerCount} finger(s) at y ${e.y.toInt()}")
