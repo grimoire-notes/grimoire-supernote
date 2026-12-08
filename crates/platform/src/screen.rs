@@ -278,6 +278,12 @@ const SETTLES_TOLD_EVERY_MS: u32 = 30_000;
 /// How many times the log hears of a settle that met an update the driver's queue had not taken.
 const SETTLE_OWED_TOLD: u32 = 10;
 
+/// The panel rows a region clean stages between two looks at the shell's records (`region_clean_with`):
+/// the settle's strip (display.rs, SETTLE_STRIP_ROWS). The whole panel took 84 to 112 ms to stage on
+/// the Manta (2026-12-07), so a strip of its 1920 columns is 2 to 3 ms: about as often as the pen's
+/// samples come (482 Hz).
+pub(crate) const CLEAN_STRIP_ROWS: i32 = SETTLE_STRIP_ROWS;
+
 /// What the settle's scan reads of the screen's state (`Screen::settle_stamp`), taken as it begins
 /// and compared again at every strip and at its end, each under a hold of its own with the pump
 /// between them (lib.rs, `settle_with`). The pump only reads the shell's pipe, and the news it
@@ -537,8 +543,8 @@ pub(crate) enum Cleaned {
     Busy,
     /// the driver refused it, or it cannot be had here
     Refused,
-    /// staged and stopped before the driver's call (`region_clean_with`): the area is kept, and the
-    /// record is not trusted, as for Busy
+    /// stopped before the driver's call, staged whole or in part (`region_clean_with`): the area is
+    /// kept, and the record is not trusted, as for Busy
     Stopped,
 }
 
@@ -1393,11 +1399,21 @@ impl Screen {
     /// staged grays only in a mode and flags probe 0.9 saw show them (lab.rs, `keeps_grays`); after
     /// any other it is not known until a whole gray picture.
     ///
-    /// `go_on` is asked once the area is staged, just before the driver's call (lib.rs, clean_due):
-    /// staging the whole panel takes 79 to 149 ms on the Manta, and what came meanwhile may say the
-    /// clean must not go now (flash.rs, the notes, 4). Some(why) stops it there: no call, the area
-    /// kept for the next clean, and the record not trusted, as after a full queue (the plane holds
-    /// the staged grays, the panel what it showed before).
+    /// The area is staged in strips of CLEAN_STRIP_ROWS panel rows, and `go_on` is asked after each,
+    /// the last time once the whole area is staged, just before the driver's call (lib.rs,
+    /// clean_due): the shell's records are read there, so the pen's samples (Live view's among them)
+    /// do not wait out the whole panel's staging (84 to 112 ms on the Manta, in one go through
+    /// 2.3.1+wave.1), and what came meanwhile may say the clean must not go now (flash.rs, the notes,
+    /// 4). Some(why) stops it there, the rest of the area unstaged: no call, the area kept for the
+    /// next clean, and the record not trusted, as after a full queue (the plane holds the grays
+    /// staged so far, the panel what it showed before). With no shared screen nothing is staged and
+    /// `go_on` is asked once. The log's "staged in N ms in K strips" counts the strips' own staging,
+    /// not the looks between them.
+    ///
+    /// (One walk that asks a callback, not the settle's begin, strip and end (lib.rs, settle_with):
+    /// a clean runs inside input_poll's hold of the State, so there is no hold to let go between two
+    /// strips, and the callback reads the pens through it; and the screen, borrowed for the whole
+    /// walk, cannot change under the rows staged so far, which is what the settle's stamp checks.)
     pub(crate) fn region_clean_with(&mut self, go_on: &mut dyn FnMut() -> Option<String>) -> Cleaned {
         let Some((mode, flags)) = self.lab.clean_mode() else { return Cleaned::Nothing };
         if !self.driver() {
@@ -1415,39 +1431,53 @@ impl Screen {
         }
         let (pw, x0, y0, invert) = (self.w as usize, self.x as usize, self.y as usize, self.invert);
         let kept = self.shadow.image.len() == pw * self.h as usize;
-        let mut staged = false;
+        let staged = self.shared.is_some();
         let planes = self.planes.as_mut().unwrap();
         let (pstride, index) = (planes.stride, planes.binary_plane);
-        let staging = std::time::Instant::now();
-        if let Some(shared) = self.shared.as_mut() {
-            let ink = shared.bytes();
-            let plane = planes.plane(index);
-            for row in area.y as usize..(area.y + area.h) as usize {
-                let at = row * pw + area.x as usize;
-                let plane_at = (row + y0) * pstride + area.x as usize + x0;
-                for i in 0..area.w as usize {
-                    let v = 255 - ink[at + i];
-                    plane[plane_at + i] = self.lut.get(v) >> 4;
-                    // (the panel is told the gray; the core's own was that, before inversion)
-                    if kept {
-                        self.shadow.image[at + i] = v;
-                        self.shadow.sent[at + i] = if invert { 255 - v } else { v };
+        let keep_awake = Rect { x: self.w - 2, y: self.h - 1, w: 2, h: 1 };
+        let (end, mut next) = (area.y + area.h, area.y);
+        let all = (area.h.max(0) as u32).div_ceil(CLEAN_STRIP_ROWS as u32);
+        let (mut strips, mut staging) = (0u32, std::time::Duration::ZERO);
+        let stop = loop {
+            if let Some(shared) = self.shared.as_mut().filter(|_| next < end) {
+                let strip_end = (next + CLEAN_STRIP_ROWS).min(end);
+                let began = std::time::Instant::now();
+                let ink = shared.bytes();
+                let plane = planes.plane(index);
+                for row in next as usize..strip_end as usize {
+                    let at = row * pw + area.x as usize;
+                    let plane_at = (row + y0) * pstride + area.x as usize + x0;
+                    for i in 0..area.w as usize {
+                        let v = 255 - ink[at + i];
+                        plane[plane_at + i] = self.lut.get(v) >> 4;
+                        // (the panel is told the gray; the core's own was that, before inversion)
+                        if kept {
+                            self.shadow.image[at + i] = v;
+                            self.shadow.sent[at + i] = if invert { 255 - v } else { v };
+                        }
                     }
                 }
+                if kept {
+                    self.shadow.wrote();
+                }
+                staging += began.elapsed();
+                strips += 1;
+                if !rect_is_empty(rect_intersect(Rect { x: area.x, y: next, w: area.w, h: strip_end - next }, keep_awake)) {
+                    // (the keep-awake's two pixels are the core's own gray now, as after a repaint)
+                    self.warm_flipped = None;
+                }
+                next = strip_end;
             }
-            if kept {
-                self.shadow.wrote();
+            let why = go_on();
+            if why.is_some() || !staged || next >= end {
+                break why;
             }
-            staged = true;
-        }
-        let staged_ms = staging.elapsed().as_millis();
-        if staged && !rect_is_empty(rect_intersect(area, Rect { x: self.w - 2, y: self.h - 1, w: 2, h: 1 })) {
-            // (the keep-awake's two pixels are the core's own gray now, as after a repaint)
-            self.warm_flipped = None;
-        }
-        if let Some(why) = go_on() {
+        };
+        let staged_ms = staging.as_millis();
+        let in_strips = if staged && next < end { format!("{strips} of {all} strips") } else { format!("{strips} strips") };
+        if let Some(why) = stop {
             self.shadow.forget_refused("a region clean stopped before the driver");
-            told(format!("staged in {staged_ms} ms, stopped before the driver ({why})"));
+            told(format!("staged in {staged_ms} ms in {in_strips}, stopped before the driver ({why})"));
             return Cleaned::Stopped;
         }
         let began = std::time::Instant::now();
@@ -1477,7 +1507,7 @@ impl Screen {
                     self.shadow.learn();
                 }
                 told(format!(
-                    "sent{} (staged in {staged_ms} ms, the driver's call took {ms} ms)",
+                    "sent{} (staged in {staged_ms} ms in {in_strips}, the driver's call took {ms} ms)",
                     if staged { ", from the shared screen" } else { ", the plane as it stood" }
                 ));
                 Cleaned::Sent(area)
@@ -3202,6 +3232,15 @@ pub(crate) mod tests {
         // SAFETY: as in took.
         unsafe { (*si).fail = 1 };
     }
+    /// The byte at `at` of a stand-in's buffer (a whole layout row is its width), as it stands now.
+    pub(crate) fn buf_at(si: *mut StandIn, at: usize) -> u8 {
+        // SAFETY: as in took.
+        unsafe { (&(*si).buf)[at] }
+    }
+    /// The shared screen's bytes (panic: none shared).
+    pub(crate) fn shared_bytes(s: &mut Screen) -> &mut [u8] {
+        s.shared.as_mut().unwrap().bytes()
+    }
     fn wait_next(si: *mut StandIn, ms: u64) {
         // SAFETY: as in took.
         unsafe { (*si).wait_ms = ms };
@@ -4261,6 +4300,112 @@ pub(crate) mod tests {
             None
         }), Cleaned::Nothing);
         assert_eq!(asked, 0);
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_whole_panel_clean_staged_in_strips_gives_the_plane_and_record_of_one_pass_and_is_asked_after_each() {
+        // five strips of CLEAN_STRIP_ROWS, the last of 44 rows, at (8, 4) of the panel
+        let (w, h) = (160, 300);
+        assert_eq!((h + CLEAN_STRIP_ROWS - 1) / CLEAN_STRIP_ROWS, 5);
+        for invert in [false, true] {
+            let (mut s, gray, _fast, planes) = through_one_plane(w, h, 8, 4);
+            let path = share(&mut s, "clean-strips");
+            s.set_lab(Lab { tone: lab::Tone::Darker(1), ..Lab::default() });
+            s.invert = invert;
+            let lut = Lut::of(lab::Tone::Darker(1));
+            // a shared screen of every gray, and a plane of none a staging gives (its bytes are 4 bits)
+            let ink: Vec<u8> = (0..w * h).map(|i| ((i % w) * 7 + (i / w) * 13) as u8).collect();
+            s.shared.as_mut().unwrap().bytes().copy_from_slice(&ink);
+            s.planes.as_mut().unwrap().plane(0).fill(0xAA);
+            s.warm_flipped = Some([0, 255]);
+            assert_eq!(s.clean_area, RECT_EMPTY);
+            // the one pass the strips are held to: every pixel's toned gray in the plane, the
+            // panel's gray in the record, and the core's (before inversion)
+            let one_pass = |i: usize| {
+                let v = 255 - ink[i];
+                (lut.get(v) >> 4, v, if invert { 255 - v } else { v })
+            };
+            let frames = took(planes).len();
+            let mut asked = 0;
+            let got = s.region_clean_with(&mut || {
+                asked += 1;
+                // asked after each strip, before the driver's call: the rows of the strips so far
+                // staged, the rest not yet
+                let rows = (asked * CLEAN_STRIP_ROWS).min(h);
+                assert_eq!(buf_at(gray, ((4 + rows - 1) * 1920 + 8 + 3) as usize), one_pass(((rows - 1) * w + 3) as usize).0, "ask {asked}");
+                if rows < h {
+                    assert_eq!(buf_at(gray, ((4 + rows) * 1920 + 8 + 3) as usize), 0xAA, "ask {asked}");
+                }
+                assert_eq!(took(planes).len(), frames, "ask {asked}: before the driver's call");
+                None
+            });
+            assert_eq!((got, asked), (Cleaned::Sent(Rect { x: 0, y: 0, w, h }), 5), "invert {invert}");
+            assert_eq!(&took(planes)[frames..], &[(8, 4, 8 + w, 4 + h, 3)][..], "one region update of the whole");
+            for (i, &level) in plane_of(gray, &s).iter().enumerate() {
+                assert_eq!((level, s.shadow.image[i], s.shadow.sent[i]), one_pass(i), "pixel {i}, invert {invert}");
+            }
+            // the record holds for the whole panel, and the keep-awake's pixels are the picture's
+            assert!(s.shadow.known);
+            assert_eq!(s.warm_flipped, None);
+            drop(s);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn a_stop_between_strips_leaves_no_driver_call_the_area_kept_and_the_rest_unstaged() {
+        let (w, h) = (160, 300);
+        let (mut s, gray, _fast, planes) = through_one_plane(w, h, 8, 4);
+        let path = share(&mut s, "clean-strips-stopped");
+        s.set_lab(Lab::default());
+        let c = numbered(w, h);
+        s.present(&c, Rect { x: 0, y: 0, w, h }, RefreshMode::Ui, false);
+        s.flashed();
+        assert!(s.shadow.known);
+        // an area of four strips, rows 10 to 259, with what live ink left in the plane over it
+        let a = Rect { x: 10, y: 10, w: 100, h: 250 };
+        s.clean_area = a;
+        s.planes.as_mut().unwrap().plane(0).fill(0xAA);
+        s.warm_flipped = Some([0, 255]);
+        let row = |y: i32| ((4 + y) * 1920 + 8 + 20) as usize;
+        let frames = took(planes).len();
+        let mut asked = 0;
+        let got = s.region_clean_with(&mut || {
+            asked += 1;
+            (asked == 2).then(|| "the system's window came over the app".to_string())
+        });
+        // stopped at the second ask: two strips staged, the rest not, no call, the area waits for
+        // the next clean, and the record is not trusted
+        assert_eq!((got, asked), (Cleaned::Stopped, 2));
+        assert_eq!(took(planes).len(), frames);
+        let ink = s.shared.as_mut().unwrap().bytes()[((a.y + 2 * CLEAN_STRIP_ROWS - 1) * w + 20) as usize];
+        assert_eq!(buf_at(gray, row(a.y + 2 * CLEAN_STRIP_ROWS - 1)), (255 - ink) >> 4, "the second strip's last row staged");
+        assert_eq!((buf_at(gray, row(a.y + 2 * CLEAN_STRIP_ROWS)), buf_at(gray, row(a.y + a.h - 1))), (0xAA, 0xAA), "the third and fourth not");
+        assert_eq!(s.clean_area, a);
+        assert!(!s.shadow.known);
+        assert_eq!(s.shadow.lost_to, "a region clean stopped before the driver");
+        assert_eq!(s.warm_flipped, Some([0, 255]), "the keep-awake's row is not the area's");
+        // a whole-panel clean stopped at its first ask leaves the keep-awake's pixels as they were:
+        // their row, the panel's last, was never staged
+        s.clean_area = RECT_EMPTY;
+        let mut asked = 0;
+        assert_eq!(s.region_clean_with(&mut || {
+            asked += 1;
+            Some("the panel went away".to_string())
+        }), Cleaned::Stopped);
+        assert_eq!((asked, s.warm_flipped, took(planes).len()), (1, Some([0, 255]), frames));
+        // the next one goes, over the area kept, asked after each of its four strips
+        s.clean_area = a;
+        let mut asked = 0;
+        assert_eq!(s.region_clean_with(&mut || {
+            asked += 1;
+            None
+        }), Cleaned::Sent(a));
+        assert_eq!(asked, 4);
+        assert_eq!(&took(planes)[frames..], &[(8 + a.x, 4 + a.y, 8 + a.x + a.w, 4 + a.y + a.h, 3)][..]);
+        assert_eq!(plane_of(gray, &s)[((a.y + a.h - 1) * w + 20) as usize], (255 - s.shared.as_mut().unwrap().bytes()[((a.y + a.h - 1) * w + 20) as usize]) >> 4);
         drop(s);
         let _ = std::fs::remove_file(&path);
     }
