@@ -125,8 +125,13 @@
 //! split (the test builds 0.26 to 0.28, to be judged beside the right half's old way; the owner saw
 //! no difference, 2026-11-26). Live ink in gray (mode 12, the 0.30 Lab) is gone: the driver refused
 //! it with ENOMEM at every pen update. A pen update the driver's queue refused goes out with the
-//! next one (`owed_pen`): never the gray way and never alone, for that would put a gray update
-//! into a stroke still being drawn.
+//! next one (`owed_pen`): never the gray way, for that would put a gray update into a stroke still
+//! being drawn. Joined to the next where the two are near each other (`owed_near`); one far from
+//! it is not (the core's live symmetry, 2.4, presents each mirrored copy's box on its own, in the
+//! page's other quarters, every 12 ms or so): joined, the two would make one rect spanning the page
+//! between them, which goes the large frame's way, dithered whole with the record forgotten. Such a
+//! box stays owed as a box of its own (`owe_pen`, at most OWED_APART beside the first) and goes on
+//! its own just after the next fast update the queue takes, which goes first (`send_apart`).
 //!
 //! The settle (0.33). With Ink edges at Solid the core's settle after writing asks which part of
 //! its rect the panel shows at another level than its screen holds now (its display_settle_area:
@@ -305,6 +310,32 @@ pub(crate) struct SettleStamp {
     owed_gray: Rect,
     owed_fast: Rect,
     owed_pen: bool,
+    owed_apart: OwedApart,
+}
+
+/// How many boxes of the pen's owed damage are kept apart beside `owed_fast` (`owe_pen`): the
+/// core's live symmetry presents at most four places at once (the pen's and three copies': lasso.rs
+/// `symmetry_turns`), and the rest is room for another fast update at a place of its own (a lasso's,
+/// a keyboard's strip) before two far boxes have to become one.
+const OWED_APART: usize = 7;
+/// Two boxes of the pen's owed damage this close (px of the panel, either way; 2.7 mm at 300 dpi)
+/// go out as one rect: the frames of one stroke, which touch or overlap. Farther apart they stay
+/// boxes of their own, so a refused box and the next update at another place never become one
+/// rect spanning the page between them.
+const OWED_NEAR_PX: i32 = 32;
+
+/// More boxes of the pen's owed damage (`Screen::owed_apart`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct OwedApart {
+    b: [Rect; OWED_APART],
+    n: usize,
+}
+
+/// Whether two boxes of the pen's damage are near enough to go out as one rect (`OWED_NEAR_PX`).
+fn owed_near(a: Rect, b: Rect) -> bool {
+    let gx = a.x.max(b.x) - (a.x + a.w).min(b.x + b.w);
+    let gy = a.y.max(b.y) - (a.y + a.h).min(b.y + b.h);
+    gx <= OWED_NEAR_PX && gy <= OWED_NEAR_PX
 }
 
 /// A settle's scan as `Screen::settle_begin` sets it up: the rect it scans (the core's r on the
@@ -441,6 +472,13 @@ pub(crate) struct Screen {
     /// gray way, and never counts in `fast_busy` (each of those would put a gray update or a wait
     /// into a stroke still being drawn). By the core's rule its bytes are in the plane already.
     owed_pen: bool,
+    /// more of the pen's damage owed, each box far from `owed_fast` and the others (only with
+    /// `owed_pen`): the boxes of updates made at other places in one burst, as the core's live
+    /// symmetry presents the copies' boxes in the page's other quarters (`owe_pen`)
+    owed_apart: OwedApart,
+    /// owed boxes of the pen's sent on their own after the update that came next (`send_apart`),
+    /// for the log
+    apart_sent: u32,
     /// when the driver's queue first refused that frame (now_ms): `fast_busy` counts it for
     /// OWED_BUSY_MS at most, and then it goes the gray way
     owed_direct_at: u32,
@@ -820,9 +858,7 @@ impl Screen {
         ));
         self.open = true;
         self.rot = 0;
-        self.owed_fast = RECT_EMPTY;
-        self.owed_direct = false;
-        self.owed_pen = false;
+        self.owed_fast_none();
         self.owed_gray = RECT_EMPTY;
         self.large_at = 0;
         self.free_told_at = 0;
@@ -977,6 +1013,166 @@ impl Screen {
         }
     }
 
+    /// Nothing fast is owed: no large frame, none of the pen's damage.
+    fn owed_fast_none(&mut self) {
+        self.owed_fast = RECT_EMPTY;
+        self.owed_direct = false;
+        self.owed_pen = false;
+        self.owed_apart = OwedApart::default();
+    }
+    /// Every box of the pen's owed damage (`owed_fast` and those apart), taken off the books, and
+    /// how many there are. (None while a large frame is what is owed.)
+    fn take_owed_pen(&mut self) -> ([Rect; OWED_APART + 1], usize) {
+        let mut boxes = [RECT_EMPTY; OWED_APART + 1];
+        let mut n = 0;
+        if self.owed_pen {
+            for b in std::iter::once(self.owed_fast).chain(self.owed_apart.b[..self.owed_apart.n].iter().copied()) {
+                if !rect_is_empty(b) {
+                    boxes[n] = b;
+                    n += 1;
+                }
+            }
+            self.owed_fast_none();
+        }
+        (boxes, n)
+    }
+    /// A box of the pen's damage the driver's queue did not take: owed with the rest of the pen's.
+    /// It joins every owed box near it (`owed_near`), unless that would make a rect a large frame's
+    /// (`large_frame`) that neither was; else it is a box of its own. With no room for one more, the
+    /// two boxes whose rect together is smallest become one. The first is `owed_fast`, the others
+    /// `owed_apart`. (A large frame owed stays what is owed: the pen's damage then goes with it, as
+    /// `present` joins it to the next fast update.)
+    fn owe_pen(&mut self, r: Rect) {
+        if rect_is_empty(r) {
+            return;
+        }
+        if self.owed_direct {
+            self.owed_fast = rect_union(self.owed_fast, r);
+            return;
+        }
+        let (owed, mut n) = self.take_owed_pen();
+        // (room for r too, before two become one)
+        let mut boxes = [RECT_EMPTY; OWED_APART + 2];
+        boxes[..n].copy_from_slice(&owed[..n]);
+        let mut r = r;
+        // (a box joined can bring another near: again until none joins)
+        loop {
+            let mut joined = false;
+            let mut i = 0;
+            while i < n {
+                let u = rect_union(r, boxes[i]);
+                if owed_near(r, boxes[i]) && (!self.large_frame(u) || self.large_frame(r) || self.large_frame(boxes[i])) {
+                    r = u;
+                    boxes[i] = boxes[n - 1];
+                    n -= 1;
+                    joined = true;
+                } else {
+                    i += 1;
+                }
+            }
+            if !joined {
+                break;
+            }
+        }
+        boxes[n] = r;
+        n += 1;
+        while n > OWED_APART + 1 {
+            let area = |q: Rect| q.w as i64 * q.h as i64;
+            let mut best = (0, 1, i64::MAX);
+            for i in 0..n {
+                for j in i + 1..n {
+                    let a = area(rect_union(boxes[i], boxes[j]));
+                    if a < best.2 {
+                        best = (i, j, a);
+                    }
+                }
+            }
+            let (i, j, _) = best;
+            boxes[i] = rect_union(boxes[i], boxes[j]);
+            boxes[j] = boxes[n - 1];
+            n -= 1;
+        }
+        self.owed_fast = boxes[0];
+        self.owed_pen = true;
+        self.owed_apart = OwedApart::default();
+        for &b in &boxes[1..n] {
+            self.owed_apart.b[self.owed_apart.n] = b;
+            self.owed_apart.n += 1;
+        }
+    }
+    /// Whether a fast update of panel rect r is written as a large frame (`present`'s `direct`):
+    /// DIRECT_FROM's share of the panel or more.
+    fn large_frame(&self, r: Rect) -> bool {
+        r.w as i64 * r.h as i64 * DIRECT_FROM >= self.w as i64 * self.h as i64
+    }
+    /// The pen's owed boxes kept apart from the fast update that just went (`present`), each on its
+    /// own after it, the way the pen's own updates go: by the core's rule where it can be had
+    /// (`ink_by_rule`: the box's changed pixels into the plane, where the refused update's are
+    /// already, and the request in `flags`), else through the fast session, staged again from the
+    /// core's screen. Never the gray way and never a large frame. One the driver's queue refuses
+    /// again stays owed; one it refuses outright is shown the gray way, as `present` shows a
+    /// refused fast update.
+    fn send_apart(&mut self, screen: &Canvas, apart: &[Rect], flags: u8) {
+        let ink = self.ink_by_rule();
+        for &b in apart {
+            let mut b = b;
+            // (the keep-awake's two pixels go back together, as in `present`)
+            if self.warm_flipped.is_some() {
+                let corner = Rect { x: self.w - 2, y: self.h - 1, w: 2, h: 1 };
+                if !rect_is_empty(rect_intersect(b, corner)) {
+                    b = rect_union(b, corner);
+                }
+            }
+            let put_back = self.warm_covered(b);
+            self.gray_stale = rect_union(self.gray_stale, b);
+            let (left, top, right, bottom) = (b.x, b.y, b.x + b.w, b.y + b.h);
+            let result = if ink {
+                self.ink_rows(screen, b);
+                if put_back {
+                    self.warm_plane_back();
+                }
+                let (x, y) = (self.x, self.y);
+                let planes = self.planes.as_mut().unwrap();
+                let index = planes.binary_plane;
+                match planes.update(left + x, top + y, right + x, bottom + y, index, DIRECT_MODE, flags) {
+                    Ok(true) => Ok(Presented::Sent),
+                    Ok(false) => Ok(Presented::Busy),
+                    Err(e) => Err(e),
+                }
+            } else {
+                self.stage(screen, b, true);
+                self.fast.as_mut().unwrap().present(&self.rgba, left, top, right, bottom, true)
+            };
+            match result {
+                Ok(Presented::Sent | Presented::Unchanged) => {
+                    self.presents += 1;
+                    self.took_update(KIND_INK);
+                    self.apart_sent += 1;
+                    let n = self.apart_sent;
+                    if n <= 5 || n.is_multiple_of(100) {
+                        qlog_str(&format!(
+                            "display: the pen's update of {}x{} at ({},{}) the driver's queue had refused went on its own, apart from the next, #{n}",
+                            b.w, b.h, b.x, b.y
+                        ));
+                    }
+                }
+                Ok(Presented::Busy) => self.owe_pen(b),
+                Err(e) => {
+                    self.failed += 1;
+                    if self.failed <= 5 || self.failed.is_multiple_of(100) {
+                        qlog_str(&format!("display: update of {}x{} at ({},{}) refused ({e}), #{}", b.w, b.h, b.x, b.y, self.failed));
+                    }
+                    self.shadow.forget_refused("a refusal");
+                    self.stage(screen, b, false);
+                    if let Ok(Presented::Sent | Presented::Unchanged) = self.gray.as_mut().unwrap().present(&self.rgba, left, top, right, bottom, true) {
+                        self.gray_covers(b);
+                        self.refreshed(b);
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether the record of the panel holds for the whole of it (the platform's tests).
     #[cfg(test)]
     pub(crate) fn picture_known(&self) -> bool {
@@ -993,9 +1189,7 @@ impl Screen {
         // The core draws its whole picture again now: fast damage owed from before goes neither
         // from the plane (the system's meanwhile) nor the gray way, to meet that picture on its way
         // (notes 6 and 8). (A pause and the resume read in one go never call `slept`.)
-        self.owed_fast = RECT_EMPTY;
-        self.owed_direct = false;
-        self.owed_pen = false;
+        self.owed_fast_none();
         self.shadow.forget("a wake");
         if self.open && self.gray.is_some() {
             self.waking.begin();
@@ -1012,9 +1206,7 @@ impl Screen {
         // (the whole picture is drawn again at the wake, the keep-awake's two pixels with it, and
         // whatever fast damage is owed: the planes are the system's meanwhile)
         self.warm_flipped = None;
-        self.owed_fast = RECT_EMPTY;
-        self.owed_direct = false;
-        self.owed_pen = false;
+        self.owed_fast_none();
         self.shadow.forget("a sleep");
     }
     /// True from a wake until the core's two whole pictures are out (or the wake is long past).
@@ -1086,12 +1278,17 @@ impl Screen {
     /// r only meets is not asked for again from the plane, whose bytes where they meet are older
     /// than r's and would cover them for as long as the gray session takes r for sent: it goes
     /// the gray way, whole. (The pen's damage that r only meets stays owed, and goes with the next
-    /// fast update: `owed_pen`.)
+    /// fast update: `owed_pen`. Of the pen's boxes owed apart, each r holds is not owed any more.)
     fn gray_covers(&mut self, r: Rect) {
-        if rect_contains_rect(r, self.owed_fast) {
-            self.owed_fast = RECT_EMPTY;
-            self.owed_direct = false;
-            self.owed_pen = false;
+        if self.owed_pen {
+            let (boxes, n) = self.take_owed_pen();
+            for &b in &boxes[..n] {
+                if !rect_contains_rect(r, b) {
+                    self.owe_pen(b);
+                }
+            }
+        } else if rect_contains_rect(r, self.owed_fast) {
+            self.owed_fast_none();
         } else if rect_overlaps(r, self.owed_fast) {
             self.owed_direct_to_gray();
         }
@@ -1887,9 +2084,43 @@ impl Screen {
             return if mode == RefreshMode::Full { Word::Refresh } else { Word::Damage(r) };
         }
         let fast = mode == RefreshMode::Fast && self.fast.is_some();
+        // (the pen's owed boxes far from this update: they go on their own after it, `send_apart`)
+        let mut apart = [RECT_EMPTY; OWED_APART + 1];
+        let mut apart_n = 0;
         if fast {
-            // what the queue refused last time goes with this one
-            r = rect_intersect(rect_union(r, self.owed_fast), whole);
+            if self.owed_pen {
+                // The pen's damage the queue refused goes with this update where it is near it. A box
+                // far from it (the core's live symmetry presents each copy's box on its own, in the
+                // page's other quarters) stays a box of its own: joined, the two would make one rect
+                // spanning the page between them, which takes the large frame's way (dithered whole,
+                // the record forgotten, the core's previews held back). Unless this update is a large
+                // frame's already, which takes them all, as before.
+                let (boxes, n) = self.take_owed_pen();
+                let large = self.large_frame(r);
+                let mut left: Vec<Rect> = boxes[..n].to_vec();
+                loop {
+                    let before = left.len();
+                    left.retain(|&b| {
+                        let u = rect_intersect(rect_union(r, b), whole);
+                        if large || (owed_near(r, b) && !self.large_frame(u)) {
+                            r = u;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if left.len() == before {
+                        break;
+                    }
+                }
+                for b in left {
+                    apart[apart_n] = b;
+                    apart_n += 1;
+                }
+            } else {
+                // what the queue refused last time goes with this one (a large frame's)
+                r = rect_intersect(rect_union(r, self.owed_fast), whole);
+            }
         }
         // The keep-awake's two pixels go back together (`warm_covered` puts both back in the record
         // and the session's picture): a rect that meets one of them takes the other too, or it would
@@ -2095,9 +2326,13 @@ impl Screen {
                     self.took_update(if fast { KIND_INK } else { KIND_GRAY });
                 }
                 if fast {
-                    self.owed_fast = RECT_EMPTY;
-                    self.owed_direct = false;
-                    self.owed_pen = false;
+                    self.owed_fast_none();
+                    // (the pen's boxes owed apart from this update, on their own now, after it: its
+                    // own frame first)
+                    if apart_n > 0 {
+                        let flags = if pen_live { self.live_flags() } else { DIRECT_FLAGS };
+                        self.send_apart(screen, &apart[..apart_n], flags);
+                    }
                 } else {
                     self.gray_covers(r);
                     if rect_contains_rect(r, self.gray_stale) {
@@ -2114,11 +2349,19 @@ impl Screen {
                     if direct && !self.owed_direct {
                         self.owed_direct_at = now_ms().max(1);
                     }
-                    self.owed_fast = r;
-                    self.owed_direct = direct;
-                    self.owed_pen = !direct;
+                    // (r holds what was owed before it but the pen's boxes apart, which stay owed,
+                    // ahead of r: with a large frame they join it, else each stays a box of its own)
+                    self.owed_fast_none();
                     if direct {
+                        self.owed_fast = r;
+                        self.owed_direct = true;
                         self.direct_refused(r, false);
+                    }
+                    for &b in &apart[..apart_n] {
+                        self.owe_pen(b);
+                    }
+                    if !direct {
+                        self.owe_pen(r);
                     }
                 } else {
                     // Never dropped: a region left out would stay wrong on the panel. It goes out
@@ -2140,6 +2383,10 @@ impl Screen {
                 }
                 // (as on the core's own devices: after a refusal what the panel shows is not known)
                 self.shadow.forget_refused("a refusal");
+                // (the pen's boxes apart from it were not asked for: still owed)
+                for &b in &apart[..apart_n] {
+                    self.owe_pen(b);
+                }
                 if fast {
                     // The fast mode takes only black and white, which staging made of the rect: a refusal
                     // is the driver's. Show it the gray way so the ink is not lost. (The record follows
@@ -2187,6 +2434,7 @@ impl Screen {
             owed_gray: self.owed_gray,
             owed_fast: self.owed_fast,
             owed_pen: self.owed_pen,
+            owed_apart: self.owed_apart,
         }
     }
 
@@ -2276,6 +2524,9 @@ impl Screen {
         let mut owed = self.owed_gray;
         if self.owed_pen {
             owed = rect_union(owed, self.owed_fast);
+            for &b in &self.owed_apart.b[..self.owed_apart.n] {
+                owed = rect_union(owed, b);
+            }
         }
         let owed = if rect_is_empty(owed) { RECT_EMPTY } else { rect_intersect(self.to_logical(owed), c) };
         if !rect_is_empty(owed) && self.settle_owed_told < SETTLE_OWED_TOLD {
@@ -3776,6 +4027,223 @@ pub(crate) mod tests {
         }
         assert!(took(fast).is_empty(), "the pen's updates do not go through the fast session");
         assert_eq!(took(gray).len(), 1, "nor the gray way");
+    }
+
+    /// The core's live symmetry (2.4): the pen's frame, then each mirrored copy's box in a fast
+    /// update of its own, the copies in the page's other three quarters. One box the driver's queue
+    /// refuses is owed, and the next update, in another quarter, does not take it along: the two
+    /// together would span the page and go the large frame's way. It goes on its own, after.
+    #[test]
+    fn copies_in_four_quarters_one_refused_never_make_an_update_of_the_page() {
+        let (w, h) = (320, 240);
+        let (mut s, gray, fast, planes) = through_one_plane(w, h, 8, 4);
+        let paper = plain(w, h, 255);
+        s.present(&paper, Rect { x: 0, y: 0, w, h }, RefreshMode::Ui, false);
+        assert!(s.shadow.known);
+        let mut c = paper.clone();
+        let (wf, hf) = (w as f32, h as f32);
+        // the pen in the top left quarter, its copies in the top right, the bottom left and the bottom right
+        let mut pens = [
+            Pencil::new(30.0, 120.0, 60.0),
+            Pencil::new(wf - 30.0, wf - 120.0, 60.0),
+            Pencil::new(30.0, 120.0, hf - 60.0),
+            Pencil::new(wf - 30.0, wf - 120.0, hf - 60.0),
+        ];
+        let at = |b: Rect| (8 + b.x, 4 + b.y, 8 + b.x + b.w, 4 + b.y + b.h, DIRECT_MODE);
+        let quarter = |b: Rect| ((b.x + b.w / 2) * 2 / w, (b.y + b.h / 2) * 2 / h);
+        let frames = took(planes).len();
+        let mut boxes = Vec::new();
+        for tick in 0..PENCIL_FRAMES {
+            for (k, pen) in pens.iter_mut().enumerate() {
+                let b = pen.frame(&mut c);
+                assert!(!rect_is_empty(b));
+                assert_eq!(quarter(b), ((k % 2) as i32, (k / 2) as i32), "the box in its quarter");
+                let before = took(planes).len();
+                match (tick, k) {
+                    // the top right copy's box refused: owed, nothing asked for
+                    (2, 1) => {
+                        refuse_next(planes);
+                        s.present(&c, b, RefreshMode::Fast, false);
+                        assert_eq!((took(planes).len(), s.owed_fast, s.owed_pen, s.owed_direct, s.owed_apart.n), (before, b, true, false, 0));
+                        assert!(!s.fast_busy(), "the pen's update never holds the core's previews back");
+                    }
+                    // the bottom left copy's goes alone, first, and the refused one on its own after it
+                    (2, 2) => {
+                        let refused = *boxes.last().unwrap();
+                        s.present(&c, b, RefreshMode::Fast, false);
+                        assert_eq!(&took(planes)[before..], &[at(b), at(refused)][..]);
+                        assert_eq!((s.owed_fast, s.owed_pen, s.owed_apart.n), (RECT_EMPTY, false, 0));
+                    }
+                    // two refused in a row (the top right and the bottom left copies'): two boxes owed
+                    // apart, the bottom right copy's goes alone, then each of them on its own
+                    (5, 1) => {
+                        refuse_times(planes, 2);
+                        s.present(&c, b, RefreshMode::Fast, false);
+                    }
+                    (5, 2) => {
+                        s.present(&c, b, RefreshMode::Fast, false);
+                        assert_eq!(took(planes).len(), before);
+                        assert_eq!((s.owed_fast, s.owed_pen, s.owed_apart.n, s.owed_apart.b[0]), (boxes[boxes.len() - 1], true, 1, b));
+                    }
+                    (5, 3) => {
+                        let (tr, bl) = (boxes[boxes.len() - 2], boxes[boxes.len() - 1]);
+                        s.present(&c, b, RefreshMode::Fast, false);
+                        assert_eq!(&took(planes)[before..], &[at(b), at(tr), at(bl)][..]);
+                        assert_eq!((s.owed_fast, s.owed_pen, s.owed_apart.n), (RECT_EMPTY, false, 0));
+                    }
+                    _ => {
+                        s.present(&c, b, RefreshMode::Fast, false);
+                        assert_eq!(&took(planes)[before..], &[at(b)][..]);
+                    }
+                }
+                boxes.push(b);
+            }
+        }
+        // every box went out once, none of them a large frame's, none the gray way
+        let sent = &took(planes)[frames..];
+        assert_eq!(sent.len(), boxes.len());
+        for &(x0, y0, x1, y1, mode) in sent {
+            assert_eq!(mode, DIRECT_MODE);
+            assert!(((x1 - x0) as i64 * (y1 - y0) as i64) * DIRECT_FROM < (w * h) as i64, "an update of ({x0},{y0})..({x1},{y1}) took the large frame's way");
+        }
+        for b in &boxes {
+            assert!(sent.contains(&at(*b)), "{b:?} never went out");
+        }
+        assert!(took(fast).is_empty(), "the pen's updates do not go through the fast session");
+        assert_eq!(took(gray).len(), 1, "nor the gray way");
+        // by the core's rule throughout: the record kept, and what it says is what the plane holds,
+        // the ink of all four quarters in it
+        assert!(s.shadow.known, "a large frame forgot the record");
+        let plane = plane_of(gray, &s);
+        let mut inked = [0; 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                assert_eq!(plane[i], s.shadow.image[i] >> 4, "the record says what the plane holds at {x},{y}");
+                if plane[i] == 0 {
+                    inked[((x * 2 / w) + 2 * (y * 2 / h)) as usize] += 1;
+                }
+            }
+        }
+        assert!(inked.iter().all(|&n| n > 0), "{inked:?}");
+        assert_eq!(s.apart_sent, 3);
+    }
+
+    /// The core's desk (2.4: one black pixel in each 2x2, the rest white, fixed to the screen) reaches
+    /// the plane as black and white dots every way an update goes: the gray way (toned or not,
+    /// inverted or not), the pen's by the core's rule and dithered whole, a large fast frame, and a
+    /// region clean from the shared screen. No way makes a dot a gray, so no waveform can draw a
+    /// lighter strip of it.
+    #[test]
+    fn the_desks_dots_reach_the_plane_black_and_white_every_way() {
+        use grimoire::editor::desk_px;
+        let (w, h) = (160, 120);
+        let whole = Rect { x: 0, y: 0, w, h };
+        for tone in [lab::Tone::Off, lab::Tone::Darker(2)] {
+            for invert in [false, true] {
+                let (mut s, gray, _fast, _planes) = through_one_plane(w, h, 8, 4);
+                let path = share(&mut s, &format!("desk-{invert}-{tone:?}"));
+                s.set_lab(Lab { tone, live: Live::Split, ..Lab::default() });
+                s.invert = invert;
+                let mut c = plain(w, h, 255);
+                for y in 0..h {
+                    for x in 0..w {
+                        c.px[(y * c.stride + x) as usize] = desk_px(x, y);
+                    }
+                }
+                let dot = |x: i32, y: i32| (if invert { 255 - desk_px(x, y) } else { desk_px(x, y) }) >> 4;
+                let desk_holds = |s: &Screen, c: &Canvas, r: Rect, what: &str| {
+                    let plane = plane_of(gray, s);
+                    for y in r.y..r.y + r.h {
+                        for x in r.x..r.x + r.w {
+                            if gray_at(c, x, y) == desk_px(x, y) {
+                                assert_eq!(plane[(y * w + x) as usize], dot(x, y), "{what} ({tone:?}, inverted {invert}): {x},{y}");
+                            }
+                        }
+                    }
+                };
+                s.present(&c, whole, RefreshMode::Ui, false);
+                desk_holds(&s, &c, whole, "the gray way");
+                assert!(s.shadow.known);
+                let mut pen = Pencil::new(10.0, 60.0, 60.0);
+                let r = pen.frame(&mut c);
+                s.present(&c, r, RefreshMode::Fast, false);
+                desk_holds(&s, &c, whole, "the pen's update by the rule");
+                s.shadow.forget("the test");
+                let r = pen.frame(&mut c);
+                s.present(&c, r, RefreshMode::Fast, false);
+                desk_holds(&s, &c, whole, "the pen's update dithered whole");
+                let large = Rect { x: 0, y: 0, w, h: h / 2 };
+                assert!(s.large_frame(large));
+                s.present(&c, large, RefreshMode::Fast, false);
+                desk_holds(&s, &c, whole, "a large fast frame");
+                assert!(matches!(s.region_clean(), Cleaned::Sent(_)));
+                desk_holds(&s, &c, whole, "a region clean");
+                drop(s);
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    /// The pen's owed boxes: one near another joins it, one far stays its own; two near ones never
+    /// join into a large frame's rect; with no room left the two whose rect together is smallest
+    /// become one; and a gray update over one takes it off the books.
+    #[test]
+    fn the_pens_owed_boxes_join_only_near_ones() {
+        let mut s = bare(320, 240, 0);
+        let a = Rect { x: 10, y: 10, w: 20, h: 20 };
+        s.owe_pen(a);
+        assert_eq!((s.owed_fast, s.owed_pen, s.owed_direct, s.owed_apart.n), (a, true, false, 0));
+        let near = Rect { x: 30 + OWED_NEAR_PX, y: 12, w: 10, h: 10 };
+        s.owe_pen(near);
+        let a = rect_union(a, near);
+        assert_eq!((s.owed_fast, s.owed_apart.n), (a, 0));
+        // far ones: each its own
+        let far = [Rect { x: 290, y: 10, w: 20, h: 20 }, Rect { x: 10, y: 210, w: 20, h: 20 }, Rect { x: 290, y: 210, w: 20, h: 20 }];
+        for b in far {
+            s.owe_pen(b);
+        }
+        assert_eq!((s.owed_fast, &s.owed_apart.b[..s.owed_apart.n]), (a, &far[..]));
+        // a box that brings two near each other joins them both
+        let bridge = Rect { x: 290, y: 30 + OWED_NEAR_PX, w: 20, h: 210 - 30 - 2 * OWED_NEAR_PX };
+        s.owe_pen(bridge);
+        let right = rect_union(rect_union(far[0], far[2]), bridge);
+        assert!(!s.large_frame(right));
+        let (boxes, n) = s.take_owed_pen();
+        let mut got = boxes[..n].to_vec();
+        got.sort_by_key(|b| (b.x, b.y));
+        assert_eq!(got, vec![a, far[1], right]);
+        assert_eq!((s.owed_fast, s.owed_pen, s.owed_apart.n), (RECT_EMPTY, false, 0));
+        // two near boxes that together would be a large frame's stay apart
+        let big = Rect { x: 0, y: 0, w: 90, h: 100 };
+        let next = Rect { x: 90 + OWED_NEAR_PX, y: 0, w: 40, h: 100 };
+        assert!(!s.large_frame(big) && !s.large_frame(next) && s.large_frame(rect_union(big, next)));
+        s.owe_pen(big);
+        s.owe_pen(next);
+        assert_eq!((s.owed_fast, s.owed_apart.n, s.owed_apart.b[0]), (big, 1, next));
+        s.owed_fast_none();
+        // no room left: the two whose rect together is smallest become one
+        let row: Vec<Rect> = (0..OWED_APART as i32 + 2).map(|i| Rect { x: i * 40, y: 0, w: 2, h: 2 }).collect();
+        for &b in &row {
+            s.owe_pen(b);
+        }
+        let (boxes, n) = s.take_owed_pen();
+        assert_eq!(n, OWED_APART + 1);
+        let mut got = boxes[..n].to_vec();
+        got.sort_by_key(|b| b.x);
+        assert_eq!(got[0], rect_union(row[0], row[1]));
+        assert_eq!(&got[1..], &row[2..]);
+        // a gray update that holds one takes it off the books, and leaves the others owed
+        for b in far {
+            s.owe_pen(b);
+        }
+        s.gray_covers(Rect { x: 280, y: 0, w: 40, h: 40 });
+        assert_eq!((s.owed_fast, &s.owed_apart.b[..s.owed_apart.n]), (far[1], &far[2..]));
+        // and one owed while a large frame is owed goes with it
+        s.owed_fast_none();
+        (s.owed_fast, s.owed_direct) = (big, true);
+        s.owe_pen(far[0]);
+        assert_eq!((s.owed_fast, s.owed_direct, s.owed_pen, s.owed_apart.n), (rect_union(big, far[0]), true, false, 0));
     }
 
     #[test]
