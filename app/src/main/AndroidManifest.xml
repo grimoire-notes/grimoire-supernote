@@ -8,12 +8,24 @@
          from its Share screen. And widget packages, fetched over https by the app's own fetcher
          (libgrimoire_fetch.so) only when the owner installs or updates one, or reads its license,
          in Settings > Packages > Widgets. And the HTTP requests of an app the owner installed
-         that declares network:http, made by the same fetcher. Nothing else is fetched. -->
+         that declares network:http, made by the same fetcher. And the list of Grimoire's releases
+         on GitHub, by the same fetcher, when the owner opens Settings > Updates (at most once a
+         day, unless they tap Check or Retry). Nothing else is fetched. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- The status bar: whether Wi-Fi and Bluetooth are on, as the system says. Read only; the
          system's own settings turn them on and off. -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <!-- Settings > Updates' Open hands a release's page to the system's browser: the shell asks
+         whether there is one at the start, which the system answers only for apps that declare
+         the kind of link here. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
     <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher" android:theme="@style/ShellTheme"
         android:allowBackup="false">
         <activity android:name=".ShellActivity" android:exported="true"

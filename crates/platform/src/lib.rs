@@ -19,6 +19,11 @@
 //! core's own Ink edges setting since 0.33. The shell names them at the start (GRIMOIRE_LAB) and at
 //! every resume (wire.rs, LAB).
 //!
+//! Settings > Updates checks the port's releases (RELEASE_FEED, through the core's fetcher, which is
+//! crates/fetch here), and its Open is the word "open" to the shell, which starts the system's browser
+//! on one of the port's own release pages (RELEASE_PAGES, `sys_open_link`), where the shell said that
+//! there is one (Config::links at the start, the LINKS record at every resume since).
+//!
 //! The program that links this (crates/grimoire-tablet) calls `configure`, registers `TABLET` with
 //! the core and runs the core's main loop. All state is the main thread's, as the core's own is.
 
@@ -61,6 +66,10 @@ pub struct Config {
     pub output_fd: i32,
     /// The display lab's numbers as the shell keeps them (GRIMOIRE_LAB, lab.rs), if it named any.
     pub lab: Option<String>,
+    /// The system has an app that opens https links, a browser (GRIMOIRE_LINKS=1): Settings > Updates'
+    /// Open hands it the release's page (`sys_open_link`). Without one the core shows the page's address
+    /// and its QR code instead.
+    pub links: bool,
 }
 
 struct State {
@@ -73,6 +82,8 @@ struct State {
     told_changed: u32,
     /// region cleans in a row the driver's queue would not take (`clean_due`)
     clean_busy: u8,
+    /// the system opens https links (Config::links)
+    links: bool,
 }
 
 thread_local! {
@@ -83,6 +94,7 @@ thread_local! {
         output_fd: -1,
         told_changed: 0,
         clean_busy: 0,
+        links: false,
     });
 }
 
@@ -384,6 +396,7 @@ pub fn configure(c: Config) {
         s.pens.w = c.w.max(1) as f32;
         s.pens.h = c.h.max(1) as f32;
         s.output_fd = c.output_fd;
+        s.links = c.links;
         // The display lab's settings from the start (written down once here, and at every change).
         let lab = match c.lab.as_deref() {
             None => lab::Lab::default(),
@@ -406,6 +419,35 @@ pub fn configure(c: Config) {
     OUT_FD.store(c.output_fd, Relaxed);
     // SAFETY: getpid has no preconditions.
     MAIN_PID.store(unsafe { libc::getpid() }, Relaxed);
+}
+
+/// Where the port's releases are announced, for Settings > Updates (the core's release feed,
+/// update.rs): the repository's releases on GitHub, newest first, as its API lists them. The core asks
+/// it with its fetcher, `curl`, which is crates/fetch here (https only, a generic User-Agent), when the
+/// page opens, at most once a day unless the owner taps Check or Retry. Twenty releases cover the
+/// betas between two releases; the unauthenticated API takes 60 requests an hour from one address.
+pub const RELEASE_FEED: &str = "https://api.github.com/repos/grimoire-notes/grimoire-supernote/releases?per_page=20";
+
+/// What the pages of the port's releases start with: the only pages Settings > Updates shows or opens
+/// (`ReleaseFeed::pages`; the shell's Links.kt lists the same, and a test holds the two together). The
+/// core keeps the feed's last answer in the data folder, which USB and other apps can write, and passes
+/// over any release elsewhere. GitHub's API names the repository's current place only (the releases'
+/// pages read through its old ganten1998 address are under grimoire-notes), so the old place is not
+/// listed. Before the repository moves again, a release lists the new place here beside this one
+/// (README, Renaming or moving the repository).
+pub const RELEASE_PAGES: &[&str] = &["https://github.com/grimoire-notes/grimoire-supernote/releases/"];
+
+/// The word that asks the shell to open `url` in the system's browser ("open https://..."), or None
+/// for an address the shell must not be handed: anything but a page of the port's releases (under one
+/// of RELEASE_PAGES, a plain path after it: the core's update_page_in; at most its 200 bytes, so one
+/// line with no space).
+fn link_word(url: &str) -> Option<String> {
+    RELEASE_PAGES.iter().any(|start| grimoire::update::update_page_in(start, url)).then(|| format!("open {url}"))
+}
+
+/// Whether the system has a browser: what the shell said at the last resume (LINKS), else at the start.
+fn links_now(s: &State) -> bool {
+    s.pens.links.unwrap_or(s.links)
 }
 
 /// The process that called `configure`: the only one that says words to the shell.
@@ -852,7 +894,8 @@ impl Platform for Tablet {
     }
     // The system joins networks, pairs keyboards and controllers and installs apps here, KOReader is
     // not this app's host, and the pen and the fingers arrive as screen pixels: Settings has no
-    // row or button for any of the five (and for sleep, below).
+    // row or button for any of the five (and for sleep, below). Updates is there all the same, for
+    // the release feed (sys_release_feed).
     fn sys_services(&self) -> Services {
         // The system owns sleep: it turns the screen off on its own clock and shows its own picture
         // while away, and Grimoire cannot ask it to sleep, so Grimoire's sleep screen and its timer
@@ -862,6 +905,27 @@ impl Platform for Tablet {
     // What the core's texts say in place of "Kindle".
     fn sys_device_name(&self) -> &'static str {
         "Supernote"
+    }
+    // The APK is sideloaded from the repository's releases, and the system has no updater for it:
+    // Settings > Updates checks the releases and says when a newer one is out (RELEASE_FEED).
+    fn sys_release_feed(&self) -> Option<grimoire::update::ReleaseFeed> {
+        Some(grimoire::update::ReleaseFeed { url: RELEASE_FEED, pages: RELEASE_PAGES })
+    }
+    // The shell says whether the system has a browser at the start (GRIMOIRE_LINKS) and again before
+    // every resume (LINKS): a browser can only go while the app is away. An open that failed says no
+    // too, so the next Open falls to the address and its QR code.
+    fn sys_opens_links(&self) -> bool {
+        with(|s| links_now(s))
+    }
+    // The word to the shell, which starts the browser with the address (an ACTION_VIEW intent): true
+    // once the word went out whole, for a page of the port's releases alone.
+    fn sys_open_link(&self, url: &str) -> bool {
+        let Some(word) = link_word(url) else {
+            qlog_str("links: not a page of the port's releases: not handed to the shell");
+            return false;
+        };
+        let (links, fd) = with(|s| (links_now(s), s.output_fd));
+        links && write_word(fd, &word)
     }
 }
 
@@ -981,6 +1045,77 @@ mod tests {
         close(w);
     }
 
+    #[test]
+    fn a_link_goes_to_the_shell_as_one_word_and_only_a_page_of_the_ports_releases() {
+        assert_eq!(link_word("https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v2.4.0").as_deref(), Some("open https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v2.4.0"));
+        for bad in ["", "https://", "http://example.com/", "file:///sdcard/a.apk", "intent://x#Intent;end", "https://a b/", "https://a/\nflash", "https://a/\u{e9}",
+            // (an https page anywhere else: what a planted cache in the shared storage would name)
+            "https://elsewhere.example/grimoire.apk", "https://github.com/someone/grimoire-supernote/releases/tag/v9",
+            "https://github.com/grimoire-notes/grimoire-supernote/releases/", "http://github.com/grimoire-notes/grimoire-supernote/releases/tag/v9",
+            "https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v9 x", "https://github.com.evil.example/grimoire-notes/grimoire-supernote/releases/tag/v9",
+            // (a path a browser would read as a page above the releases)
+            "https://github.com/grimoire-notes/grimoire-supernote/releases/../../evil/app",
+            "https://github.com/grimoire-notes/grimoire-supernote/releases/%2e%2e/%2e%2e/evil/app"] {
+            assert_eq!(link_word(bad), None, "{bad:?}");
+        }
+        assert!(link_word(&format!("{}{}", RELEASE_PAGES[0], "x".repeat(200))).is_none());
+        let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (r, w) = pipe();
+        // SAFETY: getpid has no preconditions.
+        MAIN_PID.store(unsafe { libc::getpid() }, Relaxed);
+        let page = "https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v2.4.0";
+        // Without a browser the platform says so, and opens nothing.
+        with(|s| (s.links, s.output_fd) = (false, w));
+        assert!(!TABLET.sys_opens_links());
+        assert!(!TABLET.sys_open_link(page));
+        assert_eq!(drain(r), "");
+        with(|s| s.links = true);
+        assert!(TABLET.sys_opens_links());
+        assert!(TABLET.sys_open_link(page));
+        assert_eq!(drain(r), format!("@open {page}\n"));
+        assert!(!TABLET.sys_open_link("http://example.com/"));
+        assert!(!TABLET.sys_open_link("https://elsewhere.example/grimoire.apk"));
+        assert_eq!(drain(r), "");
+        // The shell's word at a resume, or after an open that failed, outweighs the start's: no browser
+        // now, and Open falls to the address and its code.
+        with(|s| s.pens.links = Some(false));
+        assert!(!TABLET.sys_opens_links());
+        assert!(!TABLET.sys_open_link(page));
+        assert_eq!(drain(r), "");
+        with(|s| (s.links, s.pens.links) = (false, Some(true)));
+        assert!(TABLET.sys_opens_links());
+        with(|s| (s.links, s.pens.links, s.output_fd) = (false, None, -1));
+        close(r);
+        close(w);
+    }
+
+    /// The shell opens only what the platform hands it, by the same list (Links.kt, PAGES): each start of
+    /// RELEASE_PAGES is in it, and it has no other.
+    #[test]
+    fn the_shell_lists_the_same_release_pages() {
+        let shell = include_str!("../../../app/src/main/kotlin/io/github/ganten1998/grimoire/shell/Links.kt");
+        let list = shell.split_once("val PAGES = listOf(").and_then(|(_, rest)| rest.split_once(')')).map(|(l, _)| l).expect("Links.PAGES");
+        let starts: Vec<&str> = list.split(',').map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty()).collect();
+        assert_eq!(starts, RELEASE_PAGES, "Links.kt's PAGES and RELEASE_PAGES must name the same places");
+    }
+
+    #[test]
+    fn the_release_feed_is_the_repositorys_releases_over_https() {
+        let feed = TABLET.sys_release_feed().expect("a feed");
+        assert_eq!((feed.url, feed.pages), (RELEASE_FEED, RELEASE_PAGES));
+        assert!(feed.url.starts_with("https://api.github.com/repos/grimoire-notes/grimoire-supernote/releases"));
+        assert!(feed.url.bytes().all(|b| b.is_ascii_graphic()), "the core's fetcher takes no space");
+        // Settings shows Updates for it, though the system keeps installing apps.
+        assert!(!TABLET.sys_services().updates);
+        // The core reads an answer in the API's shape (a trimmed one): the newest beta and release.
+        let answer = br#"[{"tag_name":"v2.4.0-beta.1","draft":false,"prerelease":true,"html_url":"https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v2.4.0-beta.1","body":"The first beta of 2.4.","assets":[{"name":"grimoire-supernote-2.4.0-beta.1.apk"}]},{"tag_name":"v2.3.0","draft":false,"prerelease":false,"html_url":"https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v2.3.0","body":"**Grimoire for Supernote** 2.3.0."}]"#;
+        let got = grimoire::update::update_feed_read(answer, feed).expect("a list of releases");
+        assert_eq!(got.newest(true).map(|r| r.version.as_str()), Some("2.4.0-beta.1"));
+        let stable = got.newest(false).cloned().unwrap_or_default();
+        assert_eq!((stable.version.as_str(), stable.notes.as_str()), ("2.3.0", "Grimoire for Supernote 2.3.0."));
+        assert!(link_word(&stable.page).is_some(), "the page goes to the shell as it is");
+    }
+
     /// The shell's records into the write end of a pipe.
     fn send(fd: i32, records: &[wire::Record]) {
         let mut bytes = Vec::new();
@@ -1015,6 +1150,7 @@ mod tests {
             output_fd: -1,
             told_changed: 0,
             clean_busy: 0,
+            links: false,
         };
         assert_eq!(s.pens.open(), 0);
         let mut ev = InEvent::default();
@@ -1057,7 +1193,7 @@ mod tests {
         let (r, w) = pipe();
         let mut pens = pens::Pens::default();
         (pens.fd, pens.w, pens.h) = (r, 100.0, 100.0);
-        let mut s = State { screen: screen::Screen::default(), pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0, clean_busy: 0 };
+        let mut s = State { screen: screen::Screen::default(), pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0, clean_busy: 0, links: false };
         assert_eq!(s.pens.open(), 0);
         let t = now_ms();
         s.flashes.want(t);
@@ -1203,7 +1339,7 @@ mod tests {
         MAIN_PID.store(unsafe { libc::getpid() }, Relaxed);
         let (mut screen, _gray, _fast, planes) = through_one_plane(64, 48, 0, 0);
         let path = share(&mut screen, "clean-due");
-        let mut s = State { screen, pens: pens::Pens::default(), flashes: flash::Flashes::default(), output_fd: w, told_changed: 0, clean_busy: 0 };
+        let mut s = State { screen, pens: pens::Pens::default(), flashes: flash::Flashes::default(), output_fd: w, told_changed: 0, clean_busy: 0, links: false };
         let whole = Rect { x: 0, y: 0, w: 64, h: 48 };
         s.screen.present(&plain(64, 48, 200), whole, RefreshMode::Ui, false);
         let now = now_ms();
@@ -2101,7 +2237,7 @@ mod tests {
         let (r, w) = pipe();
         let mut pens = pens::Pens::default();
         (pens.fd, pens.w, pens.h) = (r, 100.0, 100.0);
-        let mut s = State { screen: screen::Screen::default(), pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0, clean_busy: 0 };
+        let mut s = State { screen: screen::Screen::default(), pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0, clean_busy: 0, links: false };
         assert_eq!(s.pens.open(), 0);
         let mut ev = InEvent::default();
         assert_eq!(s.screen.lab(), lab::Lab::default());

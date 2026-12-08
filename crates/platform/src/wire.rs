@@ -15,6 +15,7 @@
 //! | 8 HAT | i32 device, u8 axis (0 across, 1 down), i8 value (-1, 0, 1) |
 //! | 9 LAB | the display lab's nine numbers (lab.rs): u8 live ink, two u8 not used any more (0: fast gray's mode and flags until 0.30), u8 cleaning, u8 its mode, u8 its flags, u8 tone, u8 not used any more (0: the Ink of 0.31 and 0.32, retired in 0.33), u8 live ink's flags; a shell of 0.31 sends the first eight (live ink flags 1), of 0.29 or 0.30 the first seven (no ink number: 0) |
 //! | 10 RADIOS | u8 Wi-Fi, u8 Bluetooth: each 0 off, 1 on, 2 not known (the system does not say) |
+//! | 11 LINKS | u8 1 when an app on the system opens https links (a browser), 0 when none does: before every LIFE_RESUME, and after an open that failed |
 //!
 //! A key's scan code is the device's own number for it (the Linux input code), which is what the
 //! core's shortcuts are written in; `device` is the system's id for the keyboard or controller it
@@ -36,6 +37,7 @@ pub const HID: u16 = 7;
 pub const HAT: u16 = 8;
 pub const LAB: u16 = 9;
 pub const RADIOS: u16 = 10;
+pub const LINKS: u16 = 11;
 
 pub const HEADER: usize = 4;
 
@@ -128,6 +130,8 @@ pub enum Record {
     Lab([u8; crate::lab::NUMBERS]),
     /// Whether Wi-Fi and Bluetooth are on, as the system tells the shell (None: it does not say).
     Radios { wifi: Option<bool>, bluetooth: Option<bool> },
+    /// Whether the system has a browser for Settings > Updates' Open, as the shell found it now.
+    Links(bool),
     /// A kind this build does not know, or a payload too short for its kind: skipped.
     Other(u16),
 }
@@ -204,6 +208,7 @@ pub fn parse(buf: &[u8]) -> Option<(Record, usize)> {
         BATTERY if len >= 2 => Record::Battery { percent: p[0] as i8 as i32, charging: p[1] != 0 },
         TURN if len >= 1 => Record::Turn(p[0] & 3),
         RADIOS if len >= 2 => Record::Radios { wifi: radio_of(p[0]), bluetooth: radio_of(p[1]) },
+        LINKS if len >= 1 => Record::Links(p[0] == 1),
         LAB if len >= crate::lab::NUMBERS_BEFORE_INK => match crate::lab::numbers_of(&p[..len.min(crate::lab::NUMBERS)]) {
             Some(n) => Record::Lab(n),
             None => Record::Other(LAB),
@@ -297,6 +302,10 @@ pub fn encode(record: &Record, out: &mut Vec<u8>) {
             out.extend_from_slice(&[radio_byte(*wifi), radio_byte(*bluetooth)]);
             RADIOS
         }
+        Record::Links(on) => {
+            out.push(*on as u8);
+            LINKS
+        }
         Record::Other(kind) => *kind,
     };
     let len = (out.len() - start - HEADER) as u16;
@@ -322,6 +331,8 @@ mod tests {
             Record::Turn(3),
             Record::Radios { wifi: Some(true), bluetooth: Some(false) },
             Record::Radios { wifi: None, bluetooth: Some(true) },
+            Record::Links(true),
+            Record::Links(false),
             Record::Lab([2, 0, 0, 2, 4, 0, 3, 1, 5]),
             Record::Lab(crate::lab::Lab::default().numbers()),
         ];
