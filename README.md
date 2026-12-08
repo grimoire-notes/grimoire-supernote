@@ -6,7 +6,9 @@ Live view, apps and widgets are Grimoire's own: this repo holds only the Android
 the e-ink presenter and the Supernote's platform code, and builds against Grimoire's core as a
 dependency.
 
-**Status: stable on the Supernote Manta.** The latest release is 2.3.1, built on Grimoire's own 2.3.1. The first public release was 2.3.0-beta.1.
+**Status: stable on the Supernote Manta.** The latest stable release is 2.3.1, built on Grimoire's own
+2.3.1. The latest beta is 2.4.0-beta.1, built on Grimoire's own 2.4.0-beta.1. The first public
+release was 2.3.0-beta.1.
 
 **Supported devices:** the Supernote Manta, confirmed and stable. The Supernote Nomad is included
 but not yet considered stable: it has not been tested on a Nomad yet, and feedback is welcome in
@@ -54,8 +56,9 @@ Problems and questions about the Supernote build go to this repo's issues; Grimo
 | `crates/grimoire-tablet/` | Grimoire's program for the tablet: the core's main loop on the tablet's platform, as its own native executable (packaged as `libgrimoire.so`). |
 | `crates/platform/` | The tablet's platform: the core's `platform::Platform` implemented with the e-ink presenter (`screen.rs`) and the shell's input stream (`pens.rs`, `wire.rs`). |
 | `crates/fasteink-sys/` | The vendored e-ink core compiled and bound for Rust. |
-| `crates/fetch/` | The `curl` stand-in the core runs (the tablet has no curl): the core's two argument lists only, its widget fetcher's (https only, the body on stdout) and its app requests' (http and https, the answer in a file, the status code on stdout), curl's exit codes and error line, stdin never read. Packaged as `libgrimoire_fetch.so`; the shell links `filesDir/bin/curl` to it. |
+| `crates/fetch/` | The `curl` stand-in the core runs (the tablet has no curl): the core's two argument lists only, its widget fetcher's (https only, the body on stdout; Settings > Updates' release list goes through it too) and its app requests' (http and https, the answer in a file, the status code on stdout), curl's exit codes and error line, stdin never read. Packaged as `libgrimoire_fetch.so`; the shell links `filesDir/bin/curl` to it. |
 | `crates/inkchild/` | The probe's child program (pipe-fed ink, with timings). |
+| `crates/noteimport/` | Supernote `.note` notebooks as Grimoire notebooks: the reader, the conversion (strokes with their pressure, the template as a paper, titles and links), the `noteimport` CLI for a computer, and the tablet's way in: a `.note` dropped into `Document/Grimoire/import` becomes a notebook at Grimoire's next start, made by the program's `--note-import` child. Its `README.md` has the format as read and what is left out. |
 | `lablauncher/` | The "Grimoire Lab" icon: opens the display lab (below). Not part of the releases. |
 | `probe/` | The probe app used to learn the tablet's display and input. Every action past reading waits for a tap. See `docs/PROBES.md`. |
 | `third_party/fasteink/` | The vendored MIT e-ink region-update core (plain C), unchanged. See `VENDORED.md` there. |
@@ -66,7 +69,7 @@ Problems and questions about the Supernote build go to this repo's issues; Grimo
 
 Grimoire's core is a dependency, never a copy: `core` is a submodule of
 [grimoire-notes/grimoire-scribe](https://github.com/grimoire-notes/grimoire-scribe), at its release
-tag (2.3.1 here).
+tag (2.4.0-beta.1 here).
 
 ```
 git clone --recurse-submodules https://github.com/grimoire-notes/grimoire-supernote.git
@@ -97,6 +100,26 @@ file only and the shell shows it.
 The battery, Wi-Fi and Bluetooth in Grimoire's status bar are what the tablet's system says: the
 shell passes them on (the battery and `RADIOS` records, `wire.rs`), and the platform answers the
 core's `sys_status`.
+
+Settings > Updates says when a newer release of this port is out. The platform names the
+repository's releases on GitHub as the core's release feed (`RELEASE_FEED`, `crates/platform`); the
+core asks it through `crates/fetch` when the page opens (at most once a day, unless the owner taps
+Check or Retry, and never while the system says Wi-Fi is off) and shows the newest release the
+branch takes, with the first lines of its notes. Its Open is the word `@open <address>` to the
+shell, which starts the system's browser on the release's page (`Links.kt`, an `ACTION_VIEW`
+intent). Only pages of this repository's releases (`RELEASE_PAGES`) are ever shown or opened, by
+the core, the platform and the shell each: the core keeps the feed's last answer in the data
+folder, which USB and other apps can write. The shell says whether the system has a browser at the
+program's start (`GRIMOIRE_LINKS`), before every resume and after an open that failed (the `LINKS`
+record); without one, the card shows the page's address and its QR code instead.
+
+Renaming or moving the repository: GitHub's API then names every release's page under the new place
+(its old address still answers, by redirect, with the new pages), and a build refuses pages under no
+start of its `RELEASE_PAGES`: its Settings > Updates says it couldn't check, and its log says how many
+releases it passed over and names the first one's page, which shows the new place. So, before the move, publish a release whose `RELEASE_PAGES` (`crates/platform`)
+and `Links.PAGES` (`Links.kt`, held equal by `the_shell_lists_the_same_release_pages`) list the new
+place beside the current one; its owners then see the releases after the move. A later release can drop
+the old place. Builds older than that release are updated by hand from the new release page.
 
 "Grimoire Lab" (`LabActivity`, Grimoire's icon in negative, a task of its own) holds the display
 lab, for trying the display's settings: how live ink goes (by the core's rule, the default: only
@@ -148,6 +171,7 @@ tools/build-native.sh                   # the Rust programs, into the apps' jniL
 ./gradlew :probe:assembleDebug          # the probe app
 cargo test -p grimoire-platform         # the platform's host tests (the presenter, wire format, pen and touch)
 cargo test -p grimoire-fetch            # the curl stand-in's host tests (both argument lists, exit codes, local http and https servers)
+cargo test -p grimoire-noteimport       # the .note import's host tests (synthetic .note files, the CLI's round trip, the drop folder)
 third_party/fasteink/scripts/test_core.sh   # the e-ink core's desktop checks, no device
 ```
 

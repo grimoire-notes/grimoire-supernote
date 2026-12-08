@@ -178,6 +178,9 @@ pub(crate) struct Pens {
     /// then leaves that radio out)
     pub wifi: Option<bool>,
     pub bluetooth: Option<bool>,
+    /// whether the system has a browser, as the shell last said (wire.rs, LINKS); None before it says,
+    /// when the program's start (GRIMOIRE_LINKS) stands
+    pub links: Option<bool>,
     /// the side strip's keys so far (none of them is anything here: `take`), when the last came
     /// (now_ms, 0 for never; the cover's line says it), and how many turns had the strip's state
     /// written down (`at_turn`)
@@ -240,6 +243,7 @@ impl Default for Pens {
             battery: Battery { percent: -1, charging: false },
             wifi: None,
             bluetooth: None,
+            links: None,
             strip_keys: 0,
             strip_at: 0,
             turns_told: 0,
@@ -305,7 +309,7 @@ const FIT_SPREAD: f64 = 2.25;
 /// both p10s agree (29.9 here; 28.4 to 30.6 there). His p50 and p90 are lower here (35.5 and 40.4
 /// against about 40 and 44 to 47), which makes the pencil narrower and darker (brush.rs,
 /// tilt_size and tilt_opacity), not lighter.
-pub(crate) fn pressure_fit(q: f32) -> f32 {
+pub fn pressure_fit(q: f32) -> f32 {
     // (NaN, and anything at or below 0, is no pressure; 1 and above is full)
     if q.is_nan() || q <= 0.0 {
         return 0.0;
@@ -874,6 +878,7 @@ impl Pens {
                 self.wifi = wifi;
                 self.bluetooth = bluetooth;
             }
+            Record::Links(on) => self.links = Some(on),
             // (no event: lib.rs hands them to the display half with the panel's news, before the
             // resume that follows them is acted on)
             Record::Lab(numbers) => self.lab = Some(numbers),
@@ -1746,6 +1751,11 @@ mod tests {
         send(w, &[Record::Radios { wifi: Some(false), bluetooth: Some(true) }]);
         assert_eq!(p.poll(&mut e, 1000), 0);
         assert_eq!((p.wifi, p.bluetooth), (Some(false), Some(true)));
+        // whether there is a browser, as the shell found it at a resume: read, no event
+        assert_eq!(p.links, None);
+        send(w, &[Record::Links(false)]);
+        assert_eq!(p.poll(&mut e, 1000), 0);
+        assert_eq!(p.links, Some(false));
         // the core's descriptor readable: back at once, and said
         // SAFETY: write reads the byte we own.
         assert_eq!(unsafe { libc::write(ww, b"x".as_ptr() as *const libc::c_void, 1) }, 1);

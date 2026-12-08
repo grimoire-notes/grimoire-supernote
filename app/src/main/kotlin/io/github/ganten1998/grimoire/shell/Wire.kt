@@ -60,6 +60,9 @@ class Wire {
         buffer.putShort(RADIOS).putShort(2).put(wifi.toByte()).put(bluetooth.toByte())
     }
 
+    /** Whether an app on the system opens https links (Links.kt): before every resume, and after an open that failed. */
+    fun links(browser: Boolean) { buffer.putShort(LINKS).putShort(1).put(if (browser) 1 else 0) }
+
     /** How the tablet is held: quarter turns clockwise from upright, 0..3. */
     fun turn(quarters: Int) { buffer.putShort(TURN).putShort(1).put(quarters.toByte()) }
 
@@ -80,6 +83,7 @@ class Wire {
         const val HAT: Short = 8
         const val LAB: Short = 9
         const val RADIOS: Short = 10
+        const val LINKS: Short = 11
 
         const val RADIO_OFF = 0
         const val RADIO_ON = 1

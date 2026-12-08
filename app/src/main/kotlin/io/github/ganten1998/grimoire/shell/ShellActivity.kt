@@ -215,6 +215,8 @@ class ShellActivity : Activity(), Core.Listener {
             wire.lab(lab)
             // (the radios as last heard, in case the core missed a change while away)
             wire.radios(wifiOn, bluetoothOn)
+            // (whether there is a browser for Settings > Updates' Open: one can only go while the app is away)
+            wire.links(Links.browser(this))
             wire.life(Wire.LIFE_RESUME); core.send(wire)
         }
         watchTurn(true)
@@ -403,6 +405,14 @@ class ShellActivity : Activity(), Core.Listener {
     override fun onAwake(keep: Boolean) {
         if (keep) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    // Settings > Updates' Open: the browser comes in front with the release's page, and the core hears
+    // of the pause and the resume as of any other app's. When it did not open, the core hears there is no
+    // browser, so the next Open falls to the address and its QR code; the card keeps them until Updates is
+    // opened again, and offers Open then when a resume has found a browser since.
+    override fun onOpen(url: String) {
+        if (!Links.open(this, url) && core.running) { wire.links(false); core.send(wire) }
     }
 
     override fun onDamage(r: Rect) {

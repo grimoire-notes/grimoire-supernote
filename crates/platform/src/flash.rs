@@ -56,15 +56,16 @@
 //!    resting on the strip sends them all the time: pens.rs). A flash the system's window covers
 //!    waits under it (lib.rs, panel_ours) and starts its burst again when the window is gone
 //!    (`exposed`), so it follows the exposure's repaint instead of going out while the system takes
-//!    its window away. A region clean is asked again once it is staged, just before the driver's
-//!    call (lib.rs, clean_due): the system's word read meanwhile stops it there, and so does a touch
-//!    at the right edge or the top edge, where the system's slides start, that holds it as the gate
-//!    would after the stop (`finger_since_said`); a finger anywhere else does not, since a stop
-//!    costs the panel's record. The flash then waits for that touch at the gate (the end of one at
-//!    the top edge also while a later touch elsewhere is down), and past the cap its first stop since
-//!    the tip last touched counts TOUCH_PAST_CAP_MS from the stop, however late past the cap the
-//!    word was, so the touch that stopped it holds it to its own end (`stopped`). And each cover
-//!    read is written down with what was going on (`system_came`).
+//!    its window away. A region clean is asked again after each strip of its staging, the last time
+//!    once it is staged, just before the driver's call (lib.rs, clean_due): the system's word read
+//!    meanwhile stops it there, and so does a touch at the right edge or the top edge, where the
+//!    system's slides start, that holds it as the gate would after the stop (`finger_since_said`);
+//!    a finger anywhere else does not, nor does the pen, since a stop costs the panel's record. The
+//!    flash then waits for that touch at the gate (the end of one at the top edge also while a later
+//!    touch elsewhere is down), and past the cap its first stop since the tip last touched counts
+//!    TOUCH_PAST_CAP_MS from the stop, however late past the cap the word was, so the touch that
+//!    stopped it holds it to its own end (`stopped`). And each cover read is written down with what
+//!    was going on (`system_came`).
 //!
 //! Every flash said is written down with how long the pen held it and when the tip last touched,
 //! beside the shell's line for the call (same clock), so the log shows each of the gate's choices.
@@ -623,14 +624,14 @@ impl Flashes {
         true
     }
 
-    /// The word `poll` just gave, asked again once its region clean is staged, just before the
-    /// driver's call (lib.rs, clean_due; the module's notes, 4): why it must not go now, when a
-    /// touch at the right edge or the top edge (`edges`, where the system's side menu and status bar
-    /// start) holds it as it would at the gate: one down there for less than EDGE_DOWN_MS (one that
-    /// came down in the staging may be the start of either), or the end of one. A finger anywhere
-    /// else is not asked, nor is the pen: a region clean meets them without harm (the module's last
-    /// note), and a clean stopped there costs the panel's record (screen.rs, `region_clean_with`),
-    /// which live ink by the rule needs.
+    /// The word `poll` just gave, asked again after each strip of its region clean's staging and
+    /// once it is staged, just before the driver's call (lib.rs, clean_due; the module's notes, 4):
+    /// why it must not go now, when a touch at the right edge or the top edge (`edges`, where the
+    /// system's side menu and status bar start) holds it as it would at the gate: one down there for
+    /// less than EDGE_DOWN_MS (one that came down in the staging may be the start of either), or the
+    /// end of one. A finger anywhere else is not asked, nor is the pen: a region clean meets them
+    /// without harm (the module's last note), and a clean stopped there costs the panel's record
+    /// (screen.rs, `region_clean_with`), which live ink by the rule needs.
     ///
     /// The wait is the one the gate would count on after a stop now: `poll`'s, counted on through the
     /// staging (a tip that lands meanwhile does not count it again, and a hand resting at an edge,

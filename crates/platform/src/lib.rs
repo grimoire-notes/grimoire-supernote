@@ -19,6 +19,11 @@
 //! core's own Ink edges setting since 0.33. The shell names them at the start (GRIMOIRE_LAB) and at
 //! every resume (wire.rs, LAB).
 //!
+//! Settings > Updates checks the port's releases (RELEASE_FEED, through the core's fetcher, which is
+//! crates/fetch here), and its Open is the word "open" to the shell, which starts the system's browser
+//! on one of the port's own release pages (RELEASE_PAGES, `sys_open_link`), where the shell said that
+//! there is one (Config::links at the start, the LINKS record at every resume since).
+//!
 //! The program that links this (crates/grimoire-tablet) calls `configure`, registers `TABLET` with
 //! the core and runs the core's main loop. All state is the main thread's, as the core's own is.
 
@@ -31,6 +36,10 @@ mod pens;
 mod penstats;
 mod screen;
 mod trace;
+
+/// The tip's raw pressure as the core is given it (pens.rs): also what an imported stroke's pressure goes
+/// through (crates/noteimport), so a stroke written with the tablet's own notes app comes in as Grimoire's own.
+pub use pens::pressure_fit;
 
 use grimoire::platform::Platform;
 use grimoire::prelude::*;
@@ -57,6 +66,10 @@ pub struct Config {
     pub output_fd: i32,
     /// The display lab's numbers as the shell keeps them (GRIMOIRE_LAB, lab.rs), if it named any.
     pub lab: Option<String>,
+    /// The system has an app that opens https links, a browser (GRIMOIRE_LINKS=1): Settings > Updates'
+    /// Open hands it the release's page (`sys_open_link`). Without one the core shows the page's address
+    /// and its QR code instead.
+    pub links: bool,
 }
 
 struct State {
@@ -69,6 +82,8 @@ struct State {
     told_changed: u32,
     /// region cleans in a row the driver's queue would not take (`clean_due`)
     clean_busy: u8,
+    /// the system opens https links (Config::links)
+    links: bool,
 }
 
 thread_local! {
@@ -79,6 +94,7 @@ thread_local! {
         output_fd: -1,
         told_changed: 0,
         clean_busy: 0,
+        links: false,
     });
 }
 
@@ -181,12 +197,14 @@ fn flash_round_at(s: &mut State, now: u32) {
 /// went out, the gate is told (flash.rs, `not_a_flash`): no window, no repair, and the log says
 /// "a region clean said" where it would say "a flash said".
 ///
-/// Staging a region clean takes its time (the whole panel 79 to 149 ms on the Manta, 2026-12-01),
-/// so the shell's records are read once more when it is staged, just before the driver's call
-/// (`staged_news`): the system's window coming over the app, the panel going or coming back, or a
-/// finger at the right edge or the top edge stops it there (flash.rs, the notes, 4). Nothing goes
-/// out then, the word to the shell neither, and the flash waits again as it was (flash.rs,
-/// `stopped`).
+/// Staging a region clean takes its time (the whole panel 84 to 112 ms on the Manta, 2026-12-07),
+/// so it is staged in strips (screen.rs, CLEAN_STRIP_ROWS), and the shell's records are read after
+/// each and once more when it is staged, just before the driver's call (`staged_news`): the pen's
+/// samples reach the core's hooks as they come (Live view's pen viewers waited out the whole
+/// staging through 2.3.1+wave.1), and the system's window coming over the app, the panel going or
+/// coming back, the display lab's tone or cleaning changing, or a finger at the right edge or the
+/// top edge stops it there (flash.rs, the notes, 4). Nothing goes out then, the word to the shell
+/// neither, and the flash waits again as it was (flash.rs, `stopped`).
 fn clean_due(s: &mut State, now: u32) {
     let lab = s.screen.lab();
     let mut flash = lab.says_flash();
@@ -196,7 +214,7 @@ fn clean_due(s: &mut State, now: u32) {
     let State { screen, pens, flashes, .. } = s;
     let mut stopped_for = String::new();
     let cleaned = screen.region_clean_with(&mut || {
-        let why = staged_news(pens, flashes, since(now));
+        let why = staged_news(pens, flashes, lab, since(now));
         if let Some(why) = why.as_ref() {
             stopped_for.clone_from(why);
         }
@@ -237,19 +255,37 @@ fn clean_due(s: &mut State, now: u32) {
     }
 }
 
-/// A region clean is staged and about to go to the driver at `now` (`clean_due`): the shell's
-/// records read (no wait), and why it must not go, if it must not. Any news of the panel stops it:
-/// the system's window came over the app, or the panel went away or came back (the gate opened
-/// with none of that: panel_news had just passed it all on, and the round runs only while the
-/// panel is the app's). So does a finger at the right edge or the top edge, down or lifted, that
-/// holds it under the gate's rules (flash.rs, `finger_since_said`): the start of a slide or a swipe
-/// the system may take for its side menu or its status bar. A finger anywhere else does not (a
-/// palm landing before the tip, a tap on the page: the system starts nothing there, and a stop
-/// costs the panel's record), nor does the pen.
-fn staged_news(pens: &mut pens::Pens, flashes: &flash::Flashes, now: u32) -> Option<String> {
+/// A strip of a region clean is staged, and the clean goes to the driver at `now` once the last is
+/// (`clean_due`): the shell's records read (no wait), and why it must not go, if it must not. The
+/// read is the one the work pump makes (`pump`), through the hold of the State the clean runs in
+/// (input_poll's): what came is queued for the core, each pen sample handed to its sample hook, and
+/// the batch hook runs at the read's end (pens.rs, `read`), which wakes Live view's pen viewers.
+///
+/// Any news of the panel stops it: the system's window came over the app, or the panel went away
+/// or came back (the gate opened with none of that: panel_news had just passed it all on, and the
+/// round runs only while the panel is the app's). So do the display lab's numbers, when they change
+/// the tone or the cleaning of `in_force`, the lab the clean is staged by (they come before a
+/// resume, which stops it anyway). So does a finger at the right edge or the top edge, down or
+/// lifted, that holds it under the gate's rules (flash.rs, `finger_since_said`): the start of a
+/// slide or a swipe the system may take for its side menu or its status bar. A finger anywhere else
+/// does not (a palm landing before the tip, a tap on the page: the system starts nothing there, and
+/// a stop costs the panel's record), nor does the pen: its samples are read and handed on, and the
+/// clean goes on.
+///
+/// The news is only looked at here, not passed on: the loop's next `panel_news` does that after the
+/// stop, in its own order (a sleep forgets the flash the stop puts back: flash.rs, `stopped`,
+/// `slept`). So nothing of the screen moves under the rows staged so far, which is what the settle's
+/// stamp checks between its strips (`settle_with`).
+fn staged_news(pens: &mut pens::Pens, flashes: &flash::Flashes, in_force: lab::Lab, now: u32) -> Option<String> {
     pens.read();
     if pens.away || pens.covered || pens.system_drew || pens.paused || pens.resumed {
         return Some("the system's window came over the app, or the panel went away or came back".to_string());
+    }
+    if pens.lab.is_some_and(|numbers| {
+        let lab = lab::Lab::from_numbers(numbers).0;
+        (lab.tone, lab.clean) != (in_force.tone, in_force.clean)
+    }) {
+        return Some("the display lab's tone or cleaning changed".to_string());
     }
     flashes.finger_since_said(now, &pens.at_edges(now))
 }
@@ -360,6 +396,7 @@ pub fn configure(c: Config) {
         s.pens.w = c.w.max(1) as f32;
         s.pens.h = c.h.max(1) as f32;
         s.output_fd = c.output_fd;
+        s.links = c.links;
         // The display lab's settings from the start (written down once here, and at every change).
         let lab = match c.lab.as_deref() {
             None => lab::Lab::default(),
@@ -382,6 +419,35 @@ pub fn configure(c: Config) {
     OUT_FD.store(c.output_fd, Relaxed);
     // SAFETY: getpid has no preconditions.
     MAIN_PID.store(unsafe { libc::getpid() }, Relaxed);
+}
+
+/// Where the port's releases are announced, for Settings > Updates (the core's release feed,
+/// update.rs): the repository's releases on GitHub, newest first, as its API lists them. The core asks
+/// it with its fetcher, `curl`, which is crates/fetch here (https only, a generic User-Agent), when the
+/// page opens, at most once a day unless the owner taps Check or Retry. Twenty releases cover the
+/// betas between two releases; the unauthenticated API takes 60 requests an hour from one address.
+pub const RELEASE_FEED: &str = "https://api.github.com/repos/grimoire-notes/grimoire-supernote/releases?per_page=20";
+
+/// What the pages of the port's releases start with: the only pages Settings > Updates shows or opens
+/// (`ReleaseFeed::pages`; the shell's Links.kt lists the same, and a test holds the two together). The
+/// core keeps the feed's last answer in the data folder, which USB and other apps can write, and passes
+/// over any release elsewhere. GitHub's API names the repository's current place only (the releases'
+/// pages read through its old ganten1998 address are under grimoire-notes), so the old place is not
+/// listed. Before the repository moves again, a release lists the new place here beside this one
+/// (README, Renaming or moving the repository).
+pub const RELEASE_PAGES: &[&str] = &["https://github.com/grimoire-notes/grimoire-supernote/releases/"];
+
+/// The word that asks the shell to open `url` in the system's browser ("open https://..."), or None
+/// for an address the shell must not be handed: anything but a page of the port's releases (under one
+/// of RELEASE_PAGES, a plain path after it: the core's update_page_in; at most its 200 bytes, so one
+/// line with no space).
+fn link_word(url: &str) -> Option<String> {
+    RELEASE_PAGES.iter().any(|start| grimoire::update::update_page_in(start, url)).then(|| format!("open {url}"))
+}
+
+/// Whether the system has a browser: what the shell said at the last resume (LINKS), else at the start.
+fn links_now(s: &State) -> bool {
+    s.pens.links.unwrap_or(s.links)
 }
 
 /// The process that called `configure`: the only one that says words to the shell.
@@ -828,7 +894,8 @@ impl Platform for Tablet {
     }
     // The system joins networks, pairs keyboards and controllers and installs apps here, KOReader is
     // not this app's host, and the pen and the fingers arrive as screen pixels: Settings has no
-    // row or button for any of the five (and for sleep, below).
+    // row or button for any of the five (and for sleep, below). Updates is there all the same, for
+    // the release feed (sys_release_feed).
     fn sys_services(&self) -> Services {
         // The system owns sleep: it turns the screen off on its own clock and shows its own picture
         // while away, and Grimoire cannot ask it to sleep, so Grimoire's sleep screen and its timer
@@ -838,6 +905,27 @@ impl Platform for Tablet {
     // What the core's texts say in place of "Kindle".
     fn sys_device_name(&self) -> &'static str {
         "Supernote"
+    }
+    // The APK is sideloaded from the repository's releases, and the system has no updater for it:
+    // Settings > Updates checks the releases and says when a newer one is out (RELEASE_FEED).
+    fn sys_release_feed(&self) -> Option<grimoire::update::ReleaseFeed> {
+        Some(grimoire::update::ReleaseFeed { url: RELEASE_FEED, pages: RELEASE_PAGES })
+    }
+    // The shell says whether the system has a browser at the start (GRIMOIRE_LINKS) and again before
+    // every resume (LINKS): a browser can only go while the app is away. An open that failed says no
+    // too, so the next Open falls to the address and its QR code.
+    fn sys_opens_links(&self) -> bool {
+        with(|s| links_now(s))
+    }
+    // The word to the shell, which starts the browser with the address (an ACTION_VIEW intent): true
+    // once the word went out whole, for a page of the port's releases alone.
+    fn sys_open_link(&self, url: &str) -> bool {
+        let Some(word) = link_word(url) else {
+            qlog_str("links: not a page of the port's releases: not handed to the shell");
+            return false;
+        };
+        let (links, fd) = with(|s| (links_now(s), s.output_fd));
+        links && write_word(fd, &word)
     }
 }
 
@@ -957,6 +1045,77 @@ mod tests {
         close(w);
     }
 
+    #[test]
+    fn a_link_goes_to_the_shell_as_one_word_and_only_a_page_of_the_ports_releases() {
+        assert_eq!(link_word("https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v2.4.0").as_deref(), Some("open https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v2.4.0"));
+        for bad in ["", "https://", "http://example.com/", "file:///sdcard/a.apk", "intent://x#Intent;end", "https://a b/", "https://a/\nflash", "https://a/\u{e9}",
+            // (an https page anywhere else: what a planted cache in the shared storage would name)
+            "https://elsewhere.example/grimoire.apk", "https://github.com/someone/grimoire-supernote/releases/tag/v9",
+            "https://github.com/grimoire-notes/grimoire-supernote/releases/", "http://github.com/grimoire-notes/grimoire-supernote/releases/tag/v9",
+            "https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v9 x", "https://github.com.evil.example/grimoire-notes/grimoire-supernote/releases/tag/v9",
+            // (a path a browser would read as a page above the releases)
+            "https://github.com/grimoire-notes/grimoire-supernote/releases/../../evil/app",
+            "https://github.com/grimoire-notes/grimoire-supernote/releases/%2e%2e/%2e%2e/evil/app"] {
+            assert_eq!(link_word(bad), None, "{bad:?}");
+        }
+        assert!(link_word(&format!("{}{}", RELEASE_PAGES[0], "x".repeat(200))).is_none());
+        let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (r, w) = pipe();
+        // SAFETY: getpid has no preconditions.
+        MAIN_PID.store(unsafe { libc::getpid() }, Relaxed);
+        let page = "https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v2.4.0";
+        // Without a browser the platform says so, and opens nothing.
+        with(|s| (s.links, s.output_fd) = (false, w));
+        assert!(!TABLET.sys_opens_links());
+        assert!(!TABLET.sys_open_link(page));
+        assert_eq!(drain(r), "");
+        with(|s| s.links = true);
+        assert!(TABLET.sys_opens_links());
+        assert!(TABLET.sys_open_link(page));
+        assert_eq!(drain(r), format!("@open {page}\n"));
+        assert!(!TABLET.sys_open_link("http://example.com/"));
+        assert!(!TABLET.sys_open_link("https://elsewhere.example/grimoire.apk"));
+        assert_eq!(drain(r), "");
+        // The shell's word at a resume, or after an open that failed, outweighs the start's: no browser
+        // now, and Open falls to the address and its code.
+        with(|s| s.pens.links = Some(false));
+        assert!(!TABLET.sys_opens_links());
+        assert!(!TABLET.sys_open_link(page));
+        assert_eq!(drain(r), "");
+        with(|s| (s.links, s.pens.links) = (false, Some(true)));
+        assert!(TABLET.sys_opens_links());
+        with(|s| (s.links, s.pens.links, s.output_fd) = (false, None, -1));
+        close(r);
+        close(w);
+    }
+
+    /// The shell opens only what the platform hands it, by the same list (Links.kt, PAGES): each start of
+    /// RELEASE_PAGES is in it, and it has no other.
+    #[test]
+    fn the_shell_lists_the_same_release_pages() {
+        let shell = include_str!("../../../app/src/main/kotlin/io/github/ganten1998/grimoire/shell/Links.kt");
+        let list = shell.split_once("val PAGES = listOf(").and_then(|(_, rest)| rest.split_once(')')).map(|(l, _)| l).expect("Links.PAGES");
+        let starts: Vec<&str> = list.split(',').map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty()).collect();
+        assert_eq!(starts, RELEASE_PAGES, "Links.kt's PAGES and RELEASE_PAGES must name the same places");
+    }
+
+    #[test]
+    fn the_release_feed_is_the_repositorys_releases_over_https() {
+        let feed = TABLET.sys_release_feed().expect("a feed");
+        assert_eq!((feed.url, feed.pages), (RELEASE_FEED, RELEASE_PAGES));
+        assert!(feed.url.starts_with("https://api.github.com/repos/grimoire-notes/grimoire-supernote/releases"));
+        assert!(feed.url.bytes().all(|b| b.is_ascii_graphic()), "the core's fetcher takes no space");
+        // Settings shows Updates for it, though the system keeps installing apps.
+        assert!(!TABLET.sys_services().updates);
+        // The core reads an answer in the API's shape (a trimmed one): the newest beta and release.
+        let answer = br#"[{"tag_name":"v2.4.0-beta.1","draft":false,"prerelease":true,"html_url":"https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v2.4.0-beta.1","body":"The first beta of 2.4.","assets":[{"name":"grimoire-supernote-2.4.0-beta.1.apk"}]},{"tag_name":"v2.3.0","draft":false,"prerelease":false,"html_url":"https://github.com/grimoire-notes/grimoire-supernote/releases/tag/v2.3.0","body":"**Grimoire for Supernote** 2.3.0."}]"#;
+        let got = grimoire::update::update_feed_read(answer, feed).expect("a list of releases");
+        assert_eq!(got.newest(true).map(|r| r.version.as_str()), Some("2.4.0-beta.1"));
+        let stable = got.newest(false).cloned().unwrap_or_default();
+        assert_eq!((stable.version.as_str(), stable.notes.as_str()), ("2.3.0", "Grimoire for Supernote 2.3.0."));
+        assert!(link_word(&stable.page).is_some(), "the page goes to the shell as it is");
+    }
+
     /// The shell's records into the write end of a pipe.
     fn send(fd: i32, records: &[wire::Record]) {
         let mut bytes = Vec::new();
@@ -991,6 +1150,7 @@ mod tests {
             output_fd: -1,
             told_changed: 0,
             clean_busy: 0,
+            links: false,
         };
         assert_eq!(s.pens.open(), 0);
         let mut ev = InEvent::default();
@@ -1033,7 +1193,7 @@ mod tests {
         let (r, w) = pipe();
         let mut pens = pens::Pens::default();
         (pens.fd, pens.w, pens.h) = (r, 100.0, 100.0);
-        let mut s = State { screen: screen::Screen::default(), pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0, clean_busy: 0 };
+        let mut s = State { screen: screen::Screen::default(), pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0, clean_busy: 0, links: false };
         assert_eq!(s.pens.open(), 0);
         let t = now_ms();
         s.flashes.want(t);
@@ -1179,7 +1339,7 @@ mod tests {
         MAIN_PID.store(unsafe { libc::getpid() }, Relaxed);
         let (mut screen, _gray, _fast, planes) = through_one_plane(64, 48, 0, 0);
         let path = share(&mut screen, "clean-due");
-        let mut s = State { screen, pens: pens::Pens::default(), flashes: flash::Flashes::default(), output_fd: w, told_changed: 0, clean_busy: 0 };
+        let mut s = State { screen, pens: pens::Pens::default(), flashes: flash::Flashes::default(), output_fd: w, told_changed: 0, clean_busy: 0, links: false };
         let whole = Rect { x: 0, y: 0, w: 64, h: 48 };
         s.screen.present(&plain(64, 48, 200), whole, RefreshMode::Ui, false);
         let now = now_ms();
@@ -1272,15 +1432,21 @@ mod tests {
     /// planes', the shared screen's path.)
     #[allow(clippy::type_complexity)]
     fn through_the_driver(name: &str) -> (State, i32, i32, *mut screen::tests::StandIn, *mut screen::tests::StandIn, std::path::PathBuf) {
+        through_the_driver_of(name, 64, 48)
+    }
+
+    /// `through_the_driver` with a screen of w x h.
+    #[allow(clippy::type_complexity)]
+    fn through_the_driver_of(name: &str, sw: i32, sh: i32) -> (State, i32, i32, *mut screen::tests::StandIn, *mut screen::tests::StandIn, std::path::PathBuf) {
         use screen::tests::{plain, share, through_one_plane};
         let (r, w) = pipe();
-        let (mut screen, gray, _fast, planes) = through_one_plane(64, 48, 0, 0);
+        let (mut screen, gray, _fast, planes) = through_one_plane(sw, sh, 0, 0);
         let path = share(&mut screen, name);
         screen.set_lab(lab::Lab::default());
-        screen.present(&plain(64, 48, 200), Rect { x: 0, y: 0, w: 64, h: 48 }, RefreshMode::Ui, false);
+        screen.present(&plain(sw, sh, 200), Rect { x: 0, y: 0, w: sw, h: sh }, RefreshMode::Ui, false);
         let mut pens = pens::Pens::default();
         (pens.fd, pens.w, pens.h, pens.dpi) = (r, 1920.0, 2560.0, 300.0);
-        let mut s = State { screen, pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0, clean_busy: 0 };
+        let mut s = State { screen, pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0, clean_busy: 0, links: false };
         assert_eq!(s.pens.open(), 0);
         assert!(s.screen.picture_known());
         (s, w, r, gray, planes, path)
@@ -1557,6 +1723,145 @@ mod tests {
         close(w);
         close(wr);
         close(ww);
+    }
+
+    // ---- the clean's strips (screen.rs, region_clean_with; `staged_news`) ----
+
+    /// What the pens' hooks saw while a clean was staged in strips: at each read (the batch hook),
+    /// the watched byte of the stand-ins' buffer (`at`) and the driver's calls so far; the read each
+    /// pen sample came in (the sample hook, from 1); and a record the batch hook sends to the shell's
+    /// pipe at its read of that number, as though it came while the next strip was staged.
+    struct Rig {
+        gray: *mut screen::tests::StandIn,
+        planes: *mut screen::tests::StandIn,
+        at: usize,
+        reads: Vec<(u8, usize)>,
+        samples: Vec<usize>,
+        send: Option<(usize, i32, wire::Record)>,
+    }
+
+    thread_local! {
+        static RIG: RefCell<Option<Rig>> = const { RefCell::new(None) };
+    }
+
+    fn rig_batch() {
+        RIG.with(|r| {
+            let mut r = r.borrow_mut();
+            let Some(rig) = r.as_mut() else { return };
+            rig.reads.push((screen::tests::buf_at(rig.gray, rig.at), screen::tests::took(rig.planes).len()));
+            let n = rig.reads.len();
+            if let Some((_, fd, record)) = rig.send.take_if(|(at, ..)| *at == n) {
+                send(fd, &[record]);
+            }
+        });
+    }
+
+    fn rig_sample(_e: &mut InEvent) {
+        RIG.with(|r| {
+            if let Some(rig) = r.borrow_mut().as_mut() {
+                rig.samples.push(rig.reads.len() + 1);
+            }
+        });
+    }
+
+    /// A State through the driver with a screen of 64 x 300 (five strips, the last of 44 rows)
+    /// whose shared screen holds another gray (100) than the panel was told (200), the pens' hooks
+    /// on the rig, and the byte watched the first of the last strip's (the State, the pipe's write
+    /// end, its read end, the planes' stand-in, the shared screen's path, the byte's value before
+    /// the staging and after).
+    #[allow(clippy::type_complexity)]
+    fn rigged(name: &str, send: Option<(usize, wire::Record)>) -> (State, i32, i32, *mut screen::tests::StandIn, std::path::PathBuf, u8, u8) {
+        let (mut s, w, r, gray, planes, path) = through_the_driver_of(name, 64, 300);
+        screen::tests::shared_bytes(&mut s.screen).fill(255 - 100);
+        let at = (4 * screen::CLEAN_STRIP_ROWS * 1920 + 10) as usize;
+        let before = screen::tests::buf_at(gray, at);
+        assert_eq!((before, (300 + screen::CLEAN_STRIP_ROWS - 1) / screen::CLEAN_STRIP_ROWS), (200 >> 4, 5));
+        s.pens.batch_hook = Some(rig_batch);
+        s.pens.sample_hook = Some(rig_sample);
+        RIG.set(Some(Rig { gray, planes, at, reads: Vec::new(), samples: Vec::new(), send: send.map(|(at, record)| (at, w, record)) }));
+        (s, w, r, planes, path, before, 100 >> 4)
+    }
+
+    #[test]
+    fn the_pens_are_read_after_each_strip_of_a_clean_and_their_samples_handed_on_before_the_drivers_call() {
+        use screen::tests::took;
+        let hover = wire::Record::Pen(wire::Pen { action: wire::PEN_HOVER, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 900.0, y: 1500.0, pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, t_ns: 2 });
+        // the pen comes near as the third strip is staged: its sample is handed on, and the clean
+        // goes on (the pen stops nothing: `staged_news`)
+        let (mut s, w, r, planes, path, before, staged) = rigged("strips", Some((2, hover)));
+        let cleans = took(planes).len();
+        let now = now_ms();
+        s.flashes.want(now.wrapping_sub(400));
+        let pen = s.pens.pen_now(now);
+        assert!(s.flashes.poll(now, &pen, false));
+        clean_due(&mut s, now);
+        let rig = RIG.take().unwrap();
+        // one read after each of the five strips, each before the driver's call; the last strip
+        // staged only before the fifth
+        let unstaged = (before, cleans);
+        assert_eq!(rig.reads, vec![unstaged, unstaged, unstaged, unstaged, (staged, cleans)]);
+        // the sample sent at the second read was handed to the hook at the third, two strips and
+        // the driver's call before the clean was over
+        assert_eq!(rig.samples, vec![3]);
+        assert_eq!(took(planes).len(), cleans + 1, "{:?}", s.flashes.notes);
+        assert!(s.screen.picture_known(), "the record holds");
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+        close(r);
+        close(w);
+    }
+
+    #[test]
+    fn news_read_between_the_cleans_strips_stops_it_there_with_the_rest_unstaged() {
+        use screen::tests::{buf_at, took};
+        let news = "the system's window came over the app, or the panel went away or came back";
+        let labs = "the display lab's tone or cleaning changed";
+        let lab_of = |lab: lab::Lab| wire::Record::Lab(lab.numbers());
+        let hover = wire::Record::Pen(wire::Pen { action: wire::PEN_HOVER, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 900.0, y: 1500.0, pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, t_ns: 2 });
+        let cases: [(&str, wire::Record, Option<&str>); 8] = [
+            ("the cover", wire::Record::Life(wire::LIFE_COVERED), Some(news)),
+            ("a sleep", wire::Record::Life(wire::LIFE_PAUSE), Some(news)),
+            ("the lab's tone", lab_of(lab::Lab { tone: lab::Tone::Darker(1), ..lab::Lab::default() }), Some(labs)),
+            ("the lab's cleaning", lab_of(lab::Lab { clean: lab::Clean::Region { mode: 4, flags: 0 }, ..lab::Lab::default() }), Some(labs)),
+            ("a finger down at the right edge", finger_at(wire::TOUCH_DOWN, 1900.0, 1300.0), Some("a finger at the right edge or the top edge")),
+            // (the pen stops nothing, and how live ink goes is none of the clean's)
+            ("the pen near", hover, None),
+            ("the lab's live ink", lab_of(lab::Lab { live: lab::Live::Split, ..lab::Lab::default() }), None),
+            ("a finger down mid-panel", finger_at(wire::TOUCH_DOWN, 900.0, 1300.0), None),
+        ];
+        for (what, record, stopped) in cases {
+            let (mut s, w, r, planes, path, before, staged) = rigged("strips-news", Some((2, record)));
+            let at = RIG.with(|r| r.borrow().as_ref().unwrap().at);
+            let gray = RIG.with(|r| r.borrow().as_ref().unwrap().gray);
+            let cleans = took(planes).len();
+            let now = now_ms();
+            s.flashes.want(now.wrapping_sub(400));
+            let pen = s.pens.pen_now(now);
+            assert!(s.flashes.poll(now, &pen, false), "{what}");
+            clean_due(&mut s, now);
+            let rig = RIG.take().unwrap();
+            let unstaged = (before, cleans);
+            match stopped {
+                Some(why) => {
+                    // read at the third look, after the third strip: the last two never staged
+                    assert_eq!(rig.reads, vec![unstaged; 3], "{what}");
+                    assert_eq!((took(planes).len(), buf_at(gray, at)), (cleans, before), "{what}: no driver call");
+                    let line = format!("display: a region clean stopped before the driver ({why}) at {now} ms");
+                    assert!(s.flashes.notes.iter().any(|l| l.starts_with(&line)), "{what}: {:?}", s.flashes.notes);
+                    assert!(!s.screen.picture_known(), "{what}: the plane has the grays staged so far");
+                    assert!(s.flashes.wake_in(now, &flash::PenNow::default(), false).is_some(), "{what}: still owed");
+                }
+                None => {
+                    assert_eq!(rig.reads, vec![unstaged, unstaged, unstaged, unstaged, (staged, cleans)], "{what}");
+                    assert_eq!(took(planes).len(), cleans + 1, "{what}: sent ({:?})", s.flashes.notes);
+                    assert!(s.screen.picture_known(), "{what}: the record holds");
+                }
+            }
+            drop(s);
+            let _ = std::fs::remove_file(&path);
+            close(r);
+            close(w);
+        }
     }
 
     #[test]
@@ -1932,7 +2237,7 @@ mod tests {
         let (r, w) = pipe();
         let mut pens = pens::Pens::default();
         (pens.fd, pens.w, pens.h) = (r, 100.0, 100.0);
-        let mut s = State { screen: screen::Screen::default(), pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0, clean_busy: 0 };
+        let mut s = State { screen: screen::Screen::default(), pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0, clean_busy: 0, links: false };
         assert_eq!(s.pens.open(), 0);
         let mut ev = InEvent::default();
         assert_eq!(s.screen.lab(), lab::Lab::default());

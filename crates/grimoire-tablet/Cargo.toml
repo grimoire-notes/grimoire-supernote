@@ -15,6 +15,9 @@ path = "src/main.rs"
 [dependencies]
 grimoire = { path = "../../core/rust", features = ["external-platform"] }
 grimoire-platform = { path = "../platform" }
+# Supernote .note files dropped into import/ made notebooks, by a child of this program at its start
+# (crates/noteimport, src/scan.rs).
+grimoire-noteimport = { path = "../noteimport" }
 # The shell's pipes moved off 0 and 1 at the start, and a worker's fault signals (src/main.rs).
 libc = "0.2"
 
