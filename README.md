@@ -56,6 +56,7 @@ Problems and questions about the Supernote build go to this repo's issues; Grimo
 | `crates/fasteink-sys/` | The vendored e-ink core compiled and bound for Rust. |
 | `crates/fetch/` | The `curl` stand-in the core runs (the tablet has no curl): the core's two argument lists only, its widget fetcher's (https only, the body on stdout) and its app requests' (http and https, the answer in a file, the status code on stdout), curl's exit codes and error line, stdin never read. Packaged as `libgrimoire_fetch.so`; the shell links `filesDir/bin/curl` to it. |
 | `crates/inkchild/` | The probe's child program (pipe-fed ink, with timings). |
+| `crates/noteimport/` | Supernote `.note` notebooks as Grimoire notebooks: the reader, the conversion (strokes with their pressure, the template as a paper, titles and links), the `noteimport` CLI for a computer, and the tablet's way in: a `.note` dropped into `Document/Grimoire/import` becomes a notebook at Grimoire's next start, made by the program's `--note-import` child. Its `README.md` has the format as read and what is left out. |
 | `lablauncher/` | The "Grimoire Lab" icon: opens the display lab (below). Not part of the releases. |
 | `probe/` | The probe app used to learn the tablet's display and input. Every action past reading waits for a tap. See `docs/PROBES.md`. |
 | `third_party/fasteink/` | The vendored MIT e-ink region-update core (plain C), unchanged. See `VENDORED.md` there. |
@@ -148,6 +149,7 @@ tools/build-native.sh                   # the Rust programs, into the apps' jniL
 ./gradlew :probe:assembleDebug          # the probe app
 cargo test -p grimoire-platform         # the platform's host tests (the presenter, wire format, pen and touch)
 cargo test -p grimoire-fetch            # the curl stand-in's host tests (both argument lists, exit codes, local http and https servers)
+cargo test -p grimoire-noteimport       # the .note import's host tests (synthetic .note files, the CLI's round trip, the drop folder)
 third_party/fasteink/scripts/test_core.sh   # the e-ink core's desktop checks, no device
 ```
 

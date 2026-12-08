@@ -24,6 +24,11 @@
 //! The shell's two pipes do not stay on 0 and 1 (`move_pipes`): the program takes them to numbers
 //! above 2 at its start, so the end of this process is the end of the shell's stdout, whatever
 //! children it leaves running.
+//!
+//! When a Supernote `.note` waits in the data root's `import/`, the program starts itself again with
+//! `--note-import` beside the core (crates/noteimport, src/scan.rs): that child makes each such file a
+//! notebook, under the core's import lock (taken the core's way, in GRIMOIRE_LOCKS), and moves it to
+//! `import/done/`. It reads GRIMOIRE_ROOT, GRIMOIRE_LOCKS, GRIMOIRE_PANEL and GRIMOIRE_DPI.
 
 use grimoire_platform::{configure, flush_log, Config, TABLET};
 
@@ -122,9 +127,13 @@ fn default_glyph_limit() {
 const GLYPH_US_MAX: u64 = 999_999_999;
 
 fn main() {
-    default_glyph_limit();
     // (args_os: any bytes are an argument; only the core's own few words mean anything)
     let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    // The .note import's child (below): no platform, no core main loop.
+    if args.get(1).is_some_and(|a| a == noteimport::scan::CHILD_ARG) {
+        std::process::exit(noteimport::scan::run_child());
+    }
+    default_glyph_limit();
     // The core's safe loader runs this same program again with --work, for one job and no screen:
     // that run needs no platform.
     let work = args.get(1).is_some_and(|a| a == "--work");
@@ -153,6 +162,10 @@ fn main() {
         grimoire::platform::register(&TABLET);
         // The font check's verdicts made under another glyph limit than the one in force go (state.rs).
         state::forget_verdicts_of_another_limit();
+        // A .note dropped into import/ is made a notebook by a child of this program while the core starts.
+        if let Ok(exe) = std::env::current_exe() {
+            noteimport::scan::start_child(&exe);
+        }
     }
     let status = grimoire::mainloop::main(args);
     flush_log();
