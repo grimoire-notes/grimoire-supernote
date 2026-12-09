@@ -1429,6 +1429,11 @@ mod tests {
 
     /// The records through Pens: its events, and the trace's lines.
     fn through_pens(rot: i32, records: &[Record]) -> (Vec<InEvent>, Vec<String>) {
+        through_pens_in(TgView { zoom_ok: true, gestures_on: true, ink: true, ..TgView::default() }, rot, records)
+    }
+
+    /// The same under the core's view v (what the screen in front tells the recognizer).
+    fn through_pens_in(v: TgView, rot: i32, records: &[Record]) -> (Vec<InEvent>, Vec<String>) {
         static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("grimoire-pens-hand-{}-{n}", std::process::id()));
@@ -1438,7 +1443,7 @@ mod tests {
         let (r, w) = pipe();
         let mut p = Pens { fd: r, w: 1920.0, h: 2560.0, dpi: 300.0, ..Pens::default() };
         assert_eq!(p.open(), 0);
-        p.set_view(TgView { zoom_ok: true, gestures_on: true, ink: true, ..TgView::default() });
+        p.set_view(v);
         p.set_rotation(rot);
         p.trace_to(Some(&path));
         send(w, records);
@@ -1485,6 +1490,51 @@ mod tests {
         let flags = palms(&lines);
         assert!(flags.len() > 30 && flags.iter().all(|&p| !p), "{lines:?}");
         assert!(!lines.iter().any(|l| l.ends_with(" rejected hand")), "{lines:?}");
+    }
+
+    /// The Library's and Files' page swipe (the core's 2.4, ui.rs PageSwipe over fingershape.rs, from the contact's own
+    /// down, moves and lift): one finger swiped sideways as the shell sends it reaches the core as a touch that reads as
+    /// a swipe that way, upright and with the tablet turned; one swiped along the other axis turns no page.
+    #[test]
+    fn a_one_finger_swipe_sent_as_records_reads_as_the_librarys_page_swipe() {
+        let ms = |t: i64| 5_000_000_000 + t * 1_000_000;
+        let f = |x: f32, y: f32| Finger { id: 0, x, y, major: 9.0 * 12.55, pressure: 0.3 };
+        let touch = |action, t, fingers: Vec<Finger>| Record::Touch(Touch { action, index: 0, t_ns: ms(t), fingers });
+        let mm = 300.0 / 25.4;
+        // 50 mm in 200 ms, from `from` by (dx, dy) mm of the panel
+        let stroke = |from: (f32, f32), (dx, dy): (f32, f32)| {
+            let mut r = vec![touch(wire::TOUCH_DOWN, 0, vec![f(from.0, from.1)])];
+            for i in 1..=20i64 {
+                let u = i as f32 / 20.0;
+                r.push(touch(wire::TOUCH_MOVE, i * 10, vec![f(from.0 + dx * mm * u, from.1 + dy * mm * u)]));
+            }
+            r.push(touch(wire::TOUCH_UP, 210, vec![f(from.0 + dx * mm, from.1 + dy * mm)]));
+            r
+        };
+        let swiped = |rot: i32, records: &[Record]| {
+            // (the Library's and Files' view: gestures on, no page of ink in front)
+            let (ev, _) = through_pens_in(TgView { gestures_on: true, ..TgView::default() }, rot, records);
+            let mut sw = PageSwipe::default();
+            let mut got = None;
+            for e in &ev {
+                match e.type_ {
+                    InType::TouchDown => sw.down(e, 300.0, true),
+                    InType::TouchMove | InType::TouchUp => got = sw.track(e).or(got),
+                    _ => {}
+                }
+            }
+            (got, ev.iter().map(|e| e.type_).collect::<Vec<_>>())
+        };
+        let (got, types) = swiped(0, &stroke((1500.0, 1300.0), (-50.0, 0.0)));
+        assert_eq!(got, Some(FsSwipe::Left), "{types:?}");
+        assert_eq!((types.first(), types.last()), (Some(&InType::TouchDown), Some(&InType::TouchUp)), "{types:?}");
+        assert!(!types.contains(&InType::Gesture) && !types.contains(&InType::PinchBegin), "{types:?}");
+        assert_eq!(swiped(0, &stroke((400.0, 1300.0), (50.0, 0.0))).0, Some(FsSwipe::Right));
+        // turned a quarter, the panel's y is the logical x, falling
+        assert_eq!(swiped(1, &stroke((960.0, 700.0), (0.0, 50.0))).0, Some(FsSwipe::Left));
+        assert_eq!(swiped(1, &stroke((960.0, 1900.0), (0.0, -50.0))).0, Some(FsSwipe::Right));
+        // along the other axis: no page turns (Up or Down, which no list turns by)
+        assert!(matches!(swiped(1, &stroke((300.0, 1300.0), (50.0, 0.0))).0, Some(FsSwipe::Up | FsSwipe::Down) | None));
     }
 
     #[test]
