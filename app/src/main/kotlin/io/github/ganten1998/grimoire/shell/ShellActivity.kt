@@ -615,9 +615,10 @@ class ShellActivity : Activity(), Core.Listener {
     // ---- keyboards and controllers ------------------------------------------------------------------
 
     /**
-     * The keyboards and controllers the core has been told of, and what each is (Hids.kt: a device
-     * with letter keys is a keyboard first, then the gamepad's or joystick's sources make a
-     * controller). Each announcement goes into the log with what it was decided from.
+     * The keyboards and controllers the core has been told of, and what each is (Hids.kt, the core's
+     * own rule from the keys a device has: all the letters make a keyboard first, then a controller's
+     * buttons or hat a controller, then any other key the core counts a keyboard, a page turner's
+     * included). Each announcement goes into the log with what it was decided from.
      */
     private val hids = Hids({ id, came, controller, vendor, product, name ->
         wire.hid(id, came, controller, vendor, product, name)
@@ -632,16 +633,39 @@ class ShellActivity : Activity(), Core.Listener {
         // (the system adds a device again as more of its nodes arrive, a keyboard after its mouse:
         // what it is is decided again each time)
         override fun onInputDeviceChanged(id: Int) {
+            haves.remove(id)
             if (core.running && hids.changed(id, InputDevice.getDevice(id)?.let { described(it) })) axes.remove(id)
         }
         override fun onInputDeviceRemoved(id: Int) {
+            haves.remove(id)
             if (core.running && hids.removed(id)) axes.remove(id)
         }
     }
 
+    /**
+     * What each device from outside has, as the system answered (Hids.Device: letters, buttons, hat,
+     * keys): kept until the device changes or goes, or the devices are looked over again, as each
+     * answer is a call to the system and a device not told to the core is looked up at each key.
+     */
+    private val haves = HashMap<Int, BooleanArray>()
+
     /** The device as Hids decides from it. */
-    private fun described(d: InputDevice) = Hids.Device(
-        d.id, d.name ?: "", d.isVirtual, d.isExternal, d.sources, d.keyboardType, d.vendorId, d.productId)
+    private fun described(d: InputDevice): Hids.Device {
+        val outside = !d.isVirtual && d.isExternal
+        val has = if (!outside) BooleanArray(4) else haves.getOrPut(d.id) {
+            val k = d.hasKeys(*Hids.LETTERS, *Hids.BUTTONS, *Hids.KEYS)
+            val letters = Hids.LETTERS.size
+            val buttons = letters + Hids.BUTTONS.size
+            booleanArrayOf(
+                (0 until letters).all { k[it] },
+                (letters until buttons).any { k[it] },
+                d.getMotionRange(MotionEvent.AXIS_HAT_X) != null || d.getMotionRange(MotionEvent.AXIS_HAT_Y) != null,
+                (buttons until k.size).any { k[it] },
+            )
+        }
+        return Hids.Device(d.id, d.name ?: "", d.isVirtual, d.isExternal, d.sources, d.keyboardType, d.vendorId, d.productId,
+            letters = has[0], buttons = has[1], hat = has[2], keys = has[3])
+    }
 
     private fun announce(d: InputDevice?) {
         if (d == null || !core.running || hids[d.id] != null) return
@@ -654,6 +678,7 @@ class ShellActivity : Activity(), Core.Listener {
             (getSystemService(Context.INPUT_SERVICE) as? InputManager)?.registerInputDeviceListener(deviceListener, null)
         }
         // (each known one decided again too: a change the listener did not hear of is caught here)
+        haves.clear()
         for (id in InputDevice.getDeviceIds()) {
             val d = InputDevice.getDevice(id) ?: continue
             if (hids[id] == null) announce(d) else if (core.running && hids.changed(id, described(d))) axes.remove(id)
@@ -688,7 +713,7 @@ class ShellActivity : Activity(), Core.Listener {
         val strip = device.name?.contains("slide", ignoreCase = true) == true
         if (!strip) announce(device)
         val route = Hids.route(stage, strip, if (strip) null else hids[device.id])
-        if (!strip) hids.keyNote(described(device), stage, down, event.keyCode, event.scanCode, event.source, event.repeatCount, route)
+        if (!strip) hids.keyNote(device.id, !device.isVirtual && device.isExternal, stage, down, event.keyCode, event.scanCode, event.source, event.repeatCount, route)
         val from = when (route) {
             Hids.Route.STRIP -> Wire.FROM_STRIP
             Hids.Route.KEYBOARD -> Wire.FROM_KEYBOARD

@@ -1,6 +1,7 @@
 package io.github.ganten1998.grimoire.shell
 
 import android.view.InputDevice
+import android.view.KeyEvent
 
 /**
  * The keyboards and controllers the core has been told of, by the system's device id, and what each
@@ -18,7 +19,11 @@ class Hids(
     private val send: (id: Int, came: Boolean, controller: Boolean, vendor: Int, product: Int, name: String) -> Unit,
     private val note: (String) -> Unit,
 ) {
-    /** An input device as the system describes it now (InputDevice's fields). */
+    /**
+     * An input device as the system describes it now (InputDevice's fields), and what it has, as the system
+     * answers for its keys (InputDevice.hasKeys: `letters` all of LETTERS, `buttons` any of BUTTONS, `keys`
+     * any of KEYS) and its axes (`hat`: a direction pad's hat, AXIS_HAT_X or AXIS_HAT_Y).
+     */
     data class Device(
         val id: Int,
         val name: String,
@@ -28,6 +33,10 @@ class Hids(
         val keyboardType: Int,
         val vendor: Int,
         val product: Int,
+        val letters: Boolean = false,
+        val buttons: Boolean = false,
+        val hat: Boolean = false,
+        val keys: Boolean = false,
     )
 
     /** Each device the core has been told of: whether it is a controller (else a keyboard). */
@@ -87,18 +96,18 @@ class Hids(
      * own keys (its side strip) are never written. So a test of a keyboard says from the log alone which
      * stage saw its keys, if any did, and what they were.
      */
-    fun keyNote(d: Device, stage: Int, down: Boolean, keyCode: Int, scanCode: Int, source: Int, repeat: Int, route: Route) {
-        if (d.virtual || !d.external) return
-        val left = keyNotes.getOrPut(d.id) { KEY_NOTES }
+    fun keyNote(id: Int, outside: Boolean, stage: Int, down: Boolean, keyCode: Int, scanCode: Int, source: Int, repeat: Int, route: Route) {
+        if (!outside) return
+        val left = keyNotes.getOrPut(id) { KEY_NOTES }
         if (left <= 0) return
-        keyNotes[d.id] = left - 1
-        val kind = when (known[d.id]) { true -> "a controller"; false -> "a keyboard"; null -> "neither keyboard nor controller" }
+        keyNotes[id] = left - 1
+        val kind = when (known[id]) { true -> "a controller"; false -> "a keyboard"; null -> "neither keyboard nor controller" }
         val did = when (route) {
             Route.KEYBOARD, Route.CONTROLLER -> "the core's"
             Route.STRIP -> "the strip's"
             Route.PASS -> "left to the system"
         }
-        note("shell: key ${if (down) "down" else "up"} $keyCode (scan $scanCode, source 0x%08x, repeat $repeat) from device ${d.id}, $kind, ${stageName(stage)}: $did".format(source))
+        note("shell: key ${if (down) "down" else "up"} $keyCode (scan $scanCode, source 0x%08x, repeat $repeat) from device $id, $kind, ${stageName(stage)}: $did".format(source))
     }
 
     /** The system says device `id` is gone. Answers whether the core had been told of it. */
@@ -141,24 +150,75 @@ class Hids(
             else -> Route.PASS
         }
 
+        /** The letters: a device with all of them is a keyboard (kindOf). */
+        val LETTERS = (KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z).toList().toIntArray()
+
         /**
-         * What a device is for the core: a keyboard (false), a controller (true), or null for anything
-         * else (a mouse alone, the tablet's own devices, a virtual one). A device with letter keys is a
-         * keyboard first: the system calls a keyboard alphabetic only when it has them, and a keyboard
-         * whose media-key node carries an axis gets the joystick's source bits too (a Bluetooth
-         * keyboard's merged nodes: sources 0x81002313, alphabetic). A controller set to its keyboard mode
-         * is then a keyboard, as it types like one. Otherwise the gamepad's or the joystick's source
-         * bits make a controller, whose type is never alphabetic.
+         * A controller's buttons: the system's names for Linux's joystick and gamepad buttons, BTN_TRIGGER to
+         * BTN_DEAD (BUTTON_1 to BUTTON_16) and BTN_A to BTN_THUMBR, the core's codes 288 to 319 (hidkeys.rs,
+         * hidkeys_kind).
          */
-        fun kindOf(virtual: Boolean, external: Boolean, sources: Int, keyboardType: Int): Boolean? {
+        val BUTTONS = ((KeyEvent.KEYCODE_BUTTON_1..KeyEvent.KEYCODE_BUTTON_16) + listOf(
+            KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BUTTON_C, KeyEvent.KEYCODE_BUTTON_X,
+            KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_Z, KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_BUTTON_R1,
+            KeyEvent.KEYCODE_BUTTON_L2, KeyEvent.KEYCODE_BUTTON_R2, KeyEvent.KEYCODE_BUTTON_THUMBL, KeyEvent.KEYCODE_BUTTON_THUMBR,
+            KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_BUTTON_SELECT, KeyEvent.KEYCODE_BUTTON_MODE,
+        )).toIntArray()
+
+        /**
+         * The keys the core counts as a keyboard's, the system's names for Linux's key codes under 256 (hidkeys.rs,
+         * hidkeys_kind: any of them but the power keys makes a keyboard, a page turner or a media remote with a few
+         * included): the letters, the digits, the signs, Enter, Space, Esc, Tab, Backspace, the modifiers, the F
+         * keys, the arrows, Page Up and Down, Home, End, Insert, Delete, the keypad, the volume and media keys, Menu
+         * and the camera key. Not Power, Sleep or Wake (the core's power keys), and not Back, Home or Forward,
+         * which the system also makes of a mouse's buttons.
+         */
+        val KEYS = (LETTERS.toList() + (KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) + (KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12) +
+            (KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_RIGHT_PAREN) + listOf(
+            KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_MINUS, KeyEvent.KEYCODE_EQUALS, KeyEvent.KEYCODE_DEL, KeyEvent.KEYCODE_TAB,
+            KeyEvent.KEYCODE_LEFT_BRACKET, KeyEvent.KEYCODE_RIGHT_BRACKET, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_SEMICOLON,
+            KeyEvent.KEYCODE_APOSTROPHE, KeyEvent.KEYCODE_GRAVE, KeyEvent.KEYCODE_BACKSLASH, KeyEvent.KEYCODE_COMMA,
+            KeyEvent.KEYCODE_PERIOD, KeyEvent.KEYCODE_SLASH, KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_CAPS_LOCK,
+            KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT, KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT,
+            KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT, KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT,
+            KeyEvent.KEYCODE_NUM_LOCK, KeyEvent.KEYCODE_SCROLL_LOCK, KeyEvent.KEYCODE_SYSRQ, KeyEvent.KEYCODE_BREAK,
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_MOVE_HOME, KeyEvent.KEYCODE_MOVE_END,
+            KeyEvent.KEYCODE_INSERT, KeyEvent.KEYCODE_FORWARD_DEL, KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN,
+            KeyEvent.KEYCODE_VOLUME_MUTE, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE,
+            KeyEvent.KEYCODE_MEDIA_STOP, KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_MEDIA_PREVIOUS, KeyEvent.KEYCODE_MEDIA_REWIND,
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, KeyEvent.KEYCODE_MEDIA_RECORD, KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_CAMERA,
+        )).toIntArray()
+
+        /**
+         * What a device is for the core: a keyboard (false), a controller (true), or null for anything else
+         * (a mouse alone, a pen or touch screen, the tablet's own devices, a virtual one). The core's own rule
+         * for a Linux input device (hidkeys.rs, hidkeys_kind), on the device the system makes of a keyboard's
+         * several parts:
+         * - A device with all the letters is a keyboard, whatever else it has. The system merges a Bluetooth
+         *   keyboard's parts (its keys, a mouse, its media keys) into one device, whose keyboard type is the
+         *   last part's (a merged keyboard said non-alphabetic after a reconnect, 2026-12-08), and whose media
+         *   keys' axis gives it the joystick's source bits; the core reads each part apart, and the keys part is
+         *   a keyboard there.
+         * - A pen or a touch screen (its sources) is neither, as the core turns a digitizer away first.
+         * - The gamepad's sources, a controller's button (BUTTONS) or a direction pad's hat make a controller,
+         *   as the core's buttons 288 to 319 and its ABS_HAT0X and ABS_HAT0Y do. The joystick's source bits
+         *   alone do not: a media-key part's axis is no hat.
+         * - Any key the core counts (KEYS) makes a keyboard: a page turner (arrows, Page Up and Down, Enter,
+         *   the volume keys), a media remote, a keyboard's media keys alone.
+         */
+        fun kindOf(virtual: Boolean, external: Boolean, sources: Int, letters: Boolean, buttons: Boolean, hat: Boolean, keys: Boolean): Boolean? {
             if (virtual || !external) return null
-            if (keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC) return false
+            if (letters) return false
+            val touch = InputDevice.SOURCE_TOUCHSCREEN
+            val pen = InputDevice.SOURCE_STYLUS
+            if (sources and touch == touch || sources and pen == pen) return null
             val pad = InputDevice.SOURCE_GAMEPAD
-            val stick = InputDevice.SOURCE_JOYSTICK
-            return if (sources and pad == pad || sources and stick == stick) true else null
+            if (sources and pad == pad || buttons || hat) return true
+            return if (keys) false else null
         }
 
-        fun kindOf(d: Device): Boolean? = kindOf(d.virtual, d.external, d.sources, d.keyboardType)
+        fun kindOf(d: Device): Boolean? = kindOf(d.virtual, d.external, d.sources, d.letters, d.buttons, d.hat, d.keys)
 
         /** The decision's inputs, for the log. */
         fun describe(d: Device): String {
@@ -169,8 +229,10 @@ class Hids(
             }
             val where = (if (d.virtual) "virtual" else if (d.external) "external" else "internal")
             // (the name is no part of the format: a device may call itself anything, a % included)
-            return "\"%s\" (%04x:%04x): sources 0x%08x, keyboard type %d (%s), %s".format(
-                d.name, d.vendor and 0xffff, d.product and 0xffff, d.sources, d.keyboardType, type, where)
+            fun yes(b: Boolean) = if (b) "yes" else "no"
+            return "\"%s\" (%04x:%04x): sources 0x%08x, keyboard type %d (%s), letters %s, buttons %s, hat %s, keys %s, %s".format(
+                d.name, d.vendor and 0xffff, d.product and 0xffff, d.sources, d.keyboardType, type,
+                yes(d.letters), yes(d.buttons), yes(d.hat), yes(d.keys), where)
         }
 
         fun kindName(controller: Boolean?): String = when (controller) {
