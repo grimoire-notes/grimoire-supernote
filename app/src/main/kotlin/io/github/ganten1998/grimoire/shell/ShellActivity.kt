@@ -399,6 +399,7 @@ class ShellActivity : Activity(), Core.Listener {
         watchTurn(true)
         // Nor of the keyboards and controllers that are there.
         hids.clear()
+        axes.clear()
         watchDevices()
     }
 
@@ -586,43 +587,37 @@ class ShellActivity : Activity(), Core.Listener {
     // ---- keyboards and controllers ------------------------------------------------------------------
 
     /**
-     * The keyboards and controllers the core has been told of, by the system's id: only what is
-     * plugged in or paired from outside (the tablet's own keys, its side strip and its cover switch
-     * are the system's). Each maps to whether it is a controller.
+     * The keyboards and controllers the core has been told of, and what each is (Hids.kt: a device
+     * with letter keys is a keyboard first, then the gamepad's or joystick's sources make a
+     * controller). Each announcement goes into the log with what it was decided from.
      */
-    private val hids = HashMap<Int, Boolean>()
+    private val hids = Hids({ id, came, controller, vendor, product, name ->
+        wire.hid(id, came, controller, vendor, product, name)
+        core.send(wire)
+    }, { line -> Log.i(Core.TAG, line); core.note(line) })
     /** A controller's direction pad and triggers as last sent, by device: hat x, hat y, left, right. */
     private val axes = HashMap<Int, IntArray>()
     private var watching = false
 
     private val deviceListener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(id: Int) { announce(InputDevice.getDevice(id)) }
-        override fun onInputDeviceChanged(id: Int) { }
+        // (the system adds a device again as more of its nodes arrive, a keyboard after its mouse:
+        // what it is is decided again each time)
+        override fun onInputDeviceChanged(id: Int) {
+            if (core.running && hids.changed(id, InputDevice.getDevice(id)?.let { described(it) })) axes.remove(id)
+        }
         override fun onInputDeviceRemoved(id: Int) {
-            val controller = hids.remove(id) ?: return
-            axes.remove(id)
-            if (core.running) { wire.hid(id, false, controller, 0, 0, ""); core.send(wire) }
+            if (core.running && hids.removed(id)) axes.remove(id)
         }
     }
 
-    /** Whether the device is a keyboard (false) or a controller (true) from outside; null for anything else. */
-    private fun outside(d: InputDevice): Boolean? {
-        if (d.isVirtual || !d.isExternal) return null
-        val pad = InputDevice.SOURCE_GAMEPAD
-        val stick = InputDevice.SOURCE_JOYSTICK
-        return when {
-            d.sources and pad == pad || d.sources and stick == stick -> true
-            d.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC -> false
-            else -> null
-        }
-    }
+    /** The device as Hids decides from it. */
+    private fun described(d: InputDevice) = Hids.Device(
+        d.id, d.name ?: "", d.isVirtual, d.isExternal, d.sources, d.keyboardType, d.vendorId, d.productId)
 
     private fun announce(d: InputDevice?) {
-        if (d == null || !core.running || hids.containsKey(d.id)) return
-        val controller = outside(d) ?: return
-        hids[d.id] = controller
-        wire.hid(d.id, true, controller, d.vendorId, d.productId, d.name ?: "")
-        core.send(wire)
+        if (d == null || !core.running || hids[d.id] != null) return
+        hids.announce(described(d))
     }
 
     private fun watchDevices() {
@@ -630,7 +625,11 @@ class ShellActivity : Activity(), Core.Listener {
             watching = true
             (getSystemService(Context.INPUT_SERVICE) as? InputManager)?.registerInputDeviceListener(deviceListener, null)
         }
-        for (id in InputDevice.getDeviceIds()) announce(InputDevice.getDevice(id))
+        // (each known one decided again too: a change the listener did not hear of is caught here)
+        for (id in InputDevice.getDeviceIds()) {
+            val d = InputDevice.getDevice(id) ?: continue
+            if (hids[id] == null) announce(d) else if (core.running && hids.changed(id, described(d))) axes.remove(id)
+        }
     }
 
     /**

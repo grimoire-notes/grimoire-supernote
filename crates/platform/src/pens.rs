@@ -1298,6 +1298,50 @@ mod tests {
         unsafe { libc::close(r); libc::close(w); }
     }
 
+    /// A paired keyboard's letter as the shell sends it (FROM_KEYBOARD, the key's Linux code): it reaches the core as
+    /// a key of a keyboard (not a controller's button), which a text note types as its character, the capital with
+    /// Shift (textnote.rs note_key, keyboard_key_input; app.rs gives a note no button of a controller's). A device
+    /// announced as a controller (the owner's keyboard of 2026-12-08, merged by the system with its media keys'
+    /// joystick bits, was) still sends a letter as a keyboard's key: the core marks a press a controller's only for
+    /// the button codes, 256 and up (hidkeys.rs, key).
+    #[test]
+    fn a_keyboards_letter_reaches_a_text_note_as_its_character() {
+        let (r, w) = pipe();
+        let mut p = Pens { fd: r, w: 1920.0, h: 2560.0, ..Pens::default() };
+        assert_eq!(p.open(), 0);
+        p.set_keys_on(true);
+        let key = |device, scan, down| Record::Key { down, from: wire::FROM_KEYBOARD, repeat: 0, code: 29, scan, t_ns: 0, device };
+        send(w, &[
+            Record::Hid { device: 9, came: true, controller: false, vendor: 0x1234, product: 0x5678, name: b"Keyboard Mouse".to_vec() },
+            key(9, 30, true),
+            key(9, 30, false),
+            key(9, 42, true),
+            key(9, 30, true),
+            key(9, 30, false),
+            key(9, 42, false),
+        ]);
+        let ev = drain(&mut p);
+        let keys: Vec<_> = ev.iter().filter(|e| e.type_ == InType::Key).collect();
+        assert_eq!(keys.len(), 2, "{ev:?}");
+        for (e, want) in keys.iter().zip(['a', 'A']) {
+            assert!(!e.gamepad && e.value == 30 && e.hid_name.as_str() == "Keyboard Mouse", "{e:?}");
+            assert_eq!(keyboard_key_input(e.value, e.key_mods), Some(KbInput::Char(want as u32)));
+        }
+        // announced as a controller: its letter is still a keyboard's key, and its button a controller's
+        send(w, &[
+            Record::Hid { device: 9, came: false, controller: false, vendor: 0, product: 0, name: Vec::new() },
+            Record::Hid { device: 9, came: true, controller: true, vendor: 0x1234, product: 0x5678, name: b"Keyboard Mouse".to_vec() },
+            Record::Key { down: true, from: wire::FROM_CONTROLLER, repeat: 0, code: 29, scan: 30, t_ns: 0, device: 9 },
+            Record::Key { down: true, from: wire::FROM_CONTROLLER, repeat: 0, code: 96, scan: 304, t_ns: 0, device: 9 },
+        ]);
+        let ev = drain(&mut p);
+        let keys: Vec<_> = ev.iter().filter(|e| e.type_ == InType::Key).map(|e| (e.value, e.gamepad)).collect();
+        assert_eq!(keys, vec![(30, false), (304, true)], "{ev:?}");
+        hidkeys_set_mods_held(0);
+        // SAFETY: closing the two descriptors this test made.
+        unsafe { libc::close(r); libc::close(w); }
+    }
+
     #[test]
     fn one_finger_taps_and_a_second_finger_takes_the_touch_away() {
         let (r, w) = pipe();
