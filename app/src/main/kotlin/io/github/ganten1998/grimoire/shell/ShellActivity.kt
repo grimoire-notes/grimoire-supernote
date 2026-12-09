@@ -134,11 +134,36 @@ class ShellActivity : Activity(), Core.Listener {
             Log.i(Core.TAG, "shell: two fingers from the top (the system's gesture)")
             syncLayer()
         }
+        screen.keysBeforeIme = { takeKey(it, Hids.PRE_IME) }
         frame = FrameLayout(this).apply { setBackgroundColor(Color.WHITE) }
         frame.addView(screen, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        // The window is no input method's target: nothing in it edits text (the core draws its own
+        // keyboard), and the tablet's system keyboard, bound to whatever window has the focus, took
+        // every printable key of a paired keyboard before the app saw it (the owner's test, 2026-12-08).
+        window.addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
         setContentView(frame)
+        focusScreen("the window is made")
         fullScreen()
     }
+
+    /**
+     * The screen view holds the focus, so a key's stage before the input method reaches it (ScreenView,
+     * keysBeforeIme): a window whose focus is on no view gives that stage to nobody. Asked again at each
+     * resume and focus coming back, and said in the log at the start, and whenever it had to be taken back.
+     */
+    private fun focusScreen(why: String) {
+        val had = screen.isFocused
+        if (!had) screen.requestFocus()
+        if (had && focusTold) return
+        val flags = window.attributes.flags
+        val ime = flags and (WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM) == 0
+        val line = "shell: keys: the screen view ${if (had) "has" else if (screen.isFocused) "took" else "could not take"} the focus ($why); " +
+            "the window is ${if (ime) "an" else "no"} input method's target"
+        Log.i(Core.TAG, line)
+        if (core.running) { core.note(line); focusTold = true }
+    }
+    /** focusScreen's line is in this run's log. */
+    private var focusTold = false
 
     @Suppress("DEPRECATION")
     private fun fullScreen() {
@@ -149,7 +174,7 @@ class ShellActivity : Activity(), Core.Listener {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) fullScreen()
+        if (hasFocus) { fullScreen(); focusScreen("the window has the focus") }
         // Something of the system's is coming over the app or has just gone (its toolbar, its side
         // menu, a dialog): what the panel shows under and after it is this layer, so make it
         // current.
@@ -204,6 +229,7 @@ class ShellActivity : Activity(), Core.Listener {
         if (!started && !notes.getBoolean(NOTE_ERASER, false)) { eraserNote(); return }
         clearNotice()
         syncLayer()
+        focusScreen("resume")
         if (!started) {
             // (after the first layout: the program needs the view's place on the panel)
             screen.post { start() }
@@ -400,6 +426,8 @@ class ShellActivity : Activity(), Core.Listener {
         // Nor of the keyboards and controllers that are there.
         hids.clear()
         axes.clear()
+        focusTold = false
+        focusScreen("the core is ready")
         watchDevices()
     }
 
@@ -641,30 +669,35 @@ class ShellActivity : Activity(), Core.Listener {
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onBackPressed() { }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (core.running && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
-            val device = event.device
-            // (the tablet's side strip is an input device of its own, "ratta-slide" on the owner's.
-            // Its keys go to the core, which only counts them: the system decides its slides from
-            // the strip's own reports, and a hand resting on it sends these keys all the time.)
-            if (device?.name?.contains("slide", ignoreCase = true) == true) {
-                wire.key(event.action == KeyEvent.ACTION_DOWN, Wire.FROM_STRIP, event.repeatCount, event.keyCode,
-                    event.scanCode, event.eventTime * 1_000_000L, event.deviceId)
-                core.send(wire)
-            } else if (device != null) {
-                announce(device)
-                val controller = hids[device.id]
-                if (controller != null) {
-                    // A keyboard's or controller's key is the core's and nobody else's: left to the
-                    // system, Esc would close the app as "back", and the arrows would look for a focus.
-                    wire.key(event.action == KeyEvent.ACTION_DOWN, if (controller) Wire.FROM_CONTROLLER else Wire.FROM_KEYBOARD,
-                        event.repeatCount, event.keyCode, event.scanCode, event.eventTime * 1_000_000L, device.id)
-                    core.send(wire)
-                    return true
-                }
-            }
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean = takeKey(event, Hids.POST_IME) || super.dispatchKeyEvent(event)
+
+    /**
+     * A key at `stage` (Hids: before the input method, in the screen view, or after it, here): true when
+     * it was the core's alone. A keyboard's or controller's key is the core's and nobody else's: left to
+     * the system, the system keyboard would type it nowhere, Esc would close the app as "back", and the
+     * arrows would look for a focus. It is taken at the first stage that sees it; the stage after the
+     * input method stays for anything the first one misses.
+     */
+    private fun takeKey(event: KeyEvent, stage: Int): Boolean {
+        if (!core.running || (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP)) return false
+        val device = event.device ?: return false
+        val down = event.action == KeyEvent.ACTION_DOWN
+        // (the tablet's side strip is an input device of its own, "ratta-slide" on the owner's.
+        // Its keys go to the core, which only counts them: the system decides its slides from
+        // the strip's own reports, and a hand resting on it sends these keys all the time.)
+        val strip = device.name?.contains("slide", ignoreCase = true) == true
+        if (!strip) announce(device)
+        val route = Hids.route(stage, strip, if (strip) null else hids[device.id])
+        if (!strip) hids.keyNote(described(device), stage, down, event.keyCode, event.scanCode, event.source, event.repeatCount, route)
+        val from = when (route) {
+            Hids.Route.STRIP -> Wire.FROM_STRIP
+            Hids.Route.KEYBOARD -> Wire.FROM_KEYBOARD
+            Hids.Route.CONTROLLER -> Wire.FROM_CONTROLLER
+            Hids.Route.PASS -> return false
         }
-        return super.dispatchKeyEvent(event)
+        wire.key(down, from, event.repeatCount, event.keyCode, event.scanCode, event.eventTime * 1_000_000L, device.id)
+        core.send(wire)
+        return route != Hids.Route.STRIP
     }
 
     /**

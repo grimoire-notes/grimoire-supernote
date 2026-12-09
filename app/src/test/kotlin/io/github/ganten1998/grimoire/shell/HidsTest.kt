@@ -67,6 +67,9 @@ class HidsTest {
         // seen again (a key, a resume): already known
         hids.announce(device(9, 0x81002313.toInt(), alphabetic))
         assertEquals(1, sent.size)
+        // a name with a % in it is written as it is
+        hids.announce(device(10, 0x101, alphabetic, name = "100% Keys %s"))
+        assertTrue(notes.last(), notes.last().contains("\"100% Keys %s\" (1234:5678)"))
     }
 
     @Test
@@ -95,6 +98,55 @@ class HidsTest {
         assertFalse(hids.removed(9))
         assertFalse(hids.changed(9, null))
         assertEquals(n, sent.size)
+    }
+
+    @Test
+    fun aKeyboardsOrControllersKeyIsTakenBeforeTheInputMethodAndTheStripsAfterIt() {
+        // the owner's test: the system keyboard took every letter before the stage after it
+        assertEquals(Hids.Route.KEYBOARD, Hids.route(Hids.PRE_IME, strip = false, controller = false))
+        assertEquals(Hids.Route.CONTROLLER, Hids.route(Hids.PRE_IME, strip = false, controller = true))
+        // the stage after it stays for anything the first misses
+        assertEquals(Hids.Route.KEYBOARD, Hids.route(Hids.POST_IME, strip = false, controller = false))
+        assertEquals(Hids.Route.CONTROLLER, Hids.route(Hids.POST_IME, strip = false, controller = true))
+        // the strip's keys as before: only after the input method, and still the system's there
+        assertEquals(Hids.Route.PASS, Hids.route(Hids.PRE_IME, strip = true, controller = null))
+        assertEquals(Hids.Route.STRIP, Hids.route(Hids.POST_IME, strip = true, controller = null))
+        // a device the core was not told of: the system's at both
+        assertEquals(Hids.Route.PASS, Hids.route(Hids.PRE_IME, strip = false, controller = null))
+        assertEquals(Hids.Route.PASS, Hids.route(Hids.POST_IME, strip = false, controller = null))
+    }
+
+    @Test
+    fun theFirstEightKeysOfEachDeviceAfterItsAnnouncementGoIntoTheLog() {
+        val keyboard = device(9, 0x81002313.toInt(), alphabetic)
+        hids.announce(keyboard)
+        notes.clear()
+        repeat(10) { hids.keyNote(keyboard, Hids.PRE_IME, it % 2 == 0, 29, 30, 0x101, 0, Hids.Route.KEYBOARD) }
+        assertEquals(Hids.KEY_NOTES, notes.size)
+        assertEquals("shell: key down 29 (scan 30, source 0x00000101, repeat 0) from device 9, a keyboard, pre-IME: the core's", notes[0])
+        assertTrue(notes[1], notes[1].startsWith("shell: key up 29"))
+        // announced again (its kind changed): eight more
+        hids.changed(9, device(9, 0x01000411, nonAlphabetic))
+        notes.clear()
+        repeat(10) { hids.keyNote(device(9, 0x01000411, nonAlphabetic), Hids.POST_IME, true, 96, 304, 0x501, 0, Hids.Route.CONTROLLER) }
+        assertEquals(Hids.KEY_NOTES, notes.size)
+        assertTrue(notes[0], notes[0].endsWith("from device 9, a controller, post-IME: the core's"))
+        // a device from outside that is neither: its first eight too, as the system's
+        val mouse = device(12, 0x2002, none, name = "Mouse")
+        hids.announce(mouse)
+        notes.clear()
+        repeat(10) { hids.keyNote(mouse, Hids.PRE_IME, true, 4, 158, 0x2002, 0, Hids.Route.PASS) }
+        assertEquals(Hids.KEY_NOTES, notes.size)
+        assertEquals("shell: key down 4 (scan 158, source 0x00002002, repeat 0) from device 12, neither keyboard nor controller, pre-IME: left to the system", notes[0])
+        // the tablet's own (its strip) and virtual devices: never
+        notes.clear()
+        hids.keyNote(device(3, 0x101, alphabetic, name = "ratta-slide", external = false), Hids.POST_IME, true, 300, 300, 0x101, 0, Hids.Route.STRIP)
+        hids.keyNote(device(4, 0x101, alphabetic, virtual = true), Hids.PRE_IME, true, 29, 30, 0x101, 0, Hids.Route.PASS)
+        assertTrue(notes.isEmpty())
+        // a new core: each device's eight again
+        hids.clear()
+        hids.keyNote(mouse, Hids.PRE_IME, true, 4, 158, 0x2002, 0, Hids.Route.PASS)
+        assertEquals(1, notes.size)
     }
 
     @Test
