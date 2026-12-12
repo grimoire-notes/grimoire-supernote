@@ -394,8 +394,8 @@ impl Pens {
 
     // ---- keyboards and controllers --------------------------------------------------------------
 
-    /// The modifier keys held on the keyboards, for a pen or touch event (a modifier alone is no
-    /// event: Shift held while New page is tapped opens its count pad).
+    /// The modifier keys held on the keyboards, for a pen or touch event (a modifier alone is an
+    /// event only for an open app: Shift held while New page is tapped opens its count pad).
     fn pointer_mods(&self, t: InType) -> u32 {
         hidkeys_pointer_mods(t, self.hids.iter().filter(|h| h.kind == HidKind::Keyboard).map(|h| &h.keys))
     }
@@ -445,7 +445,7 @@ impl Pens {
     /// One key, button or direction of an announced device, in the Linux input numbers the core's
     /// shortcuts are written in (type 1 a key with value 1 down and 0 up; type 3 a direction pad's
     /// axis 16 or 17). The core's own rules decide what it is: a new press, a release, or nothing
-    /// (a repeat, a modifier alone).
+    /// (a repeat; a modifier alone is a key only an open app takes).
     fn key(&mut self, device: i32, type_: i32, code: i32, value: i32) {
         if !self.keys_on {
             return;
@@ -1047,6 +1047,7 @@ impl Pens {
 mod tests {
     use super::*;
     use crate::wire::{encode, Finger, Pen, Touch};
+    use grimoire::hidkeys::hidkeys_modifier;
 
     fn pipe() -> (i32, i32) {
         let mut fds = [0i32; 2];
@@ -1264,7 +1265,7 @@ mod tests {
         let ev = drain(&mut p);
         assert_eq!(ev.iter().map(|e| (e.type_, e.gamepad)).collect::<Vec<_>>(), vec![(InType::HidAttach, false), (InType::HidAttach, true)]);
         assert_eq!(ev[1].hid_name.as_str(), "Pad");
-        // Shift is held, never an event; the key under it carries it, and so does a pen that lands.
+        // Shift is a key of its own (only an open app takes it); the key under it carries it, and so does a pen that lands.
         send(w, &[
             key(4, 42, true),
             key(4, 30, true),
@@ -1274,10 +1275,11 @@ mod tests {
             key(4, 42, false),
         ]);
         let ev = drain(&mut p);
-        assert_eq!(ev.iter().map(|e| e.type_).collect::<Vec<_>>(), vec![InType::Key, InType::KeyUp, InType::PenDown]);
-        assert_eq!((ev[0].value, ev[0].key_mods, ev[0].gamepad), (30, KEYMOD_SHIFT as u32, false));
-        assert_eq!(ev[0].hid_vendor, 0x05ac);
-        assert_eq!(ev[2].key_mods, KEYMOD_SHIFT as u32);
+        assert_eq!(ev.iter().map(|e| e.type_).collect::<Vec<_>>(), vec![InType::Key, InType::Key, InType::KeyUp, InType::PenDown, InType::KeyUp]);
+        assert_eq!((ev[0].value, ev[4].value), (42, 42));
+        assert_eq!((ev[1].value, ev[1].key_mods, ev[1].gamepad), (30, KEYMOD_SHIFT as u32, false));
+        assert_eq!(ev[1].hid_vendor, 0x05ac);
+        assert_eq!(ev[3].key_mods, KEYMOD_SHIFT as u32);
         // A controller's button, its direction pad as an axis, and its going.
         send(w, &[
             key(9, 304, true),
@@ -1321,7 +1323,8 @@ mod tests {
             key(9, 42, false),
         ]);
         let ev = drain(&mut p);
-        let keys: Vec<_> = ev.iter().filter(|e| e.type_ == InType::Key).collect();
+        // (Shift alone is a key too, which only an open app takes: left out here)
+        let keys: Vec<_> = ev.iter().filter(|e| e.type_ == InType::Key && !hidkeys_modifier(e.value)).collect();
         assert_eq!(keys.len(), 2, "{ev:?}");
         for (e, want) in keys.iter().zip(['a', 'A']) {
             assert!(!e.gamepad && e.value == 30 && e.hid_name.as_str() == "Keyboard Mouse", "{e:?}");
