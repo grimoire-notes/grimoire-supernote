@@ -6,8 +6,11 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import java.io.File
 import java.io.RandomAccessFile
 import java.lang.reflect.Method
@@ -30,6 +33,27 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
     private var systems = false
     /** Whether something of the system's is over the app, and what the core is told of it (SystemCover.kt). */
     private val cover = SystemCover({ life -> wire.life(life); sink(wire) }, { line -> android.util.Log.i(Core.TAG, line) })
+
+    /**
+     * A key before the input method sees it (ShellActivity, takeKey): true if it was the core's, and then
+     * the input method never gets it. The tablet's system keyboard takes every printable key of a
+     * paired keyboard that reaches it, text field or none, so a keyboard's and a controller's keys are
+     * taken here, in the focused view (the shell's one view holds the focus for that).
+     */
+    var keysBeforeIme: (KeyEvent) -> Boolean = { false }
+
+    init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+        // (no gray over the whole view when the window leaves touch mode with the focus here)
+        defaultFocusHighlightEnabled = false
+    }
+
+    override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean = keysBeforeIme(event) || super.dispatchKeyEventPreIme(event)
+
+    /** No text is edited here (the core draws its own keyboard): nothing for an input method. */
+    override fun onCheckIsTextEditor(): Boolean = false
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? = null
 
     /** Something of the system's is coming over the app (`why`, for the log): the core is told once. */
     fun systemCovers(why: String) = cover.covers(why)

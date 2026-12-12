@@ -134,11 +134,36 @@ class ShellActivity : Activity(), Core.Listener {
             Log.i(Core.TAG, "shell: two fingers from the top (the system's gesture)")
             syncLayer()
         }
+        screen.keysBeforeIme = { takeKey(it, Hids.PRE_IME) }
         frame = FrameLayout(this).apply { setBackgroundColor(Color.WHITE) }
         frame.addView(screen, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        // The window is no input method's target: nothing in it edits text (the core draws its own
+        // keyboard), and the tablet's system keyboard, bound to whatever window has the focus, took
+        // every printable key of a paired keyboard before the app saw it (the owner's test, 2026-12-08).
+        window.addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
         setContentView(frame)
+        focusScreen("the window is made")
         fullScreen()
     }
+
+    /**
+     * The screen view holds the focus, so a key's stage before the input method reaches it (ScreenView,
+     * keysBeforeIme): a window whose focus is on no view gives that stage to nobody. Asked again at each
+     * resume and focus coming back, and said in the log at the start, and whenever it had to be taken back.
+     */
+    private fun focusScreen(why: String) {
+        val had = screen.isFocused
+        if (!had) screen.requestFocus()
+        if (had && focusTold) return
+        val flags = window.attributes.flags
+        val ime = flags and (WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM) == 0
+        val line = "shell: keys: the screen view ${if (had) "has" else if (screen.isFocused) "took" else "could not take"} the focus ($why); " +
+            "the window is ${if (ime) "an" else "no"} input method's target"
+        Log.i(Core.TAG, line)
+        if (core.running) { core.note(line); focusTold = true }
+    }
+    /** focusScreen's line is in this run's log. */
+    private var focusTold = false
 
     @Suppress("DEPRECATION")
     private fun fullScreen() {
@@ -149,7 +174,7 @@ class ShellActivity : Activity(), Core.Listener {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) fullScreen()
+        if (hasFocus) { fullScreen(); focusScreen("the window has the focus") }
         // Something of the system's is coming over the app or has just gone (its toolbar, its side
         // menu, a dialog): what the panel shows under and after it is this layer, so make it
         // current.
@@ -204,6 +229,7 @@ class ShellActivity : Activity(), Core.Listener {
         if (!started && !notes.getBoolean(NOTE_ERASER, false)) { eraserNote(); return }
         clearNotice()
         syncLayer()
+        focusScreen("resume")
         if (!started) {
             // (after the first layout: the program needs the view's place on the panel)
             screen.post { start() }
@@ -399,6 +425,9 @@ class ShellActivity : Activity(), Core.Listener {
         watchTurn(true)
         // Nor of the keyboards and controllers that are there.
         hids.clear()
+        axes.clear()
+        focusTold = false
+        focusScreen("the core is ready")
         watchDevices()
     }
 
@@ -586,43 +615,61 @@ class ShellActivity : Activity(), Core.Listener {
     // ---- keyboards and controllers ------------------------------------------------------------------
 
     /**
-     * The keyboards and controllers the core has been told of, by the system's id: only what is
-     * plugged in or paired from outside (the tablet's own keys, its side strip and its cover switch
-     * are the system's). Each maps to whether it is a controller.
+     * The keyboards and controllers the core has been told of, and what each is (Hids.kt, the core's
+     * own rule from the keys a device has: all the letters make a keyboard first, then a controller's
+     * buttons or hat a controller, then any other key the core counts a keyboard, a page turner's
+     * included). Each announcement goes into the log with what it was decided from.
      */
-    private val hids = HashMap<Int, Boolean>()
+    private val hids = Hids({ id, came, controller, vendor, product, name ->
+        wire.hid(id, came, controller, vendor, product, name)
+        core.send(wire)
+    }, { line -> Log.i(Core.TAG, line); core.note(line) })
     /** A controller's direction pad and triggers as last sent, by device: hat x, hat y, left, right. */
     private val axes = HashMap<Int, IntArray>()
     private var watching = false
 
     private val deviceListener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(id: Int) { announce(InputDevice.getDevice(id)) }
-        override fun onInputDeviceChanged(id: Int) { }
+        // (the system adds a device again as more of its nodes arrive, a keyboard after its mouse:
+        // what it is is decided again each time)
+        override fun onInputDeviceChanged(id: Int) {
+            haves.remove(id)
+            if (core.running && hids.changed(id, InputDevice.getDevice(id)?.let { described(it) })) axes.remove(id)
+        }
         override fun onInputDeviceRemoved(id: Int) {
-            val controller = hids.remove(id) ?: return
-            axes.remove(id)
-            if (core.running) { wire.hid(id, false, controller, 0, 0, ""); core.send(wire) }
+            haves.remove(id)
+            if (core.running && hids.removed(id)) axes.remove(id)
         }
     }
 
-    /** Whether the device is a keyboard (false) or a controller (true) from outside; null for anything else. */
-    private fun outside(d: InputDevice): Boolean? {
-        if (d.isVirtual || !d.isExternal) return null
-        val pad = InputDevice.SOURCE_GAMEPAD
-        val stick = InputDevice.SOURCE_JOYSTICK
-        return when {
-            d.sources and pad == pad || d.sources and stick == stick -> true
-            d.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC -> false
-            else -> null
+    /**
+     * What each device from outside has, as the system answered (Hids.Device: letters, buttons, hat,
+     * keys): kept until the device changes or goes, or the devices are looked over again, as each
+     * answer is a call to the system and a device not told to the core is looked up at each key.
+     */
+    private val haves = HashMap<Int, BooleanArray>()
+
+    /** The device as Hids decides from it. */
+    private fun described(d: InputDevice): Hids.Device {
+        val outside = !d.isVirtual && d.isExternal
+        val has = if (!outside) BooleanArray(4) else haves.getOrPut(d.id) {
+            val k = d.hasKeys(*Hids.LETTERS, *Hids.BUTTONS, *Hids.KEYS)
+            val letters = Hids.LETTERS.size
+            val buttons = letters + Hids.BUTTONS.size
+            booleanArrayOf(
+                (0 until letters).all { k[it] },
+                (letters until buttons).any { k[it] },
+                d.getMotionRange(MotionEvent.AXIS_HAT_X) != null || d.getMotionRange(MotionEvent.AXIS_HAT_Y) != null,
+                (buttons until k.size).any { k[it] },
+            )
         }
+        return Hids.Device(d.id, d.name ?: "", d.isVirtual, d.isExternal, d.sources, d.keyboardType, d.vendorId, d.productId,
+            letters = has[0], buttons = has[1], hat = has[2], keys = has[3])
     }
 
     private fun announce(d: InputDevice?) {
-        if (d == null || !core.running || hids.containsKey(d.id)) return
-        val controller = outside(d) ?: return
-        hids[d.id] = controller
-        wire.hid(d.id, true, controller, d.vendorId, d.productId, d.name ?: "")
-        core.send(wire)
+        if (d == null || !core.running || hids[d.id] != null) return
+        hids.announce(described(d))
     }
 
     private fun watchDevices() {
@@ -630,7 +677,12 @@ class ShellActivity : Activity(), Core.Listener {
             watching = true
             (getSystemService(Context.INPUT_SERVICE) as? InputManager)?.registerInputDeviceListener(deviceListener, null)
         }
-        for (id in InputDevice.getDeviceIds()) announce(InputDevice.getDevice(id))
+        // (each known one decided again too: a change the listener did not hear of is caught here)
+        haves.clear()
+        for (id in InputDevice.getDeviceIds()) {
+            val d = InputDevice.getDevice(id) ?: continue
+            if (hids[id] == null) announce(d) else if (core.running && hids.changed(id, described(d))) axes.remove(id)
+        }
     }
 
     /**
@@ -642,30 +694,35 @@ class ShellActivity : Activity(), Core.Listener {
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onBackPressed() { }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (core.running && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
-            val device = event.device
-            // (the tablet's side strip is an input device of its own, "ratta-slide" on the owner's.
-            // Its keys go to the core, which only counts them: the system decides its slides from
-            // the strip's own reports, and a hand resting on it sends these keys all the time.)
-            if (device?.name?.contains("slide", ignoreCase = true) == true) {
-                wire.key(event.action == KeyEvent.ACTION_DOWN, Wire.FROM_STRIP, event.repeatCount, event.keyCode,
-                    event.scanCode, event.eventTime * 1_000_000L, event.deviceId)
-                core.send(wire)
-            } else if (device != null) {
-                announce(device)
-                val controller = hids[device.id]
-                if (controller != null) {
-                    // A keyboard's or controller's key is the core's and nobody else's: left to the
-                    // system, Esc would close the app as "back", and the arrows would look for a focus.
-                    wire.key(event.action == KeyEvent.ACTION_DOWN, if (controller) Wire.FROM_CONTROLLER else Wire.FROM_KEYBOARD,
-                        event.repeatCount, event.keyCode, event.scanCode, event.eventTime * 1_000_000L, device.id)
-                    core.send(wire)
-                    return true
-                }
-            }
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean = takeKey(event, Hids.POST_IME) || super.dispatchKeyEvent(event)
+
+    /**
+     * A key at `stage` (Hids: before the input method, in the screen view, or after it, here): true when
+     * it was the core's alone. A keyboard's or controller's key is the core's and nobody else's: left to
+     * the system, the system keyboard would type it nowhere, Esc would close the app as "back", and the
+     * arrows would look for a focus. It is taken at the first stage that sees it; the stage after the
+     * input method stays for anything the first one misses.
+     */
+    private fun takeKey(event: KeyEvent, stage: Int): Boolean {
+        if (!core.running || (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP)) return false
+        val device = event.device ?: return false
+        val down = event.action == KeyEvent.ACTION_DOWN
+        // (the tablet's side strip is an input device of its own, "ratta-slide" on the owner's.
+        // Its keys go to the core, which only counts them: the system decides its slides from
+        // the strip's own reports, and a hand resting on it sends these keys all the time.)
+        val strip = device.name?.contains("slide", ignoreCase = true) == true
+        if (!strip) announce(device)
+        val route = Hids.route(stage, strip, if (strip) null else hids[device.id])
+        if (!strip) hids.keyNote(device.id, !device.isVirtual && device.isExternal, stage, down, event.keyCode, event.scanCode, event.source, event.repeatCount, route)
+        val from = when (route) {
+            Hids.Route.STRIP -> Wire.FROM_STRIP
+            Hids.Route.KEYBOARD -> Wire.FROM_KEYBOARD
+            Hids.Route.CONTROLLER -> Wire.FROM_CONTROLLER
+            Hids.Route.PASS -> return false
         }
-        return super.dispatchKeyEvent(event)
+        wire.key(down, from, event.repeatCount, event.keyCode, event.scanCode, event.eventTime * 1_000_000L, device.id)
+        core.send(wire)
+        return route != Hids.Route.STRIP
     }
 
     /**
