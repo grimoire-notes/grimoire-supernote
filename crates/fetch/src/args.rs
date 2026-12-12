@@ -48,10 +48,11 @@ pub struct Request {
 
 /// The widget list before the redirect count and the address, as the core writes it: `-q` (no
 /// configuration file), `-fsSL` (fail on an HTTP error, silent but for the error, follow
-/// redirects), `-g` (no globbing: braces and brackets are part of the one address), https for the
+/// redirects), `-g` (no globbing: braces and brackets are part of the one address), `--tlsv1.2` (the
+/// client here speaks nothing older), https for the
 /// address and for every redirect. A test below holds this to the core's own source, so a core
 /// that changes its list fails `cargo test -p grimoire-fetch` instead of every fetch on the tablet.
-const FIXED: [&str; 8] = ["-q", "-fsSL", "-g", "--proto", "=https", "--proto-redir", "=https", "--max-redirs"];
+const FIXED: [&str; 9] = ["-q", "-fsSL", "-g", "--tlsv1.2", "--proto", "=https", "--proto-redir", "=https", "--max-redirs"];
 
 /// The app list's start, before the redirect count, as the core writes it: `-q`, `-sS` (silent but
 /// for the error; no -f, so an answer of 400 or more is an answer like any other), `-g`, http or
@@ -60,7 +61,7 @@ const FIXED: [&str; 8] = ["-q", "-fsSL", "-g", "--proto", "=https", "--proto-red
 /// `-w %{http_code}`, `-A` and the User-Agent; `-H` and a header line, for each line; `--data-binary
 /// @file` when there is an upload; the address, last. A test below holds this to the core's source
 /// too.
-const APP_FRONT: [&str; 9] = ["-q", "-sS", "-g", "--proto", "=http,https", "--proto-redir", "=http,https", "-L", "--max-redirs"];
+const APP_FRONT: [&str; 10] = ["-q", "-sS", "-g", "--tlsv1.2", "--proto", "=http,https", "--proto-redir", "=http,https", "-L", "--max-redirs"];
 const MAX_TIME: &str = "--max-time";
 const HEAD: &str = "--head";
 const MAX_FILESIZE: &str = "--max-filesize";
@@ -233,7 +234,7 @@ mod tests {
 
     fn list(url: &str) -> Vec<String> {
         // widgetpkg.rs fetch_args, as of the core's v2.2.0
-        ["-q", "-fsSL", "-g", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5", url].map(String::from).to_vec()
+        ["-q", "-fsSL", "-g", "--tlsv1.2", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5", url].map(String::from).to_vec()
     }
 
     fn package(args: &[String]) -> Result<Args, Fail> {
@@ -255,7 +256,7 @@ mod tests {
         let url = "https://raw.githubusercontent.com/a/b/main/package.yaml";
         assert_eq!(package(&list(url)), Ok(Args { max_redirs: 5, url: url.into() }));
         let mut other = list(url);
-        other[8] = "0".into();
+        other[9] = "0".into();
         assert_eq!(package(&other).map(|a| a.max_redirs), Ok(0));
     }
 
@@ -269,8 +270,11 @@ mod tests {
         let quoted: Vec<String> = FIXED.iter().map(|a| format!("{a:?}")).collect();
         let list = format!("[{}, &redirects, url]", quoted.join(", "));
         let wanted = [
-            // the program, found on PATH (the shell's link named curl)
-            "std::ffi::CString::new(\"curl\")".to_string(),
+            // the program: the one the platform named (grimoire-tablet's name_fetcher: the shell's link named
+            // curl), by its whole path
+            "std::ffi::CString::new(curl_program())".to_string(),
+            "pub fn set_platform_curl(path: &str) -> bool {".to_string(),
+            "if let Some(named) = PLATFORM_CURL.get().filter(|p| executable(std::path::Path::new(p))) {".to_string(),
             "fn fetch_args(url: &str) -> Vec<String> {".to_string(),
             "let redirects = FETCH_REDIRECTS_MAX.to_string();".to_string(),
             // (a count, which parse takes whatever its value)
@@ -343,7 +347,7 @@ mod tests {
     /// apphost.rs http_args, as of the core's 2.3.0-beta.1 (its own test's three lists are below).
     fn http_list(method: &str, url: &str, header_lines: &[&str], body_path: &str, request_path: Option<&str>) -> Vec<String> {
         let mut args: Vec<String> =
-            ["-q", "-sS", "-g", "--proto", "=http,https", "--proto-redir", "=http,https", "-L", "--max-redirs", "5", "--max-time", "30"].map(String::from).to_vec();
+            ["-q", "-sS", "-g", "--tlsv1.2", "--proto", "=http,https", "--proto-redir", "=http,https", "-L", "--max-redirs", "5", "--max-time", "30"].map(String::from).to_vec();
         if method == "HEAD" {
             args.push("--head".to_string());
         } else {
@@ -401,9 +405,9 @@ mod tests {
         }
         // (the counts are taken whatever their values, as the widget list's)
         let mut other = http_list("PATCH", "http://example.org/", &["user-agent: mine/2", "Content-Type: application/json"], "/b", Some("/r"));
-        other[9] = "0".into();
-        other[11] = "0".into();
-        other[13] = "1".into();
+        other[10] = "0".into();
+        other[12] = "0".into();
+        other[14] = "1".into();
         let taken = app(&other).unwrap();
         assert_eq!((taken.max_redirs, taken.max_time, taken.max_filesize, taken.method.as_str()), (0, Duration::ZERO, Some(1), "PATCH"));
         assert_eq!(taken.headers, ["user-agent: mine/2", "Content-Type: application/json"]);
@@ -437,8 +441,8 @@ mod tests {
         ]
         .join(" ");
         let wanted = [
-            // the program, found on PATH (the shell's link named curl), and what it is given
-            "let mut cmd = Command::new(\"curl\");".to_string(),
+            // the program, the fetcher's (the one the platform named), and what it is given
+            "let mut cmd = Command::new(crate::widgetpkg::curl_program());".to_string(),
             "let args = http_args(&method, url, &header_lines, &files.path(\"body\"), (!body.is_empty()).then_some(request_path.as_str()));".to_string(),
             http_args,
             // (counts and a text, which parse takes whatever their values)

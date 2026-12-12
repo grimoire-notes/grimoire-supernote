@@ -7,7 +7,7 @@ use std::process::Command;
 
 /// The core's list for a GET with one header line, its answer to `out`.
 fn app_list(url: &str, out: &str) -> Vec<String> {
-    let mut list: Vec<String> = ["-q", "-sS", "-g", "--proto", "=http,https", "--proto-redir", "=http,https", "-L", "--max-redirs", "5", "--max-time", "30"]
+    let mut list: Vec<String> = ["-q", "-sS", "-g", "--tlsv1.2", "--proto", "=http,https", "--proto-redir", "=http,https", "-L", "--max-redirs", "5", "--max-time", "30"]
         .map(String::from)
         .to_vec();
     list.extend(["--max-filesize", "8388608", "-X", "GET", "-o", out, "-w", "%{http_code}", "-A", "Grimoire-App/2.3", "-H", "X-A: 1", url].map(String::from));

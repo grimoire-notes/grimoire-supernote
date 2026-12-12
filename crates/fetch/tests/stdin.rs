@@ -9,12 +9,12 @@ use std::process::{Command, Stdio};
 
 /// The core's argument list (widgetpkg.rs fetch_args) for an address.
 fn core_list(url: &str) -> Vec<String> {
-    ["-q", "-fsSL", "-g", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5", url].map(String::from).to_vec()
+    ["-q", "-fsSL", "-g", "--tlsv1.2", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5", url].map(String::from).to_vec()
 }
 
 /// The core's app list (apphost.rs http_args) for a GET of an address, its answer to `out`.
 fn app_list(url: &str, out: &str) -> Vec<String> {
-    let mut list: Vec<String> = ["-q", "-sS", "-g", "--proto", "=http,https", "--proto-redir", "=http,https", "-L", "--max-redirs", "5", "--max-time", "30"]
+    let mut list: Vec<String> = ["-q", "-sS", "-g", "--tlsv1.2", "--proto", "=http,https", "--proto-redir", "=http,https", "-L", "--max-redirs", "5", "--max-time", "30"]
         .map(String::from)
         .to_vec();
     list.extend(["--max-filesize", "8388608", "-X", "GET", "-o", out, "-w", "%{http_code}", "-A", "Grimoire-App/2.3", url].map(String::from));

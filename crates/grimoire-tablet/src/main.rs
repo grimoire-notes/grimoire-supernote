@@ -124,6 +124,20 @@ fn default_glyph_limit() {
     }
 }
 
+/// The tablet has no curl: the shell links its stand-in (crates/fetch) as `curl` in the first folder of PATH, and
+/// the core starts a fetcher only by an absolute path, so that link is named to the core here, by its whole path.
+fn name_fetcher() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found = std::env::split_paths(&path)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join("curl"))
+        .find(|c| std::fs::metadata(c).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0));
+    if let Some(curl) = found.and_then(|c| c.to_str().map(str::to_owned)) {
+        grimoire::widgetpkg::set_platform_curl(&curl);
+    }
+}
+
 /// The most the core takes for GRIMOIRE_FONT_GLYPH_US: its RECORD_MAX (fontcheck.rs, private there).
 const GLYPH_US_MAX: u64 = 999_999_999;
 
@@ -135,6 +149,7 @@ fn main() {
         std::process::exit(noteimport::scan::run_child());
     }
     default_glyph_limit();
+    name_fetcher();
     // The core's safe loader runs this same program again with --work, for one job and no screen:
     // that run needs no platform.
     let work = args.get(1).is_some_and(|a| a == "--work");
