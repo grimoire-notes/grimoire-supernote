@@ -15,6 +15,10 @@
     <!-- The status bar: whether Wi-Fi and Bluetooth are on, as the system says. Read only; the
          system's own settings turn them on and off. -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Link to Napture: a computer finds the tablet by a broadcast on UDP 47823, which many Wi-Fi
+         chips drop to save power unless an app holds a multicast lock. The shell holds one only
+         while the app is in front. -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <!-- Settings > Updates' Open hands a release's page to the system's browser: the shell asks
          whether there is one at the start, which the system answers only for apps that declare

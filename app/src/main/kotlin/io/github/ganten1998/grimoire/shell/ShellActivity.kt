@@ -221,8 +221,24 @@ class ShellActivity : Activity(), Core.Listener {
     /** The core drew through the driver since the layer was last redrawn. */
     private var behind = true
 
+    /**
+     * Link to Napture's discovery (UDP 47823, broadcast): held while the app is in front, so the
+     * Wi-Fi chip does not drop the broadcasts the core's link listens for. Never held while away.
+     */
+    private val discoveryLock: WifiManager.MulticastLock? by lazy {
+        (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+            ?.createMulticastLock("grimoire-link")?.apply { setReferenceCounted(false) }
+    }
+    private fun holdDiscovery(on: Boolean) {
+        val lock = discoveryLock ?: return
+        try { if (on) lock.acquire() else if (lock.isHeld) lock.release() } catch (e: RuntimeException) {
+            if (core.running) core.note("shell: multicast lock ${if (on) "not taken" else "not let go"}: ${e.message}")
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        holdDiscovery(true)
         // The core is judged by its heartbeat while the app is in front, from a fresh wait.
         core.judging = true
         if (!Environment.isExternalStorageManager()) { askForFiles(); return }
@@ -367,6 +383,7 @@ class ShellActivity : Activity(), Core.Listener {
         // the notebooks' folder, so its copy of the log is brought up to date, now and again 500 ms
         // later, which usually has the core's answer to the pause.
         core.paused()
+        holdDiscovery(false)
         super.onPause()
     }
 

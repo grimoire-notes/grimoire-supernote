@@ -899,9 +899,10 @@ impl Platform for Tablet {
     fn sys_services(&self) -> Services {
         // The system owns sleep: it turns the screen off on its own clock and shows its own picture
         // while away, and Grimoire cannot ask it to sleep, so Grimoire's sleep screen and its timer
-        // have nothing to act on (the core then offers only keeping the screen on). Link to Napture is not
-        // offered here in 2.4: Android would need a multicast lock and the shell's part, which are not built.
-        Services { wifi: false, pairing: false, updates: false, koreader: false, calibration: false, sleep: false, link: false }
+        // have nothing to act on (the core then offers only keeping the screen on). Link to Napture is
+        // offered: its keys go in GRIMOIRE_STATE, and the shell holds a Wi-Fi multicast lock while the
+        // app is in front, so the system does not filter Napture's discovery broadcasts (ShellActivity).
+        Services { wifi: false, pairing: false, updates: false, koreader: false, calibration: false, sleep: false, link: true }
     }
     // What the core's texts say in place of "Kindle".
     fn sys_device_name(&self) -> &'static str {
