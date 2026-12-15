@@ -1105,6 +1105,12 @@ impl Screen {
     fn large_frame(&self, r: Rect) -> bool {
         r.w as i64 * r.h as i64 * DIRECT_FROM >= self.w as i64 * self.h as i64
     }
+    /// The area (panel px) under which a fast update is not a large frame (`large_frame`: a rect
+    /// is one exactly when its area is this or more): the core's app host sends an app pass's
+    /// far-apart changes apart below it (its issue #542). 0 before the panel is open: no split.
+    pub(crate) fn apart_area(&self) -> i64 {
+        (self.w as i64 * self.h as i64 + DIRECT_FROM - 1) / DIRECT_FROM
+    }
     /// The pen's owed boxes kept apart from the fast update that just went (`present`), each on its
     /// own after it, the way the pen's own updates go: by the core's rule where it can be had
     /// (`ink_by_rule`: the box's changed pixels into the plane, where the refused update's are
@@ -4188,6 +4194,30 @@ pub(crate) mod tests {
     /// The pen's owed boxes: one near another joins it, one far stays its own; two near ones never
     /// join into a large frame's rect; with no room left the two whose rect together is smallest
     /// become one; and a gray update over one takes it off the books.
+    #[test]
+    fn the_apart_area_is_where_a_large_frame_begins() {
+        // (core #542: an app pass's far-apart changes go apart under it; no split before the panel
+        // is open)
+        assert_eq!(bare(0, 0, 0).apart_area(), 0);
+        // the Manta's panel: an eighth is 614,400 px, a whole number
+        let s = bare(1920, 2560, 0);
+        assert_eq!(s.apart_area(), 614_400);
+        assert!(s.large_frame(Rect { x: 0, y: 0, w: 400, h: 1536 }));
+        assert!(!s.large_frame(Rect { x: 0, y: 0, w: 400, h: 1535 }));
+        // a panel whose eighth is not whole: rounded up, the first area that is a large frame
+        for (w, h) in [(3, 3), (5, 7), (1404, 1871), (1, 9)] {
+            let s = bare(w, h, 0);
+            let a = s.apart_area();
+            for area in [a - 1, a] {
+                if area <= 0 {
+                    continue;
+                }
+                let r = Rect { x: 0, y: 0, w: 1, h: area as i32 };
+                assert_eq!(s.large_frame(r), area >= a, "{w}x{h}: area {area}, apart {a}");
+            }
+        }
+    }
+
     #[test]
     fn the_pens_owed_boxes_join_only_near_ones() {
         let mut s = bare(320, 240, 0);
