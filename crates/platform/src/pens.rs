@@ -43,9 +43,14 @@ const CANCEL_STILL_MM: f32 = 3.0;
 /// At most this many of those lines in a minute of the records' clock; past it, the first cancel of
 /// a later minute says how many were not written.
 const CANCELS_A_MINUTE: u32 = 120;
+/// The recognizer's chord notes (armed, kept, ended, a near miss) have the same guard: at most this
+/// many lines in a minute of the records' clock, and the first of a later minute says how many were
+/// not written. A resting hand can arm and end a chord every half second.
+const NOTES_A_MINUTE: u32 = 120;
 
-/// The system's cancels of contacts held still, for their lines: how many so far, and the flood
-/// guard's minute (its start by the records' clock, the lines written in it, the ones not).
+/// The system's cancels of contacts held still (or the recognizer's chord notes), for their lines:
+/// how many so far, and the flood guard's minute (its start by the records' clock, the lines written
+/// in it, the ones not).
 #[derive(Clone, Copy, Debug, Default)]
 struct CancelLog {
     n: u32,
@@ -56,16 +61,16 @@ struct CancelLog {
 }
 
 impl CancelLog {
-    /// One more at `k_ms`: whether its line is written, and first, when a new minute begins, how
-    /// many of the last minute's were not.
-    fn admit(&mut self, k_ms: u32) -> (bool, Option<u32>) {
+    /// One more at `k_ms`, at most `cap` lines a minute: whether its line is written, and first,
+    /// when a new minute begins, how many of the last minute's were not.
+    fn admit(&mut self, k_ms: u32, cap: u32) -> (bool, Option<u32>) {
         self.n += 1;
         let mut before = None;
         if !self.started || k_ms.wrapping_sub(self.minute_k) as i32 >= 60_000 {
             before = (self.unwritten > 0).then_some(self.unwritten);
             *self = CancelLog { n: self.n, started: true, minute_k: k_ms, ..CancelLog::default() };
         }
-        if self.written < CANCELS_A_MINUTE {
+        if self.written < cap {
             self.written += 1;
             (true, before)
         } else {
@@ -270,6 +275,8 @@ pub(crate) struct Pens {
     touches_told: u32,
     /// the system's cancels of contacts held still, and the pen's times, for their lines
     cancels: CancelLog,
+    /// the recognizer's chord notes, for their flood guard
+    notes: CancelLog,
     pclock: PenClock,
     /// the owner's touch trace, when the core asked for one (trace.rs)
     trace: Trace,
@@ -333,6 +340,7 @@ impl Default for Pens {
             touch_now: None,
             touches_told: 0,
             cancels: CancelLog::default(),
+            notes: CancelLog::default(),
             pclock: PenClock::default(),
             trace: Trace::default(),
             sample_hook: None,
@@ -486,11 +494,18 @@ impl Pens {
     }
 
     /// The recognizer's chord note (armed, kept, ended, a near miss) into the log, in the line the
-    /// core's other devices write (touchgest_note_line), and a chord's end into the trace.
+    /// core's other devices write (touchgest_note_line), under the flood guard (NOTES_A_MINUTE), and
+    /// a chord's end into the trace.
     fn tg_note(&mut self, k_ms: u32, out: &TgOut) {
         let mut line = String::new();
         if touchgest_note_line(out, &mut line) {
-            self.say(&line);
+            let (write, before) = self.notes.admit(k_ms, NOTES_A_MINUTE);
+            if let Some(m) = before {
+                self.say(&format!("touch: {m} more chord notes not written (at most {NOTES_A_MINUTE} lines a minute)"));
+            }
+            if write {
+                self.say(&line);
+            }
         }
         if !self.away {
             self.trace.note(k_ms, out);
@@ -542,7 +557,7 @@ impl Pens {
         if !still && !matches!(out.note, TgNote::Loose { .. }) {
             return;
         }
-        let (write, before) = self.cancels.admit(k_ms);
+        let (write, before) = self.cancels.admit(k_ms, CANCELS_A_MINUTE);
         if let Some(m) = before {
             self.say(&format!("touch: {m} more of the system's cancels not written (at most {CANCELS_A_MINUTE} lines a minute)"));
         }
@@ -2118,6 +2133,34 @@ mod tests {
         assert!(said[CANCELS_A_MINUTE as usize + 1].starts_with(&format!("touch: the system's cancel #{}: ", CANCELS_A_MINUTE + 6)));
         // SAFETY: closing the two descriptors this test made.
         unsafe { libc::close(rd); libc::close(w); }
+    }
+
+    /// The chord notes' lines have the cancels' guard: NOTES_A_MINUTE in a minute of the records'
+    /// clock, then the first of a later minute says how many were not written. A call with no note
+    /// writes nothing and counts for nothing.
+    #[test]
+    fn the_chord_notes_stop_at_their_limit_a_minute_and_say_how_many_were_not_written() {
+        let mut p = Pens::default();
+        let t0 = 5_000u32;
+        let note = |i: u32| TgOut {
+            note: if i % 2 == 0 {
+                TgNote::Armed { slot: CHORD_PAGE, apart_mm: 30.0, held_ms: 450, far_mm: 0.5 }
+            } else {
+                TgNote::Ended { reason: CHORD_END_LIFTED, strokes: 0 }
+            },
+            ..TgOut::default()
+        };
+        for i in 0..NOTES_A_MINUTE + 7 {
+            p.tg_note(t0 + i * 250, &note(i));
+            p.tg_note(t0 + i * 250 + 1, &TgOut::default());
+        }
+        p.tg_note(t0 + 61_000, &note(0));
+        let said: Vec<&String> = p.said.iter().filter(|l| l.starts_with("touch: ")).collect();
+        assert_eq!(said.len(), NOTES_A_MINUTE as usize + 2, "{said:#?}");
+        assert!(said[0].starts_with("touch: chord: armed: two fingers"), "{}", said[0]);
+        assert!(said[1].starts_with("touch: chord: ended (the fingers lifted)"), "{}", said[1]);
+        assert_eq!(said[NOTES_A_MINUTE as usize], "touch: 7 more chord notes not written (at most 120 lines a minute)");
+        assert!(said[NOTES_A_MINUTE as usize + 1].starts_with("touch: chord: armed"), "{}", said[NOTES_A_MINUTE as usize + 1]);
     }
 
     #[test]
