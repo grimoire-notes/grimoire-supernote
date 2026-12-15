@@ -669,7 +669,7 @@ class ShellActivity : Activity(), Core.Listener {
         wire.hid(id, came, controller, vendor, product, name)
         core.send(wire)
     }, { line -> Log.i(Core.TAG, line); core.note(line) })
-    /** A controller's direction pad and triggers as last sent, by device: hat x, hat y, left, right. */
+    /** A controller's direction pad, triggers and left stick as last sent, by device: hat x, hat y, left, right, stick. */
     private val axes = HashMap<Int, IntArray>()
     private var watching = false
 
@@ -773,7 +773,8 @@ class ShellActivity : Activity(), Core.Listener {
     /**
      * A controller's direction pad and analog triggers come as axes. The pad goes on as it is; a
      * trigger is a button for the core, pressed past half its travel and let go at a quarter (the
-     * core's own rule, hidkeys.rs), under the two key numbers the core keeps for them.
+     * core's own rule, hidkeys.rs), under the two key numbers the core keeps for them. The left
+     * stick is the d-pad's buttons (Hids.stick, #23), as the core makes of a stick it reads itself.
      */
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         val stick = InputDevice.SOURCE_JOYSTICK
@@ -782,7 +783,7 @@ class ShellActivity : Activity(), Core.Listener {
             if (device != null) {
                 announce(device)
                 if (hids[device.id] == true) {
-                    val was = axes.getOrPut(device.id) { IntArray(4) }
+                    val was = axes.getOrPut(device.id) { IntArray(5) }
                     val hat = intArrayOf(Math.round(event.getAxisValue(MotionEvent.AXIS_HAT_X)), Math.round(event.getAxisValue(MotionEvent.AXIS_HAT_Y)))
                     for (axis in 0..1) if (hat[axis] != was[axis]) { was[axis] = hat[axis]; wire.hat(device.id, axis, hat[axis]) }
                     val pull = floatArrayOf(
@@ -794,6 +795,13 @@ class ShellActivity : Activity(), Core.Listener {
                             was[2 + side] = if (held) 1 else 0
                             wire.key(held, Wire.FROM_CONTROLLER, 0, 0, TRIGGER_LEFT + side, event.eventTime * 1_000_000L, device.id)
                         }
+                    }
+                    val dir = Hids.stick(was[4], event.getAxisValue(MotionEvent.AXIS_X), event.getAxisValue(MotionEvent.AXIS_Y))
+                    if (dir != was[4]) {
+                        val t = event.eventTime * 1_000_000L
+                        if (was[4] != 0) wire.key(false, Wire.FROM_CONTROLLER, 0, 0, was[4], t, device.id)
+                        if (dir != 0) wire.key(true, Wire.FROM_CONTROLLER, 0, 0, dir, t, device.id)
+                        was[4] = dir
                     }
                     if (!wire.isEmpty) core.send(wire)
                     return true
