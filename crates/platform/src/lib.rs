@@ -593,6 +593,11 @@ pub struct Tablet;
 
 pub static TABLET: Tablet = Tablet;
 
+/// The shortest delay the core's app host gives an app's `request_redraw` here (ms): small fast
+/// updates keep up at pen speed (the core holds a platform's answer to 50..=100; its own default,
+/// a Kindle's, is 100).
+const APP_REDRAW_MIN_MS: i32 = 50;
+
 impl Platform for Tablet {
     fn display_open(&self, w: &mut i32, h: &mut i32, dpi: &mut f32) -> i32 {
         let (status, fd, layer) = with(|s| {
@@ -710,6 +715,17 @@ impl Platform for Tablet {
     }
     fn display_fast_busy(&self) -> bool {
         with(|s| !s.pens.away && s.screen.fast_busy())
+    }
+    // An app's passes (the core's app host, its issue #542): a fast update smaller than a large
+    // frame goes the pen's way here, at pen speed, so an app may ask for a pass every
+    // APP_REDRAW_MIN_MS, and the far-apart changes of one fast pass (a game's piece leaving the top
+    // of its board and landing at the bottom) go as small updates of their own under the large
+    // frame's area (screen.rs, `apart_area`) rather than as one large frame that holds the panel.
+    fn app_redraw_min_ms(&self) -> i32 {
+        APP_REDRAW_MIN_MS
+    }
+    fn display_fast_apart_area(&self) -> i64 {
+        with(|s| s.screen.apart_area())
     }
     // The settle after writing with Ink edges at Solid asks what of r differs from what the panel
     // shows: answered from the record of what it was told (`settle_with`).
