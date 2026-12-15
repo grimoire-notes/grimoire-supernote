@@ -2,6 +2,7 @@ package io.github.ganten1998.grimoire.shell
 
 import android.view.InputDevice
 import android.view.KeyEvent
+import kotlin.math.abs
 
 /**
  * The keyboards and controllers the core has been told of, by the system's device id, and what each
@@ -239,6 +240,38 @@ class Hids(
             true -> "a controller"
             false -> "a keyboard"
             null -> "neither"
+        }
+
+        /** The d-pad's buttons, the core's codes for Linux's BTN_DPAD_UP to BTN_DPAD_RIGHT (hidkeys.rs). */
+        const val DPAD_UP = 544
+        const val DPAD_DOWN = 545
+        const val DPAD_LEFT = 546
+        const val DPAD_RIGHT = 547
+
+        /**
+         * A controller's left stick as the d-pad (#23), by the core's rule for one it reads itself (hidkeys.rs,
+         * hidkeys_stick_event):
+         * - An axis pushed past half its travel from the middle presses the d-pad's button that way.
+         * - Let back to a quarter or under, that button is released.
+         * - Only the axis pushed further presses, so a diagonal never presses two. One direction is held at a time.
+         *
+         * `held` is the button held (DPAD_UP to DPAD_RIGHT, or 0 for none). `x` and `y` are the stick as the system
+         * gives it, -1 to 1, with left and up negative. The answer is the button held after this. When it differs
+         * from `held`, `held` is let go and the answer, if not 0, is pressed.
+         */
+        fun stick(held: Int, x: Float, y: Float): Int {
+            val d = floatArrayOf(x, y)
+            if (held != 0) {
+                val axis = if (held == DPAD_LEFT || held == DPAD_RIGHT) 0 else 1
+                val sign = if (held == DPAD_UP || held == DPAD_LEFT) -1f else 1f
+                if (d[axis] * sign * 4f > 1f) return held
+            }
+            val axis = if (abs(d[0]) >= abs(d[1])) 0 else 1
+            if (abs(d[axis]) * 2f <= 1f) return 0
+            return when {
+                axis == 0 -> if (d[0] < 0f) DPAD_LEFT else DPAD_RIGHT
+                else -> if (d[1] < 0f) DPAD_UP else DPAD_DOWN
+            }
         }
     }
 }

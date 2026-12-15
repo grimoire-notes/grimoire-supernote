@@ -208,4 +208,32 @@ class HidsTest {
         hids.announce(device(9, merged, alphabetic, letters = true, keys = true))
         assertEquals(2, sent.count { it.startsWith("9 came keyboard") })
     }
+
+    /** The left stick as the d-pad (#23): the core's rule for a stick it reads itself (hidkeys.rs, hidkeys_stick_event). */
+    @Test
+    fun theLeftStickPressesTheDpadPastHalfAndLetsGoAtAQuarter() {
+        // at rest, and a push to half or less: nothing
+        assertEquals(0, Hids.stick(0, 0f, 0f))
+        assertEquals(0, Hids.stick(0, 0.5f, 0f))
+        assertEquals(0, Hids.stick(0, 0f, -0.5f))
+        // past half: that way's button (left and up are negative, as the system gives them)
+        assertEquals(Hids.DPAD_RIGHT, Hids.stick(0, 0.6f, 0f))
+        assertEquals(Hids.DPAD_LEFT, Hids.stick(0, -0.6f, 0f))
+        assertEquals(Hids.DPAD_UP, Hids.stick(0, 0f, -0.6f))
+        assertEquals(Hids.DPAD_DOWN, Hids.stick(0, 0f, 0.6f))
+        // held while it stays past a quarter; let go at a quarter or under
+        assertEquals(Hids.DPAD_RIGHT, Hids.stick(Hids.DPAD_RIGHT, 0.3f, 0f))
+        assertEquals(0, Hids.stick(Hids.DPAD_RIGHT, 0.25f, 0f))
+        assertEquals(Hids.DPAD_UP, Hids.stick(Hids.DPAD_UP, 0f, -0.3f))
+        assertEquals(0, Hids.stick(Hids.DPAD_UP, 0f, -0.2f))
+        // a diagonal: only the axis pushed further presses
+        assertEquals(Hids.DPAD_RIGHT, Hids.stick(0, 0.7f, -0.6f))
+        assertEquals(Hids.DPAD_UP, Hids.stick(0, 0.6f, -0.7f))
+        // one direction at a time: the one held stays while it is past a quarter, however far the other axis goes
+        assertEquals(Hids.DPAD_RIGHT, Hids.stick(Hids.DPAD_RIGHT, 0.3f, -0.9f))
+        // let go of it, the other axis presses at once
+        assertEquals(Hids.DPAD_UP, Hids.stick(Hids.DPAD_RIGHT, 0.1f, -0.9f))
+        // thrown straight across: the other way
+        assertEquals(Hids.DPAD_LEFT, Hids.stick(Hids.DPAD_RIGHT, -0.8f, 0f))
+    }
 }
