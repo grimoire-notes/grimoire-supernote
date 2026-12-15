@@ -73,10 +73,19 @@ impl Trace {
         }
     }
 
-    /// The pen's coming and going: "prox", "down", "up" or "leave".
-    pub(crate) fn pen(&mut self, k_ms: u32, what: &str) {
+    /// The pen's coming and going: "prox", "down", "up" or "leave"; `judge`, the word of a chord's
+    /// judge that ran on this sample ("far" or "near", touchgest_trace_judge), after it.
+    pub(crate) fn pen(&mut self, k_ms: u32, what: &str, judge: Option<&str>) {
         if self.on() {
-            touchgest_trace_pen(k_ms, what, true, &mut self.buf);
+            // (static words, as the core's devices write them)
+            let w = match (what, judge) {
+                ("prox", Some("far")) => "prox far",
+                ("prox", Some("near")) => "prox near",
+                ("down", Some("far")) => "down far",
+                ("down", Some("near")) => "down near",
+                _ => what,
+            };
+            touchgest_trace_pen(k_ms, w, true, &mut self.buf);
             self.flush_if_full(k_ms);
         }
     }
@@ -84,6 +93,22 @@ impl Trace {
     pub(crate) fn outcome(&mut self, k_ms: u32, o: TgOutcome) {
         if self.on() {
             touchgest_trace_outcome(k_ms, o, true, &mut self.buf);
+        }
+    }
+
+    /// A chord's end, from the recognizer's note: "E <k_ms> chord-end <reason>".
+    pub(crate) fn note(&mut self, k_ms: u32, o: &TgOut) {
+        if self.on() {
+            touchgest_trace_note(k_ms, o, true, &mut self.buf);
+        }
+    }
+
+    /// The system's cancel of every contact: "C <k_ms> system", which a replay hands to the
+    /// recognizer as the system's (touchgest_cancel_system).
+    pub(crate) fn cancel(&mut self, k_ms: u32) {
+        if self.on() {
+            touchgest_trace_cancel(k_ms, true, &mut self.buf);
+            self.flush_if_full(k_ms);
         }
     }
 
@@ -135,7 +160,7 @@ mod tests {
         f.c[0] = TgContact { id: 3, slot: 3, x: 10.4, y: 20.6, major: 41, tool: 0, ..TgContact::default() };
         f.n = 1;
         t.frame(&f, 7);
-        t.pen(8, "prox");
+        t.pen(8, "prox", None);
         t.outcome(9, TgOutcome::Rejected(TgReject::Hand));
         t.flush(9);
         let text = std::fs::read_to_string(&path).unwrap();
@@ -146,7 +171,7 @@ mod tests {
             Ok(TgTraceLine::Frame(g)) => assert_eq!((g.k_ms, g.n, g.c[0].major, g.c[0].x as i32), (7, 1, 41, 10)),
             other => panic!("not a frame: {other:?}"),
         }
-        assert!(matches!(touchgest_trace_parse_line(lines[2]), Ok(TgTraceLine::Pen { k_ms: 8, what: TgTracePen::Prox })));
+        assert!(matches!(touchgest_trace_parse_line(lines[2]), Ok(TgTraceLine::Pen { k_ms: 8, what: TgTracePen::Prox, judge: None })));
         assert_eq!(lines[3], "E 9 rejected hand");
 
         // a trace already at the cap is not written; one that reaches it ends with its line
@@ -161,5 +186,28 @@ mod tests {
         t.open(Some(&near), 1, (0, 1920, 2560, 300.0));
         assert!(!t.on(), "its header reached the cap");
         assert!(std::fs::read_to_string(&near).unwrap().ends_with("E 1 cap\n"));
+    }
+
+    #[test]
+    fn the_systems_cancel_a_judges_word_and_a_chords_end_are_the_cores_lines() {
+        let path = temp("chord");
+        let mut t = Trace::default();
+        t.open(Some(&path), 1, (0, 1920, 2560, 300.0));
+        t.outcome(2, TgOutcome::Chord(CHORD_PAGE));
+        t.pen(3, "prox", Some("far"));
+        t.cancel(4);
+        t.pen(5, "down", None);
+        t.pen(6, "up", Some("far")); // (a word only a prox or a down carries)
+        t.note(6, &TgOut { note: TgNote::Ended { reason: CHORD_END_STROKE, strokes: 1 }, ..TgOut::default() });
+        t.note(7, &TgOut { note: TgNote::Kept, ..TgOut::default() }); // (no line: only an end has one)
+        t.pen(8, "down", Some("near"));
+        t.flush(9);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(lines, ["E 2 chord page", "P 3 prox far", "C 4 system", "P 5 down", "P 6 up", "E 6 chord-end stroke", "P 8 down near"], "{text}");
+        let parsed: Vec<TgTraceLine> = lines.iter().map(|l| touchgest_trace_parse_line(l).unwrap()).collect();
+        assert!(matches!(parsed[1], TgTraceLine::Pen { k_ms: 3, what: TgTracePen::Prox, judge: Some(true) }));
+        assert!(matches!(parsed[2], TgTraceLine::Cancel { k_ms: 4 }));
+        assert!(matches!(parsed[6], TgTraceLine::Pen { k_ms: 8, what: TgTracePen::Down, judge: Some(false) }));
     }
 }
