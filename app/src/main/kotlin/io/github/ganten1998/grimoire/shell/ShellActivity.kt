@@ -128,6 +128,7 @@ class ShellActivity : Activity(), Core.Listener {
 
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
+        keepEdgeStrokes()
         core = Core(this, this, root)
         screen = ScreenView(this, { if (core.running) core.send(it) else it.clear() }) {
             // The system's toolbar is on its way: what shows under it is this layer.
@@ -144,6 +145,26 @@ class ShellActivity : Activity(), Core.Listener {
         setContentView(frame)
         focusScreen("the window is made")
         fullScreen()
+    }
+
+    /**
+     * The tablet's system has a back swipe of its own, and it takes strokes from an app it counts as third-party.
+     * A pen or finger stroke that starts within 48 dp of the left or right edge, in the lowest quarter of the
+     * screen, and runs 96 dp inward within 30 degrees of level is the system's from then on. The app gets a cancel
+     * and none of the rest of the stroke, and the lift becomes the system's back key, which onBackPressed ignores.
+     * The owner's report, 2026-12-14: the last lines of a page cut short at the bottom left and right (#21).
+     *
+     * The system tells a third-party app by the package name the focused window gives. That is the window's
+     * WindowManager.LayoutParams.packageName, the app's own to set, which the system looks up in the package
+     * manager. A name no installed package has is no app's to it, so a stroke in this window stays whole.
+     *
+     * The system takes the name once, when the first resume adds the window, so it is set here, before that.
+     * A later change is kept nowhere. Only this window gives the name; the Lab's and any dialog keep the real
+     * package. While no window has the focus (as the app starts, or just after a wake), the system goes by the
+     * activity's real package, and a stroke in that moment can still be cut.
+     */
+    private fun keepEdgeStrokes() {
+        window.attributes.packageName = WINDOW_PACKAGE
     }
 
     /**
@@ -403,7 +424,8 @@ class ShellActivity : Activity(), Core.Listener {
         // nothing that names the one tablet)
         core.note("shell: ${Build.MANUFACTURER} '${Build.MODEL}' board ${Build.BOARD}, firmware ${Build.DISPLAY}, " +
             "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}); screen ${real.x}x${real.y} at " +
-            "${metrics.densityDpi} dpi; view ${w}x$h at (${at[0]},${at[1]}); app ${packageManager.getPackageInfo(packageName, 0).versionName}")
+            "${metrics.densityDpi} dpi; view ${w}x$h at (${at[0]},${at[1]}); app ${packageManager.getPackageInfo(packageName, 0).versionName}; " +
+            "the window's package for the system ${window.attributes.packageName}")
         // (the run before this one, as its log was when it ended or the app was killed under it)
         core.publish()
         // (sticky: what it says now comes at once)
@@ -592,6 +614,12 @@ class ShellActivity : Activity(), Core.Listener {
     }
 
     private companion object {
+        /**
+         * The package name the window gives the system (keepEdgeStrokes): one no app may ever be installed under,
+         * in this namespace too (.lab and .probe are installed apps). Never empty, "android" or "system": the
+         * system would then go by the real package, or by its own, and count the app third-party again.
+         */
+        const val WINDOW_PACKAGE = "io.github.ganten1998.grimoire.window"
         const val NOTE_ERASER = "eraser-end-1"
         /** The life notes of a run other than its pauses and resumes (lifeNote). */
         const val LIFE_NOTES = 100
