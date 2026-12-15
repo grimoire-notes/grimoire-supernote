@@ -1092,6 +1092,8 @@ mod tests {
                 match o.outcome {
                     TgOutcome::Fired(id) => t.outcome = format!("fired {}", touchgest_gesture_name(id)),
                     TgOutcome::Rejected(r) => t.outcome = format!("refused {}", touchgest_reject_name(r)),
+                    // (none in this replay: its view has every chord slot off)
+                    TgOutcome::Chord(slot) => t.outcome = format!("chord {}", touchgest_chord_slot_name(slot)),
                     TgOutcome::None => {}
                 }
             }
@@ -1117,7 +1119,7 @@ mod tests {
             }
             clock = Some(k);
             match line {
-                Ok(TgTraceLine::Pen { k_ms, what }) => {
+                Ok(TgTraceLine::Pen { k_ms, what, .. }) => {
                     let (near, touching) = match what {
                         TgTracePen::Prox => (true, false),
                         TgTracePen::Down => (true, true),
@@ -1237,5 +1239,47 @@ mod tests {
         assert_eq!(v.to_string(), "thumb+mid+incoherent 5, +98 ms");
         let l = Landing { edge_mm: 5.4, sizes: (19, 9), apart_mm: 127.2, gap_ms: 161 };
         assert_eq!(l.to_string(), "the pair: 5 mm from the bottom, sizes 19/9, 127 mm apart, landed 161 ms apart");
+    }
+
+    // ---- fingers and pen -----------------------------------------------------------------------
+
+    /// Two fingertips 30 mm apart, 16 mm above the bottom edge, held still past the recognizer's
+    /// chord arm (450 ms after the second landed); then, before any pen, one slides 3.5 mm down into
+    /// the bottom band and the other 2.2 mm to the side, askew to it: edge and incoherent, a hand's
+    /// score, with too little travel or spread for a pinch to commit.
+    fn a_still_pair_then_askew() -> Script {
+        let (x0, y0) = (800.0, up(16.0));
+        let x1 = x0 + 30.0 * MM;
+        let a = |t: u32| ct(0, (x0, lerp(y0, y0 + 3.5 * MM, t, 700, 800)), 6);
+        let b = |t: u32| ct(1, (lerp(x1, x1 + 2.2 * MM, t, 700, 800), y0), 6);
+        let mut s = vec![(0, vec![a(0)])];
+        s.extend(script(1000, 10, |t| vec![a(t + 10), b(t + 10)]).into_iter().map(|(t, cs)| (t + 10, cs)));
+        s
+    }
+
+    /// A chord armed is a decision: the judge stops there, as it does at a fired gesture, so the
+    /// fingers that hold it are never ruled a hand (the pen's stroke would otherwise meet a palm).
+    #[test]
+    fn the_judge_stops_once_two_fingers_held_still_arm_a_chord() {
+        let s = a_still_pair_then_askew();
+        let chords = |on: bool| Play {
+            view: TgView { chords: if on { TG_CHORD_PAGE | TG_CHORD_EDGE } else { 0 }, w: W as i32, h: H as i32, ..view(false) },
+            ..play(true, false)
+        };
+        // with no chord slot on, the same touch is ruled a hand once it slides
+        let off = run(&s, chords(false));
+        let v = off.verdict.expect("ruled a hand with chords off");
+        assert_eq!((v.why, v.score), (1 << EDGE | 1 << INCOHERENT, 6), "{v}");
+        assert_eq!((off.moved(), off.result.as_str()), (0, "palm"), "{off:?}");
+        // with them on, it arms at 460 ms (the tick, 450 ms after the second finger), and nothing is ruled after
+        let on = run(&s, chords(true));
+        assert_eq!(on.verdict, None, "{on:?}");
+        assert_eq!(on.outcomes.first(), Some(&TgOutcome::Chord(CHORD_PAGE)), "{on:?}");
+        let begin = on.events.iter().find(|e| e.1 == InType::ChordBegin).expect("ChordBegin");
+        assert_eq!((begin.0, begin.2), (460, CHORD_PAGE), "{on:?}");
+        // the slide stays under the commit: the chord holds until the first finger lifts
+        let end = on.events.iter().find(|e| e.1 == InType::ChordEnd).expect("ChordEnd");
+        assert_eq!(end.2, CHORD_END_LIFTED, "{on:?}");
+        assert_eq!(on.moved(), 0, "{on:?}");
     }
 }

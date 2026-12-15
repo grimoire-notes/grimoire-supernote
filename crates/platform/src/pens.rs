@@ -6,7 +6,10 @@
 //! tip's pressure is given as the Kindle's pen reads the same hand (pressure_fit). Touch
 //! goes through the core's own recognizer (touchgest.rs), as on its other devices: each touch
 //! record is a frame of the contacts down, and the recognizer answers with the one-finger stream,
-//! the two-finger sessions (pinch, pan) and the gestures (two fingers down opens the Graph).
+//! the two-finger sessions (pinch, pan) and the gestures (two fingers down opens the Graph). Fingers
+//! held still, then the pen, are its chords: the pen's coming and going is told to it
+//! (touchgest_pen), and the system's cancel of the contacts goes to it as the system's
+//! (touchgest_cancel_system), which keeps an armed chord for the pen's next stroke.
 
 use crate::flash::{AtEdges, Lifts, PenNow, EDGE_BAND_MM};
 use crate::hand::{self, HandJudge};
@@ -29,6 +32,78 @@ const LEANS_TOLD: u32 = 40;
 /// port issue #2 needs, from the testers' tablets too, which keep no touch trace (trace.rs), and so
 /// is what the hand judge saw of a pair as it formed and why it ruled (hand.rs).
 const TOUCHES_TOLD: u32 = 40;
+/// The system's cancel of contacts held still has a line of its own every time, past TOUCHES_TOLD
+/// (`CancelLog`): whether the system takes fingers held still as the pen comes is what tells the
+/// chords' two paths apart (the fingers kept, or kept loose for the pen's next stroke). Held still:
+/// every contact down this long at least (ms, since the latest landed) ...
+const CANCEL_HELD_MS: u32 = 100;
+/// ... and none of them moved more than this from where it landed (mm). A chord kept is told
+/// whatever these say.
+const CANCEL_STILL_MM: f32 = 3.0;
+/// At most this many of those lines in a minute of the records' clock; past it, the first cancel of
+/// a later minute says how many were not written.
+const CANCELS_A_MINUTE: u32 = 120;
+
+/// The system's cancels of contacts held still, for their lines: how many so far, and the flood
+/// guard's minute (its start by the records' clock, the lines written in it, the ones not).
+#[derive(Clone, Copy, Debug, Default)]
+struct CancelLog {
+    n: u32,
+    started: bool,
+    minute_k: u32,
+    written: u32,
+    unwritten: u32,
+}
+
+impl CancelLog {
+    /// One more at `k_ms`: whether its line is written, and first, when a new minute begins, how
+    /// many of the last minute's were not.
+    fn admit(&mut self, k_ms: u32) -> (bool, Option<u32>) {
+        self.n += 1;
+        let mut before = None;
+        if !self.started || k_ms.wrapping_sub(self.minute_k) as i32 >= 60_000 {
+            before = (self.unwritten > 0).then_some(self.unwritten);
+            *self = CancelLog { n: self.n, started: true, minute_k: k_ms, ..CancelLog::default() };
+        }
+        if self.written < CANCELS_A_MINUTE {
+            self.written += 1;
+            (true, before)
+        } else {
+            self.unwritten += 1;
+            (false, before)
+        }
+    }
+}
+
+/// The line for the system's cancel number `n`: what was down (`held`, read just before it), the
+/// pen as `pen` says it, and what became of a chord (`out`, the recognizer's answer to the cancel).
+fn cancel_line(n: u32, held: &TgHeld, pen: &str, out: &TgOut) -> String {
+    let chord = match (out.note, held.chord) {
+        (TgNote::Loose { .. }, Some((slot, armed_ms))) => {
+            format!("a chord armed {armed_ms} ms before ({}): kept for the pen's next stroke", touchgest_chord_slot_name(slot))
+        }
+        (TgNote::Loose { .. }, None) => "one finger ready: kept for the pen's next stroke".to_string(),
+        _ => "no chord".to_string(),
+    };
+    format!(
+        "touch: the system's cancel #{n}: {} contact{}, held {} ms, still ({:.1} mm at most), the pen {pen}, {chord}",
+        held.n,
+        if held.n == 1 { "" } else { "s" },
+        held.held_ms,
+        held.far_mm
+    )
+}
+
+/// The pen's last records by their own clock (k_ms), for the system's cancel's line.
+#[derive(Clone, Copy, Debug, Default)]
+struct PenClock {
+    /// a pen record came since the start (or the last wake)
+    seen: bool,
+    /// its last record, its tip's last down, its last leaving
+    last_k: u32,
+    down_k: u32,
+    left_k: u32,
+}
 
 /// One touch, from its first contact to its last lift or the system's cancel, for the log
 /// (`TOUCHES_TOLD`).
@@ -65,6 +140,7 @@ fn touch_line(n: u32, t: &TouchSummary, k_ms: u32, cancelled: bool) -> String {
         (TgOutcome::Fired(id), _) => format!(", fired {}", touchgest_gesture_name(id)),
         (TgOutcome::Rejected(TgReject::Hand), Some(v)) => format!(", refused (hand: {v})"),
         (TgOutcome::Rejected(r), _) => format!(", refused ({})", touchgest_reject_name(r)),
+        (TgOutcome::Chord(slot), _) => format!(", chord ({})", touchgest_chord_slot_name(slot)),
     };
     // (a ruling the recognizer's own decision in the same frame wrote over)
     let hand = match (t.outcome, t.hand) {
@@ -192,10 +268,16 @@ pub(crate) struct Pens {
     /// the touch going on now, and how many were written down (`TOUCHES_TOLD`)
     touch_now: Option<TouchSummary>,
     touches_told: u32,
+    /// the system's cancels of contacts held still, and the pen's times, for their lines
+    cancels: CancelLog,
+    pclock: PenClock,
     /// the owner's touch trace, when the core asked for one (trace.rs)
     trace: Trace,
     pub sample_hook: Option<fn(&mut InEvent)>,
     pub batch_hook: Option<fn()>,
+    /// the touch lines written to the log (the tests read them)
+    #[cfg(test)]
+    said: Vec<String>,
 }
 
 impl Default for Pens {
@@ -250,9 +332,13 @@ impl Default for Pens {
             leans_told: 0,
             touch_now: None,
             touches_told: 0,
+            cancels: CancelLog::default(),
+            pclock: PenClock::default(),
             trace: Trace::default(),
             sample_hook: None,
             batch_hook: None,
+            #[cfg(test)]
+            said: Vec::new(),
         }
     }
 }
@@ -389,6 +475,80 @@ impl Pens {
             e.t_ms = now;
             e.key_mods |= self.pointer_mods(e.type_);
             self.queue.push_back(e);
+        }
+    }
+
+    /// A touch line into the log.
+    fn say(&mut self, line: &str) {
+        grimoire::util::qlog_str(line);
+        #[cfg(test)]
+        self.said.push(line.to_owned());
+    }
+
+    /// The recognizer's chord note (armed, kept, ended, a near miss) into the log, in the line the
+    /// core's other devices write (touchgest_note_line), and a chord's end into the trace.
+    fn tg_note(&mut self, k_ms: u32, out: &TgOut) {
+        let mut line = String::new();
+        if touchgest_note_line(out, &mut line) {
+            self.say(&line);
+        }
+        if !self.away {
+            self.trace.note(k_ms, out);
+        }
+    }
+
+    /// A decision the recognizer made away from a frame (a tick's, the pen's): the touch going on
+    /// keeps it for its line.
+    fn summary_outcome(&mut self, o: TgOutcome) {
+        if let (Some(t), false) = (self.touch_now.as_mut(), o == TgOutcome::None) {
+            t.outcome = o;
+        }
+    }
+
+    /// The pen's news for the recognizer (touchgest_pen): with no chord it ends the fingers down at
+    /// the pen's arrival or touch, as the pen always did; with one armed it keeps them and judges
+    /// where the pen came. Its answer is queued and its note logged; the judge's word for the trace's
+    /// pen line, when the judge ran.
+    fn pen_news(&mut self, k_ms: u32, news: TgPenNews) -> Option<&'static str> {
+        let mut out = TgOut::default();
+        touchgest_pen(&mut self.tg, k_ms, news, &mut out);
+        self.hand.answered(&out);
+        self.push_out(&out);
+        self.summary_outcome(out.outcome);
+        self.tg_note(k_ms, &out);
+        touchgest_trace_judge(&out)
+    }
+
+    /// The pen at `k_ms` (the records' clock), for the system's cancel's line.
+    fn pen_state(&self, k_ms: u32) -> String {
+        let ago = |at: u32| (k_ms.wrapping_sub(at) as i32).max(0);
+        let c = &self.pclock;
+        if !c.seen {
+            "not seen yet".to_string()
+        } else if self.tpen.touching {
+            format!("touching (down {} ms)", ago(c.down_k))
+        } else if self.tpen.prox {
+            format!("hovering (its last sample {} ms before)", ago(c.last_k))
+        } else {
+            format!("away (left {} ms before)", ago(c.left_k))
+        }
+    }
+
+    /// The system's cancel at `k_ms` of what `held` says was down, which the recognizer answered
+    /// with `out`: its line when the contacts were held still or a chord was kept, past
+    /// TOUCHES_TOLD, under the flood guard.
+    fn cancel_told(&mut self, k_ms: u32, held: &TgHeld, out: &TgOut) {
+        let still = held.n > 0 && held.held_ms >= CANCEL_HELD_MS && held.far_mm <= CANCEL_STILL_MM;
+        if !still && !matches!(out.note, TgNote::Loose { .. }) {
+            return;
+        }
+        let (write, before) = self.cancels.admit(k_ms);
+        if let Some(m) = before {
+            self.say(&format!("touch: {m} more of the system's cancels not written (at most {CANCELS_A_MINUTE} lines a minute)"));
+        }
+        if write {
+            let line = cancel_line(self.cancels.n, held, &self.pen_state(k_ms), out);
+            self.say(&line);
         }
     }
 
@@ -597,6 +757,16 @@ impl Pens {
         let k_ms = kernel_times(p.t_ns).0;
         let near = p.action != wire::PEN_LEAVE;
         let touching = matches!(p.action, wire::PEN_DOWN | wire::PEN_MOVE);
+        let (was_near, was_touching) = (self.tpen.prox, self.tpen.touching);
+        let (arrive, down) = (near && !was_near, touching && !was_touching);
+        self.pclock.seen = true;
+        self.pclock.last_k = k_ms;
+        if down {
+            self.pclock.down_k = k_ms;
+        }
+        if was_near && !near {
+            self.pclock.left_k = k_ms;
+        }
         if touching || p.action == wire::PEN_UP {
             self.tip_at = self.pen_at;
         }
@@ -604,7 +774,7 @@ impl Pens {
         if near && (!self.tpen.prox || before == 0 || self.pen_at.wrapping_sub(before) >= 1000) {
             self.near_since = self.pen_at;
         }
-        if touching && !self.tpen.touching {
+        if down {
             self.stroke_start = Some(self.pen_at.wrapping_sub(self.near_since));
             // (the work pump reads during long work too: each down keeps its own time, the
             // newest 64 at most)
@@ -613,33 +783,41 @@ impl Pens {
             }
             self.downs.push(self.pen_at);
         }
-        if ((near && !self.tpen.prox) || (touching && !self.tpen.touching)) && touchgest_busy(&self.tg) {
-            // The pen arrived (or touched) while a finger, likely the palm, was down: that touch ends
-            // with the off-screen cancel, a pinch with its end, before the pen's own event. The pen
-            // always wins.
-            let mut out = TgOut::default();
-            touchgest_cancel(&mut self.tg, k_ms, &mut out);
-            self.push_out(&out);
-            self.hand.stop();
+        let (lx, ly) = self.to_logical(p.x, p.y);
+        let mut judge = None;
+        if arrive || down {
+            // The pen arrived (or touched) while a finger, likely the palm, was down: the recognizer
+            // ends that touch with the off-screen cancel, a pinch with its end, before the pen's own
+            // event (the pen always wins); unless fingers held still armed a chord, which keeps them
+            // for the pen and judges where it came.
+            let busy = touchgest_busy(&self.tg);
+            let at = TgPenAt::Pos(lx, ly);
+            for (now, news) in [(arrive, TgPenNews::Arrive(at)), (down, TgPenNews::Down(at))] {
+                if now {
+                    judge = judge.or(self.pen_news(k_ms, news));
+                }
+            }
+            if busy {
+                self.hand.stop();
+            }
         }
         // (the trace's order of the core's devices: one word a sample)
-        let what = if near && !self.tpen.prox {
+        let what = if arrive {
             Some("prox")
-        } else if touching && !self.tpen.touching {
+        } else if down {
             Some("down")
-        } else if !touching && self.tpen.touching {
+        } else if !touching && was_touching {
             Some("up")
-        } else if !near && self.tpen.prox {
+        } else if !near && was_near {
             Some("leave")
         } else {
             None
         };
         if let Some(what) = what.filter(|_| !self.away) {
-            self.trace.pen(k_ms, what);
+            self.trace.pen(k_ms, what, judge);
         }
         self.tpen.prox = near;
         self.tpen.touching = touching;
-        let (lx, ly) = self.to_logical(p.x, p.y);
         if touching {
             self.tpen.last = (lx, ly);
         }
@@ -712,6 +890,17 @@ impl Pens {
             hook(&mut e);
         }
         self.queue.push_back(e);
+        // After the pen's own event: its lift and its leaving (a lasso finishes before the chord
+        // that drew it ends), and each hover sample's place (a chord whose judge waits for one).
+        if was_touching && !touching {
+            self.pen_news(k_ms, TgPenNews::Up);
+        }
+        if p.action == wire::PEN_HOVER {
+            self.pen_news(k_ms, TgPenNews::Hover(TgPenAt::Pos(lx, ly)));
+        }
+        if was_near && !near {
+            self.pen_news(k_ms, TgPenNews::Leave);
+        }
     }
 
     fn contact(&self, f: &wire::Finger) -> TgContact {
@@ -749,15 +938,20 @@ impl Pens {
         let mut out = TgOut::default();
         if t.action == wire::TOUCH_CANCEL {
             // The system took the contacts away (its own palm rejection as the pen comes near):
-            // whatever was going on ends without a lift in its place, and nothing is down.
+            // whatever was going on ends without a lift in its place, and nothing is down (the
+            // recognizer's cancel, then a frame with nothing down); unless fingers held still had
+            // armed a chord, or one finger was ready for one, which the recognizer keeps for the
+            // pen's next stroke. What was down is read first, for the cancel's own line.
+            let held = touchgest_held_info(&self.tg, k_ms);
             self.hand.clear();
-            touchgest_cancel(&mut self.tg, k_ms, &mut out);
+            touchgest_cancel_system(&mut self.tg, k_ms, &self.tpen, &mut out);
             self.push_out(&out);
+            if !self.away {
+                self.trace.cancel(k_ms);
+            }
             self.touch_seen(None, &out, k_ms);
-            let empty = TgFrame { k_ms, ..TgFrame::default() };
-            touchgest_frame(&mut self.tg, &empty, &TgPen::default(), &mut out);
-            self.push_out(&out);
-            self.touch_seen(Some(&empty), &out, k_ms);
+            self.tg_note(k_ms, &out);
+            self.cancel_told(k_ms, &held, &out);
             self.touch_ended(k_ms, true);
             return;
         }
@@ -791,6 +985,7 @@ impl Pens {
         }
         self.push_out(&out);
         self.touch_seen(Some(&frame), &out, k_ms);
+        self.tg_note(k_ms, &out);
         if t.action == wire::TOUCH_UP {
             self.touch_ended(k_ms, false);
         }
@@ -837,7 +1032,8 @@ impl Pens {
         if let Some(t) = self.touch_now.take() {
             if self.touches_told < TOUCHES_TOLD && (t.most > 0 || t.major > 0) {
                 self.touches_told += 1;
-                grimoire::util::qlog_str(&touch_line(self.touches_told, &t, k_ms, cancelled));
+                let line = touch_line(self.touches_told, &t, k_ms, cancelled);
+                self.say(&line);
             }
         }
         self.trace.flush(k_ms);
@@ -985,12 +1181,16 @@ impl Pens {
         }
         self.buf.drain(..at);
         // Fingers held still send nothing: what only time decides (a tap's last lift, a lone
-        // finger's wait for its partner) is decided by the recognizer's tick.
+        // finger's wait for its partner, a chord's arm and its windows) is decided by the
+        // recognizer's tick.
         if !self.touched && touchgest_busy(&self.tg) {
             let mut out = TgOut::default();
-            touchgest_tick(&mut self.tg, now_ms(), &mut out);
+            let k = now_ms();
+            touchgest_tick(&mut self.tg, k, &mut out);
             self.hand.answered(&out);
             self.push_out(&out);
+            self.summary_outcome(out.outcome);
+            self.tg_note(k, &out);
         }
         self.touched = false;
         if let Some(batch) = self.batch_hook {
@@ -1033,6 +1233,7 @@ impl Pens {
         touchgest_frame(&mut self.tg, &TgFrame { k_ms: now_ms(), ..TgFrame::default() }, &TgPen::default(), &mut out);
         self.hand.clear();
         self.tpen = TgPen::default();
+        self.pclock = PenClock::default();
         self.fingers = false;
         self.lifts.reset();
     }
@@ -1432,6 +1633,12 @@ mod tests {
             touch_line(1, &t, 80, true),
             "touch: #1, 1 contact at most, the largest 5 (the panel's 0..255), 80 ms, the pen near, moved nothing, ended by the system's cancel"
         );
+        // fingers held still that armed a chord
+        let t = TouchSummary { began: 0, most: 2, major: 5, pen: true, outcome: TgOutcome::Chord(CHORD_EDGE), ..TouchSummary::default() };
+        assert_eq!(
+            touch_line(2, &t, 900, false),
+            "touch: #2, 2 contacts at once at most, the largest 5 (the panel's 0..255), 900 ms, the pen near, moved nothing, chord (edge)"
+        );
     }
 
     #[test]
@@ -1481,6 +1688,12 @@ mod tests {
 
     /// The same under the core's view v (what the screen in front tells the recognizer).
     fn through_pens_in(v: TgView, rot: i32, records: &[Record]) -> (Vec<InEvent>, Vec<String>) {
+        let (ev, lines, _) = through_pens_said(v, rot, records);
+        (ev, lines)
+    }
+
+    /// The same, and the touch lines it wrote to the log.
+    fn through_pens_said(v: TgView, rot: i32, records: &[Record]) -> (Vec<InEvent>, Vec<String>, Vec<String>) {
         static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("grimoire-pens-hand-{}-{n}", std::process::id()));
@@ -1500,7 +1713,7 @@ mod tests {
         // SAFETY: closing the two descriptors this test made.
         unsafe { libc::close(r); libc::close(w); }
         let _ = std::fs::remove_dir_all(&dir);
-        (ev, lines)
+        (ev, lines, std::mem::take(&mut p.said))
     }
 
     /// The trace's frames with two contacts: whether both were flagged palms.
@@ -1598,6 +1811,313 @@ mod tests {
         let (ev, lines) = through_pens(0, &r);
         assert!(ev.iter().any(|e| e.type_ == InType::Gesture && e.value == G_2_LEFT), "{ev:?} {lines:?}");
         assert!(palms(&lines).iter().all(|&p| !p));
+    }
+
+    // ---- fingers and pen -----------------------------------------------------------------------
+
+    /// The chords' view: the notebook's page in front, gestures on, both two-finger slots on, the
+    /// Manta's logical screen.
+    fn chord_view() -> TgView {
+        TgView { zoom_ok: true, gestures_on: true, ink: true, chords: TG_CHORD_PAGE | TG_CHORD_EDGE, w: 1920, h: 2560, ..TgView::default() }
+    }
+
+    /// Record times for the chords' tests (ns), `ms` after a start ten minutes ahead of now_ms(): the
+    /// read's own tick (at now_ms()) then comes before every record and decides nothing, and the
+    /// recognizer's windows run on the records' clock alone.
+    fn chord_clock() -> impl Fn(u32) -> i64 + Copy {
+        let t0 = now_ms().wrapping_add(600_000);
+        move |ms| t0.wrapping_add(ms) as i64 * 1_000_000
+    }
+
+    const MM: f32 = 300.0 / 25.4;
+    /// Two fingertips 30 mm apart on the left of the page (out of the edge band), and the pen far to
+    /// their right.
+    const FA: (f32, f32) = (400.0, 1100.0);
+    const FB: (f32, f32) = (400.0, 1100.0 + 30.0 * MM);
+    const FAR: (f32, f32) = (1500.0, 1300.0);
+
+    fn finger(id: i32, (x, y): (f32, f32)) -> Finger {
+        Finger { id, x, y, major: 60.0, pressure: 0.3 }
+    }
+
+    /// Records for the chords' tests on the clock `at`: touches with their fingers, and the pen.
+    struct Rec<C: Fn(u32) -> i64> {
+        at: C,
+    }
+
+    impl<C: Fn(u32) -> i64> Rec<C> {
+        fn touch(&self, action: u8, index: u8, ms: u32, fingers: &[(i32, (f32, f32))]) -> Record {
+            Record::Touch(Touch { action, index, t_ns: (self.at)(ms), fingers: fingers.iter().map(|&(id, p)| finger(id, p)).collect() })
+        }
+        fn pen(&self, action: u8, (x, y): (f32, f32), ms: u32) -> Record {
+            Record::Pen(Pen { action, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x, y, pressure: 0.3, tilt_x: 0.0, tilt_y: 0.0, t_ns: (self.at)(ms) })
+        }
+        /// Two fingers landing 20 ms apart at a and b and held still through `until` (a frame every
+        /// 50 ms from 70): the chord arms at the frame of 470, 450 ms after the second landed.
+        fn held(&self, a: (f32, f32), b: (f32, f32), until: u32) -> Vec<Record> {
+            let mut r = vec![self.touch(wire::TOUCH_DOWN, 0, 0, &[(0, a)]), self.touch(wire::TOUCH_MORE, 1, 20, &[(0, a), (1, b)])];
+            r.extend((70..=until).step_by(50).map(|ms| self.touch(wire::TOUCH_MOVE, 0, ms, &[(0, a), (1, b)])));
+            r
+        }
+        /// A stroke from `from`, down at `ms`, lifted 40 ms later.
+        fn stroke(&self, from: (f32, f32), ms: u32) -> Vec<Record> {
+            vec![self.pen(wire::PEN_DOWN, from, ms), self.pen(wire::PEN_MOVE, (from.0 + 100.0, from.1 + 50.0), ms + 20), self.pen(wire::PEN_UP, (from.0 + 100.0, from.1 + 50.0), ms + 40)]
+        }
+    }
+
+    fn types(ev: &[InEvent]) -> Vec<InType> {
+        ev.iter().map(|e| e.type_).collect()
+    }
+
+    /// Where the first event of type `t` (and value `v`, when given) is in `ev`.
+    fn at_of(ev: &[InEvent], t: InType, v: Option<i32>) -> usize {
+        ev.iter().position(|e| e.type_ == t && v.is_none_or(|v| e.value == v)).unwrap_or_else(|| panic!("no {t:?} {v:?} in {:?}", types(ev)))
+    }
+
+    fn off_screen_cancels(ev: &[InEvent]) -> usize {
+        ev.iter().filter(|e| touch_cancelled(e)).count()
+    }
+
+    /// The held path (the fingers' contacts keep coming): two fingers held still arm a chord, the
+    /// pen's arrival on their far side keeps them (no cancel), the pen writes under the chord for as
+    /// long as they are held, and the first finger's lift ends it.
+    #[test]
+    fn two_fingers_held_still_arm_a_chord_and_the_pens_arrival_keeps_them() {
+        let r = Rec { at: chord_clock() };
+        let mut records = r.held(FA, FB, 520);
+        records.push(r.pen(wire::PEN_HOVER, FAR, 600));
+        records.extend(r.stroke(FAR, 620));
+        records.push(r.touch(wire::TOUCH_MOVE, 0, 680, &[(0, FA), (1, FB)]));
+        records.extend(r.stroke((FAR.0, FAR.1 + 300.0), 700));
+        records.push(r.touch(wire::TOUCH_LESS, 0, 800, &[(0, FA), (1, FB)]));
+        records.push(r.touch(wire::TOUCH_UP, 0, 850, &[(1, FB)]));
+        records.push(r.pen(wire::PEN_LEAVE, FAR, 900));
+        let (ev, trace, said) = through_pens_said(chord_view(), 0, &records);
+        let t = types(&ev);
+        // the second finger ended the first one's stream (as always), and the arm ended the pinch
+        // the pair had opened
+        let begin = at_of(&ev, InType::ChordBegin, Some(CHORD_PAGE));
+        assert_eq!(t[..3], [InType::TouchDown, InType::TouchUp, InType::PinchBegin], "{t:?}");
+        assert_eq!(t[begin - 1], InType::PinchEnd, "{t:?}");
+        assert_eq!((ev[begin].x, ev[begin].y, ev[begin].x2, ev[begin].y2), (FA.0, FA.1, FB.0, FB.1));
+        // the pen's arrival cancelled nothing: one off-screen cancel (the second finger's), one PinchEnd
+        assert_eq!(off_screen_cancels(&ev), 1, "{t:?}");
+        assert_eq!(t.iter().filter(|&&x| x == InType::PinchEnd).count(), 1, "{t:?}");
+        // both strokes under the chord, which ends at the first finger's lift, after them
+        let end = at_of(&ev, InType::ChordEnd, None);
+        assert_eq!(ev[end].value, CHORD_END_LIFTED);
+        let pen: Vec<InType> = t[begin + 1..end].iter().copied().filter(|x| !matches!(x, InType::PenButton)).collect();
+        assert_eq!(pen, [InType::PenHover, InType::PenDown, InType::PenMove, InType::PenUp, InType::PenDown, InType::PenMove, InType::PenUp], "{t:?}");
+        assert_eq!(t[end + 1..], [InType::PenLeave], "{t:?}");
+        // the log, in the core's words, and the touch's line
+        for want in [
+            "touch: chord: armed: two fingers on the page, 30 mm apart, held still 450 ms (0.0 mm at most)",
+            "touch: chord: the pen came near: the fingers kept",
+            "touch: chord: ended (the fingers lifted) after 2 strokes",
+        ] {
+            assert!(said.iter().any(|l| l == want), "{want:?} not in {said:#?}");
+        }
+        assert!(said.iter().any(|l| l.starts_with("touch: #1, 2 contacts") && l.contains(", chord (page)")), "{said:#?}");
+        assert!(!said.iter().any(|l| l.starts_with("touch: the system's cancel")), "{said:#?}");
+        // the trace: the arm, the judge's word on the pen's arrival, the end
+        for want in [" chord page", " prox far", " chord-end lifted"] {
+            assert!(trace.iter().any(|l| l.ends_with(want)), "{want:?} not in {trace:#?}");
+        }
+    }
+
+    /// Fingers held still may send no frame after the second lands: the read's own tick arms the
+    /// chord (at now_ms(), the records' clock on the tablet: here the records are a second old).
+    #[test]
+    fn the_reads_tick_arms_a_chord_when_still_fingers_send_nothing() {
+        let t0 = now_ms().wrapping_sub(1000);
+        let r = Rec { at: move |ms: u32| t0.wrapping_add(ms) as i64 * 1_000_000 };
+        let records = [r.touch(wire::TOUCH_DOWN, 0, 0, &[(0, FA)]), r.touch(wire::TOUCH_MORE, 1, 20, &[(0, FA), (1, FB)])];
+        let (ev, trace, said) = through_pens_said(chord_view(), 0, &records);
+        let begin = at_of(&ev, InType::ChordBegin, Some(CHORD_PAGE));
+        assert_eq!(types(&ev)[begin - 1], InType::PinchEnd);
+        assert!(said.iter().any(|l| l.starts_with("touch: chord: armed: two fingers on the page, 30 mm apart, held still ")), "{said:#?}");
+        // (the core's readers trace a frame's decision, not a tick's)
+        assert!(!trace.iter().any(|l| l.starts_with("E ")), "{trace:#?}");
+    }
+
+    /// The loose path (the system takes the fingers as the pen comes): the chord is kept for the pen's
+    /// next stroke and ends as it lifts, after the PenUp; the next stroke is the pen's own. Whichever
+    /// comes first, the pen or the cancel, and with the pen too near the fingers the chord ends at
+    /// once.
+    #[test]
+    fn the_systems_cancel_keeps_an_armed_chord_for_the_pens_next_stroke() {
+        // the pen first (the judge keeps the fingers), then the system's cancel
+        let r = Rec { at: chord_clock() };
+        let mut records = r.held(FA, FB, 520);
+        records.push(r.pen(wire::PEN_HOVER, FAR, 600));
+        records.push(r.touch(wire::TOUCH_CANCEL, 0, 610, &[]));
+        records.extend(r.stroke(FAR, 650));
+        records.extend(r.stroke((FAR.0, FAR.1 + 300.0), 750));
+        records.push(r.pen(wire::PEN_LEAVE, FAR, 850));
+        let (ev, trace, said) = through_pens_said(chord_view(), 0, &records);
+        let t = types(&ev);
+        let begin = at_of(&ev, InType::ChordBegin, Some(CHORD_PAGE));
+        let end = at_of(&ev, InType::ChordEnd, None);
+        assert_eq!(ev[end].value, CHORD_END_STROKE);
+        assert_eq!(t[begin + 1..], [
+            InType::PenHover, InType::PenDown, InType::PenMove, InType::PenUp, InType::ChordEnd,
+            InType::PenDown, InType::PenMove, InType::PenUp, InType::PenLeave,
+        ], "{t:?}");
+        assert_eq!(off_screen_cancels(&ev), 1, "{t:?}");
+        for want in [
+            "touch: chord: the pen came near: the fingers kept",
+            "touch: chord: the system took the fingers 140 ms into the chord: kept for the pen's next stroke",
+            "touch: the system's cancel #1: 2 contacts, held 590 ms, still (0.0 mm at most), the pen hovering (its last sample 10 ms before), a chord armed 140 ms before (page): kept for the pen's next stroke",
+            "touch: chord: ended (the pen's stroke ended) after 1 stroke",
+        ] {
+            assert!(said.iter().any(|l| l == want), "{want:?} not in {said:#?}");
+        }
+        assert!(said.iter().any(|l| l.starts_with("touch: #1, 2 contacts") && l.contains(", chord (page)") && l.ends_with(", ended by the system's cancel")), "{said:#?}");
+        let c = trace.iter().position(|l| l.starts_with("C ") && l.ends_with(" system")).expect("the C line");
+        let e = trace.iter().position(|l| l.ends_with(" chord-end stroke")).expect("the chord's end");
+        assert!(c < e, "{trace:#?}");
+        assert!(!trace[c + 1..].iter().any(|l| l.starts_with("F ")), "no empty frame after the C line: {trace:#?}");
+
+        // the system's cancel first (the pen not seen yet), then the pen on the far side
+        let r = Rec { at: chord_clock() };
+        let mut records = r.held(FA, FB, 520);
+        records.push(r.touch(wire::TOUCH_CANCEL, 0, 600, &[]));
+        records.push(r.pen(wire::PEN_HOVER, FAR, 650));
+        records.extend(r.stroke(FAR, 700));
+        let (ev, _, said) = through_pens_said(chord_view(), 0, &records);
+        let t = types(&ev);
+        let begin = at_of(&ev, InType::ChordBegin, Some(CHORD_PAGE));
+        assert_eq!(t[begin + 1..], [InType::PenHover, InType::PenDown, InType::PenMove, InType::PenUp, InType::ChordEnd], "{t:?}");
+        assert!(said.iter().any(|l| l == "touch: the system's cancel #1: 2 contacts, held 580 ms, still (0.0 mm at most), the pen not seen yet, a chord armed 130 ms before (page): kept for the pen's next stroke"), "{said:#?}");
+
+        // the pen comes too near the fingers: the chord ends at its arrival, and its stroke is ink
+        let r = Rec { at: chord_clock() };
+        let mut records = r.held(FA, FB, 520);
+        records.push(r.touch(wire::TOUCH_CANCEL, 0, 600, &[]));
+        let near = (FA.0 + 20.0 * MM, FA.1);
+        records.push(r.pen(wire::PEN_HOVER, near, 650));
+        records.extend(r.stroke(near, 700));
+        let (ev, trace, said) = through_pens_said(chord_view(), 0, &records);
+        let t = types(&ev);
+        let end = at_of(&ev, InType::ChordEnd, None);
+        assert_eq!(ev[end].value, CHORD_END_NEAR);
+        assert_eq!(t[end + 1..], [InType::PenHover, InType::PenDown, InType::PenMove, InType::PenUp], "{t:?}");
+        assert!(said.iter().any(|l| l == "touch: chord: ended (the pen came too near the fingers) after 0 strokes"), "{said:#?}");
+        assert!(trace.iter().any(|l| l.ends_with(" prox near")), "{trace:#?}");
+    }
+
+    /// With no chord armed, the system's cancel gives what the port always gave (the recognizer's
+    /// cancel, then a frame with nothing down), event for event, with every chord slot off or on: one
+    /// finger, and a pair that the system takes before the arm.
+    #[test]
+    fn the_systems_cancel_with_no_chord_is_what_it_always_was() {
+        let off = TgView { chords: 0, ..chord_view() };
+        for (view, n) in [(off, 1), (off, 2), (chord_view(), 1), (chord_view(), 2)] {
+            let r = Rec { at: chord_clock() };
+            let fingers: Vec<(i32, (f32, f32))> = [(0, FA), (1, FB)][..n].to_vec();
+            let mut records = vec![r.touch(wire::TOUCH_DOWN, 0, 0, &fingers[..1])];
+            if n == 2 {
+                records.push(r.touch(wire::TOUCH_MORE, 1, 20, &fingers));
+            }
+            records.extend((70..=270).step_by(50).map(|ms| r.touch(wire::TOUCH_MOVE, 0, ms, &fingers)));
+            records.push(r.touch(wire::TOUCH_CANCEL, 0, 310, &[]));
+            let (ev, _, said) = through_pens_said(view, 0, &records);
+            // the same frames into a recognizer of its own, then the pair the port used to send
+            let q = Pens { w: 1920.0, h: 2560.0, ..Pens::default() };
+            let mut g = TouchGest::default();
+            touchgest_init(&mut g, 300.0);
+            touchgest_set_slots(&mut g, 10);
+            touchgest_set_view(&mut g, view);
+            let mut want = Vec::new();
+            let mut take = |out: &TgOut| want.extend(out.ev[..out.n].iter().map(|e| (e.type_, e.value, e.x, e.y)));
+            for rec in &records[..records.len() - 1] {
+                let Record::Touch(t) = rec else { unreachable!() };
+                let mut f = TgFrame { k_ms: kernel_times(t.t_ns).0, ..TgFrame::default() };
+                for c in &t.fingers {
+                    f.c[f.n] = q.contact(c);
+                    f.n += 1;
+                }
+                let mut out = TgOut::default();
+                touchgest_frame(&mut g, &f, &TgPen::default(), &mut out);
+                take(&out);
+            }
+            let k = (r.at)(310) / 1_000_000;
+            let mut out = TgOut::default();
+            touchgest_cancel(&mut g, k as u32, &mut out);
+            take(&out);
+            touchgest_frame(&mut g, &TgFrame { k_ms: k as u32, ..TgFrame::default() }, &TgPen::default(), &mut out);
+            take(&out);
+            let got: Vec<_> = ev.iter().map(|e| (e.type_, e.value, e.x, e.y)).collect();
+            assert_eq!(got, want, "{n} finger(s), chords {}", view.chords);
+            assert!(!touchgest_busy(&g));
+            // the cancel's own line, with no chord; and with the slots on, why the pair armed none
+            assert!(said.iter().any(|l| l == &format!("touch: the system's cancel #1: {n} contact{}, held {} ms, still (0.0 mm at most), the pen not seen yet, no chord", if n == 1 { "" } else { "s" }, if n == 1 { 310 } else { 290 })), "{said:#?}");
+            let missed = said.iter().any(|l| l == "touch: chord: not armed: the system took the fingers 290 ms in");
+            assert_eq!(missed, n == 2 && view.chords != 0, "{said:#?}");
+        }
+    }
+
+    /// Every system cancel of contacts held still is told, after the first TOUCHES_TOLD touches as
+    /// well, with the pen's state; a short touch or one that moved is not.
+    #[test]
+    fn every_system_cancel_of_contacts_held_still_is_told_past_the_first_touches() {
+        let r = Rec { at: chord_clock() };
+        let mut records = Vec::new();
+        for i in 0..=TOUCHES_TOLD {
+            let ms = i * 100;
+            records.push(r.touch(wire::TOUCH_DOWN, 0, ms, &[(0, FA)]));
+            records.push(r.touch(wire::TOUCH_UP, 0, ms + 30, &[(0, FA)]));
+        }
+        let t0 = (TOUCHES_TOLD + 1) * 100 + 1000;
+        // held still 170 ms, the pen near as the system takes it
+        records.push(r.touch(wire::TOUCH_DOWN, 0, t0, &[(0, FA)]));
+        records.push(r.touch(wire::TOUCH_MOVE, 0, t0 + 150, &[(0, (FA.0 + 1.0, FA.1))]));
+        records.push(r.pen(wire::PEN_HOVER, FAR, t0 + 160));
+        records.push(r.touch(wire::TOUCH_CANCEL, 0, t0 + 170, &[]));
+        records.push(r.pen(wire::PEN_LEAVE, FAR, t0 + 300));
+        // down 50 ms, then moved 4 mm in 300: neither is told
+        records.push(r.touch(wire::TOUCH_DOWN, 0, t0 + 1000, &[(0, FA)]));
+        records.push(r.touch(wire::TOUCH_CANCEL, 0, t0 + 1050, &[]));
+        records.push(r.touch(wire::TOUCH_DOWN, 0, t0 + 2000, &[(0, FA)]));
+        records.push(r.touch(wire::TOUCH_MOVE, 0, t0 + 2300, &[(0, (FA.0 + 4.0 * MM, FA.1))]));
+        records.push(r.touch(wire::TOUCH_CANCEL, 0, t0 + 2310, &[]));
+        // and once the pen has gone, held still 400 ms
+        records.push(r.touch(wire::TOUCH_DOWN, 0, t0 + 3000, &[(0, FA)]));
+        records.push(r.touch(wire::TOUCH_CANCEL, 0, t0 + 3400, &[]));
+        let (_, _, said) = through_pens_said(chord_view(), 0, &records);
+        let cancels: Vec<&String> = said.iter().filter(|l| l.starts_with("touch: the system's cancel")).collect();
+        assert_eq!(cancels, [
+            "touch: the system's cancel #1: 1 contact, held 170 ms, still (0.1 mm at most), the pen hovering (its last sample 10 ms before), no chord",
+            "touch: the system's cancel #2: 1 contact, held 400 ms, still (0.0 mm at most), the pen away (left 3100 ms before), no chord",
+        ], "{said:#?}");
+        assert!(said.iter().any(|l| l.starts_with(&format!("touch: #{TOUCHES_TOLD},"))), "{said:#?}");
+        assert!(!said.iter().any(|l| l.starts_with(&format!("touch: #{},", TOUCHES_TOLD + 1))), "{said:#?}");
+    }
+
+    /// The cancel's lines stop at CANCELS_A_MINUTE in a minute of the records' clock; the first of a
+    /// later minute says how many were not written, and the count goes on through them.
+    #[test]
+    fn the_systems_cancel_lines_stop_at_their_limit_a_minute_and_say_how_many_were_not_written() {
+        let (rd, w) = pipe();
+        let mut p = Pens { fd: rd, w: 1920.0, h: 2560.0, dpi: 300.0, ..Pens::default() };
+        assert_eq!(p.open(), 0);
+        p.set_view(chord_view());
+        let r = Rec { at: chord_clock() };
+        let held = |ms: u32| [r.touch(wire::TOUCH_DOWN, 0, ms, &[(0, FA)]), r.touch(wire::TOUCH_CANCEL, 0, ms + 150, &[])];
+        for i in 0..CANCELS_A_MINUTE + 5 {
+            send(w, &held(i * 200));
+            drain(&mut p);
+        }
+        send(w, &held(61_000));
+        drain(&mut p);
+        let said: Vec<&String> = p.said.iter().filter(|l| !l.starts_with("touch: #")).collect();
+        assert_eq!(said.len(), CANCELS_A_MINUTE as usize + 2, "{said:#?}");
+        assert!(said[0].starts_with("touch: the system's cancel #1: "), "{}", said[0]);
+        assert!(said[CANCELS_A_MINUTE as usize - 1].starts_with(&format!("touch: the system's cancel #{CANCELS_A_MINUTE}: ")));
+        assert_eq!(said[CANCELS_A_MINUTE as usize], "touch: 5 more of the system's cancels not written (at most 120 lines a minute)");
+        assert!(said[CANCELS_A_MINUTE as usize + 1].starts_with(&format!("touch: the system's cancel #{}: ", CANCELS_A_MINUTE + 6)));
+        // SAFETY: closing the two descriptors this test made.
+        unsafe { libc::close(rd); libc::close(w); }
     }
 
     #[test]
