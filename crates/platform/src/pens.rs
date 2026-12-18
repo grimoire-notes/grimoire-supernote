@@ -445,8 +445,11 @@ impl Pens {
     /// One key, button or direction of an announced device, in the Linux input numbers the core's
     /// shortcuts are written in (type 1 a key with value 1 down and 0 up; type 3 a direction pad's
     /// axis 16 or 17). The core's own rules decide what it is: a new press, a release, or nothing
-    /// (a repeat, a modifier alone).
-    fn key(&mut self, device: i32, type_: i32, code: i32, value: i32) {
+    /// (a repeat, a modifier alone). `k_ms` is the system's time of it in the core's milliseconds
+    /// (the event's own, `kernel_times`), 0 where the wire gives none (a direction pad's axis): an
+    /// app's KEY event passes it on (grimoire-scribe #586), so a key read late is timed when it
+    /// happened.
+    fn key(&mut self, device: i32, type_: i32, code: i32, value: i32, k_ms: u32) {
         if !self.keys_on {
             return;
         }
@@ -462,6 +465,7 @@ impl Pens {
                 key_mods: p.mods as u32,
                 gamepad: p.gamepad,
                 t_ms: now_ms(),
+                k_ms,
                 hid_name: name,
                 hid_vendor: vendor,
                 hid_product: product,
@@ -889,7 +893,7 @@ impl Pens {
                 e.value = quarters as i32;
                 self.queue.push_back(e);
             }
-            Record::Key { down, from, repeat, scan, device, .. } => {
+            Record::Key { down, from, repeat, scan, device, t_ns, .. } => {
                 // The side strip's keys are the system's and none is the core's. They say nothing
                 // of the system's drawing either: the strip sends them for any touch of it, a hand
                 // resting on it while writing included (keys 300, 301, 309 and 310, whole streams
@@ -909,11 +913,11 @@ impl Pens {
                 if from == wire::FROM_STRIP {
                     self.strip_key();
                 } else if repeat == 0 && scan > 0 {
-                    self.key(device, 1, scan, down as i32);
+                    self.key(device, 1, scan, down as i32, kernel_times(t_ns).0);
                 }
             }
             Record::Hid { device, came, controller, vendor, product, name } => self.hid(device, came, controller, vendor, product, &name),
-            Record::Hat { device, axis, value } => self.key(device, 3, 16 + (axis & 1) as i32, value as i32),
+            Record::Hat { device, axis, value } => self.key(device, 3, 16 + (axis & 1) as i32, value as i32, 0),
             Record::Life(_) | Record::Other(_) => {}
         }
     }
@@ -1278,6 +1282,15 @@ mod tests {
         assert_eq!((ev[0].value, ev[0].key_mods, ev[0].gamepad), (30, KEYMOD_SHIFT as u32, false));
         assert_eq!(ev[0].hid_vendor, 0x05ac);
         assert_eq!(ev[2].key_mods, KEYMOD_SHIFT as u32);
+        // Each key carries the system's time of it, in the core's milliseconds (an app's KEY event
+        // passes it on); none came with these, so 0.
+        assert_eq!((ev[0].k_ms, ev[1].k_ms), (0, 0));
+        send(w, &[
+            Record::Key { down: true, from: wire::FROM_KEYBOARD, repeat: 0, code: 0, scan: 30, t_ns: 7_000_123_456, device: 4 },
+            Record::Key { down: false, from: wire::FROM_KEYBOARD, repeat: 0, code: 0, scan: 30, t_ns: 7_064_999_999, device: 4 },
+        ]);
+        let ev = drain(&mut p);
+        assert_eq!(ev.iter().map(|e| (e.type_, e.k_ms)).collect::<Vec<_>>(), vec![(InType::Key, 7_000), (InType::KeyUp, 7_064)]);
         // A controller's button, its direction pad as an axis, and its going.
         send(w, &[
             key(9, 304, true),
@@ -1292,6 +1305,8 @@ mod tests {
             ev.iter().map(|e| (e.type_, e.value, e.gamepad)).collect::<Vec<_>>(),
             vec![(InType::Key, 304, true), (InType::KeyUp, 304, true), (InType::Key, 544, true), (InType::KeyUp, 544, true), (InType::HidDetach, 0, true)]
         );
+        // (the direction pad's axis comes with no time of its own)
+        assert_eq!(ev[2].k_ms, 0);
         assert_eq!(p.hid_list(&mut list), 1);
         hidkeys_set_mods_held(0);
         // SAFETY: closing the two descriptors this test made.
