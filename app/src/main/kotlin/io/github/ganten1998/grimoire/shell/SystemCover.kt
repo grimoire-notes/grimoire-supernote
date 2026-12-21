@@ -21,8 +21,8 @@ class SystemCover(private val tell: (Int) -> Unit, private val note: (String) ->
 
     /**
      * The system's side bar or status bar shows, by its own word (ShellActivity, systemBars), and
-     * has not said it is gone. Cleared at a pause, when its word is not heard, and when the focus
-     * comes back (`gaveBack`).
+     * has not said it is gone. Cleared at a pause, from when on its word is not told here (it is for
+     * Pauses.kt until the core sleeps), and when the focus comes back (`gaveBack`).
      */
     var barsShowing = false
         private set

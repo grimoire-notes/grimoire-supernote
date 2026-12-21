@@ -18,6 +18,9 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
@@ -144,6 +147,7 @@ class ShellActivity : Activity(), Core.Listener {
         setContentView(frame)
         focusScreen("the window is made")
         fullScreen()
+        watchLeaving()
     }
 
     /**
@@ -221,8 +225,86 @@ class ShellActivity : Activity(), Core.Listener {
     /** The core drew through the driver since the layer was last redrawn. */
     private var behind = true
 
+    // ---- what a pause is -----------------------------------------------------------------------------
+
+    /**
+     * Whether a pause is a sleep to the core, or a Home key that leaves Grimoire's picture on the panel
+     * (Pauses.kt has the rules, #29). Told of every pause, stop and resume, of what `leaving` hears, and
+     * through a pause of what `systemBars` does; its timer runs on the main thread, and is gone from the
+     * resume and from onDestroy on.
+     */
+    private val pauses = Pauses { line -> if (core.running) core.note(line) else Log.i(Core.TAG, line) }
+    private val main = Handler(Looper.getMainLooper())
+    private val pauseTick = Runnable { judgedLater(pauses.tick(SystemClock.uptimeMillis(), core.running)) }
+
+    /**
+     * The Home key's word (the system closes its dialogs, for the reason "homekey", just before it starts
+     * its home) and the screen going off. Heard for as long as the activity lives, not only in front:
+     * either can come after the pause.
+     */
+    private val leaving = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val now = SystemClock.uptimeMillis()
+            @Suppress("DEPRECATION") // (what is deprecated is an app's sending it)
+            when (intent.action) {
+                Intent.ACTION_CLOSE_SYSTEM_DIALOGS -> if (intent.getStringExtra("reason") == HOME_KEY) judgedLater(pauses.homeKey(now))
+                Intent.ACTION_SCREEN_OFF -> judgedLater(pauses.screenOff(now))
+            }
+        }
+    }
+
+    private fun watchLeaving() {
+        @Suppress("DEPRECATION") val filter = IntentFilter(Intent.ACTION_CLOSE_SYSTEM_DIALOGS).apply { addAction(Intent.ACTION_SCREEN_OFF) }
+        try {
+            // (the system sends both: received from outside the app)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(leaving, filter, Context.RECEIVER_EXPORTED)
+            else registerReceiver(leaving, filter)
+        } catch (_: Throwable) { }
+    }
+
+    /** Does what `pauses` answered, and sets its timer as it now wants it. */
+    private fun judged(what: Pauses.Do) {
+        main.removeCallbacks(pauseTick)
+        val due = pauses.nextDue()
+        if (due != Pauses.NONE) main.postAtTime(pauseTick, due)
+        when (what) {
+            Pauses.Do.SLEEP -> {
+                // (whatever the shell holds for the link, a Wi-Fi lock for its discovery say, is let go
+                // here and not in onPause: the link goes on through a held pause, and still needs it)
+                if (core.running) { wire.life(Wire.LIFE_PAUSE); core.send(wire) }
+                // (asleep, the core is told nothing of the system's bars, and no return waits on them)
+                watchSystemBars(false)
+            }
+            Pauses.Do.RETURN -> comeBack()
+            // (the answers to a resume are onResume's to act on)
+            Pauses.Do.HOLD, Pauses.Do.WAKE, Pauses.Do.SHOWN -> { }
+        }
+    }
+
+    /** As `judged`, after onPause is over: a sleep told then has the log's copies brought up to date again, with the core's answer to it. */
+    private fun judgedLater(what: Pauses.Do) {
+        judged(what)
+        if (what == Pauses.Do.SLEEP) core.paused()
+    }
+
+    /**
+     * Brings Grimoire back in front of a home that shows nothing: the activity starts itself, which for a
+     * singleTask activity is its own task coming forward. Android lets an app do that from behind while a
+     * window of its own is on the panel. It is asked only in a pause nothing has stopped, so one is; and as
+     * another app may be starting above it even then, not in a pause that had the side menu or the toolbar
+     * open, nor with no program to bring back (`pauses` keeps both).
+     */
+    private fun comeBack() {
+        if (isFinishing) return
+        try {
+            startActivity(Intent(this, ShellActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (t: Throwable) { lifeNote("shell: could not ask for the front: $t", always = true) }
+    }
+
     override fun onResume() {
         super.onResume()
+        val back = pauses.resumed(SystemClock.uptimeMillis())
+        judged(back)
         // The core is judged by its heartbeat while the app is in front, from a fresh wait.
         core.judging = true
         if (!Environment.isExternalStorageManager()) { askForFiles(); return }
@@ -233,6 +315,13 @@ class ShellActivity : Activity(), Core.Listener {
         if (!started) {
             // (after the first layout: the program needs the view's place on the panel)
             screen.post { start() }
+        } else if (back == Pauses.Do.SHOWN) {
+            // The core never slept, and is sent nothing here: a wake (LIFE_RESUME) is the end of a sleep
+            // to it, and what goes before one only changes while another app is in front. Its whole
+            // picture comes with the focus. The home's window took that, and the core was told the
+            // system's window is over the app (LIFE_COVERED); as it comes back, a moment from now, the
+            // core is asked for a clean picture (LIFE_EXPOSED, onWindowFocusChanged), and the keys are
+            // the app's again. Where the focus was never lost, nothing came over the app.
         } else if (core.running) {
             // The display lab's settings first (the Lab screen may have changed them meanwhile):
             // in force for the core's redraw at the resume, with no restart.
@@ -259,8 +348,13 @@ class ShellActivity : Activity(), Core.Listener {
      * added, "show:false" as it is removed). It comes before that window takes the focus, so the
      * core stops trusting the panel before the system draws there. "Gone" exposes the app only
      * where the window has the focus (a bar that never took it); else the focus coming back does,
-     * as for the toolbar. Heard only while the app is in front (from onResume to onPause). The side
-     * strip's keys say none of this: a hand resting on the strip sends them too.
+     * as for the toolbar. The side strip's keys say none of this: a hand resting on the strip sends
+     * them too.
+     *
+     * Heard from onResume until the core is told of a sleep, so through a held pause too, where it is
+     * for `pauses` alone: the user may be opening another app from the side menu. The core needs no
+     * word of it then: the focus is the home's, and it knows the system's window over the app until the
+     * focus is back.
      */
     private val systemBars = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -276,7 +370,10 @@ class ShellActivity : Activity(), Core.Listener {
             val show = intent.getBooleanExtra("show", false)
             val from = intent.getStringExtra("from")?.let { ", from $it" } ?: ""
             barsNote("shell: the system's side bar or status bar ${if (show) "shows" else "is gone"} (its own word$from)")
-            if (show) {
+            if (!pauses.inFront) {
+                val now = SystemClock.uptimeMillis()
+                judgedLater(if (show) pauses.barsShow(now) else pauses.barsGone(now))
+            } else if (show) {
                 // (the core first: it stops trusting the panel, and holds its flash, before anything else)
                 screen.systemBarsShow()
                 syncLayer()
@@ -351,26 +448,47 @@ class ShellActivity : Activity(), Core.Listener {
         else if (!turnSaid && core.running) { turnSaid = true; core.note("shell: no rotation sensor: the screen stays upright") }
     }
 
+    /**
+     * Whether the pause is a sleep to the core may only show later (`pauses`). What else a pause does is
+     * done here at every one, held or not, for the reasons given at each.
+     */
     override fun onPause() {
-        // (away, the core may not be let run, and nobody waits on it)
+        // (away, the core may not be let run, and nobody waits on it; a held pause is over in seconds,
+        // and the resume starts the wait afresh)
         core.judging = false
+        // The turn's sensor rests through a held pause too: a turn leaves an afterimage that only the
+        // layer's redraw takes away, and the shell makes that redraw only with the focus (onRelayer).
+        // The sensor's first reading after the resume tells the turn.
         watchTurn(false)
-        watchSystemBars(false)
+        // What the system's bars say from here on is for `pauses`, until the core is told of a sleep
+        // (`systemBars`); whether one is open now is a part of what this pause is.
+        val barsOpen = screen.systemBarsShowing
         screen.barsForgotten()
         // What the system shows first at the wake is this layer as it is now: the core's picture
         // of this moment. (What the core draws once it is told of the sleep is the picture its own
-        // devices sleep on, and its platform keeps that out of the shared screen.)
+        // devices sleep on, and its platform keeps that out of the shared screen.) Under a see-through
+        // home it is what shows there, at once.
         syncLayer()
         lifeNote("shell: pause", always = true)
-        if (core.running) { wire.life(Wire.LIFE_PAUSE); core.send(wire) }
         // A sleep, Home or another app: the moment USB or the tablet's own file manager may look at
         // the notebooks' folder, so its copy of the log is brought up to date, now and again 500 ms
-        // later, which usually has the core's answer to the pause.
+        // later, which usually has the core's answer to the pause. At a held pause too: pressing Home
+        // is how the copy is made current before it is read (docs/NOMAD-TEST.md).
         core.paused()
+        // (no PowerManager to ask: a sleep, as every pause was)
+        val screenOn = (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive ?: false
+        judged(pauses.paused(SystemClock.uptimeMillis(), screenOn, barsOpen))
         super.onPause()
     }
 
+    override fun onStop() {
+        judgedLater(pauses.stopped(SystemClock.uptimeMillis()))
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        main.removeCallbacks(pauseTick)
+        try { unregisterReceiver(leaving) } catch (_: Throwable) { }
         watchTurn(false)
         watchSystemBars(false)
         if (watching) (getSystemService(Context.INPUT_SERVICE) as? InputManager)?.unregisterInputDeviceListener(deviceListener)
@@ -601,6 +719,8 @@ class ShellActivity : Activity(), Core.Listener {
         const val TRIGGER_LEFT = 0x2fe
         /** The system launcher's word that its side bar or status bar shows (extra "show", a boolean). */
         const val SYSTEM_BARS = "com.ratta.supernote.launcher.slidebarstatusbarstate"
+        /** The reason the system gives for closing its dialogs at a Home key (PhoneWindowManager, SYSTEM_DIALOG_REASON_HOME_KEY). */
+        const val HOME_KEY = "homekey"
         /**
          * The system's sticky USB state (UsbManager.ACTION_USB_STATE, not in the public SDK), with the
          * booleans "connected" and "configured". A protected broadcast: only the system sends it.
@@ -689,7 +809,7 @@ class ShellActivity : Activity(), Core.Listener {
      * The system's back, if the tablet ever sends one (its side strip's menu, a gesture): nothing.
      * The core has no system back (a Kindle has none), so left to the system it would close Grimoire
      * outright, out of any sheet and past its own "Exit Grimoire?". Home still leaves, as a pause,
-     * and Grimoire's own Exit quits.
+     * unless nothing covers Grimoire's picture then (`pauses`), and Grimoire's own Exit quits.
      */
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onBackPressed() { }
