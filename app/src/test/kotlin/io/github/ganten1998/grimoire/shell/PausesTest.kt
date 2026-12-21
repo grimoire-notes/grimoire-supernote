@@ -1,6 +1,7 @@
 package io.github.ganten1998.grimoire.shell
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -30,10 +31,12 @@ class PausesTest {
         }
     }
 
-    private fun pause(at: Long, screenOn: Boolean = true) { until(at); did(at, pauses.paused(at, screenOn)) }
+    private fun pause(at: Long, screenOn: Boolean = true, barsOpen: Boolean = false) { until(at); did(at, pauses.paused(at, screenOn, barsOpen)) }
     private fun home(at: Long) { until(at); did(at, pauses.homeKey(at)) }
     private fun stop(at: Long) { until(at); did(at, pauses.stopped(at)) }
     private fun screenOff(at: Long) { until(at); did(at, pauses.screenOff(at)) }
+    private fun barsShow(at: Long) { until(at); did(at, pauses.barsShow(at)) }
+    private fun barsGone(at: Long) { until(at); did(at, pauses.barsGone(at)) }
     private fun resume(at: Long) { until(at); did(at, pauses.resumed(at)) }
 
     /** In front from the start, with what that answered forgotten. */
@@ -93,7 +96,7 @@ class PausesTest {
     @Test
     fun aTimerThatComesLateStillTellsTheLeave() {
         front()
-        pauses.paused(10_000, screenOn = true)
+        pauses.paused(10_000, screenOn = true, barsOpen = false)
         assertEquals("early: nothing", Pauses.Do.HOLD, pauses.tick(10_099, running = true))
         assertEquals(Pauses.Do.SLEEP, pauses.tick(10_700, running = true))
         assertEquals("told once", Pauses.Do.HOLD, pauses.tick(10_800, running = true))
@@ -285,10 +288,147 @@ class PausesTest {
     fun aMainThreadHeldUpPastTheReturnStillGivesItItsTime() {
         front()
         pauses.homeKey(10_000)
-        pauses.paused(10_020, screenOn = true)
+        pauses.paused(10_020, screenOn = true, barsOpen = false)
         assertEquals(Pauses.Do.RETURN, pauses.tick(19_000, running = true))
         assertEquals("the wait for it starts at the ask", 21_900L, pauses.nextDue())
         assertEquals(Pauses.Do.SHOWN, pauses.resumed(19_060))
+    }
+
+    // ---- the system's side bar and status bar: the ways to another app that Android holds nothing back from ----
+
+    @Test
+    fun anAppOpenedFromTheSideMenuIsNotComeBackOver() {
+        front()
+        home(10_000)
+        pause(10_020)
+        // the menu opens, an app is tapped just before the return is due (the menu closes with the tap),
+        // and the app covers the panel only once it has drawn, after the return would have been asked
+        barsShow(14_000)
+        barsGone(14_830)
+        stop(15_600)
+        until(60_000)
+        assertEquals("told before the app has drawn, and never asked back", listOf("14930 SLEEP"), done)
+        assertEquals(
+            listOf(
+                "shell: the system's side bar or status bar shows over the home: another app may be opened from it, so the front is not asked for in this pause",
+                "shell: the side bar or status bar had shown and Grimoire is not in front 4910 ms after the pause: the core is told it sleeps",
+            ),
+            notes.drop(1),
+        )
+        resume(60_000)
+        assertEquals("60000 WAKE", done.last())
+    }
+
+    @Test
+    fun aSideMenuLeftOpenIsASleepEightSecondsAfterHomeOrAtTheStop() {
+        front()
+        home(10_000)
+        pause(10_020)
+        barsShow(12_000)
+        // (Home once more: the menu is still there, and nothing is asked for)
+        home(13_000)
+        until(60_000)
+        assertEquals("the core does not go on for ever", listOf("18000 SLEEP"), done)
+        resume(60_000)
+        done.clear()
+        home(70_000)
+        pause(70_020)
+        barsShow(72_000)
+        stop(74_000)
+        until(90_000)
+        assertEquals("its \"gone\" was missed, the stop was not", listOf("74000 SLEEP"), done)
+    }
+
+    @Test
+    fun aTouchAsTheSideMenuGoesStillBringsGrimoireBackAwake() {
+        front()
+        home(10_000)
+        pause(10_020)
+        barsShow(12_000)
+        barsGone(13_000)
+        resume(13_030)
+        until(60_000)
+        assertEquals(listOf("13030 SHOWN"), done)
+    }
+
+    @Test
+    fun oneBarAfterTheOtherIsStillAMenuOpen() {
+        front()
+        home(10_000)
+        pause(10_020)
+        barsShow(12_000)
+        barsGone(13_000)
+        barsShow(13_050)
+        until(15_499)
+        assertEquals(emptyList<String>(), done)
+        barsGone(15_500)
+        until(60_000)
+        assertEquals(listOf("15600 SLEEP"), done)
+    }
+
+    @Test
+    fun aSideMenuOpenedAfterTheAskEndsThePauseTheSameWay() {
+        front()
+        home(10_000)
+        pause(10_020)
+        barsShow(15_110)
+        barsGone(15_500)
+        until(60_000)
+        assertEquals(listOf("15100 RETURN", "15600 SLEEP"), done)
+    }
+
+    @Test
+    fun aPauseWithTheSideMenuOpenIsALeaveHomeKeyOrNot() {
+        front()
+        home(10_000)
+        pause(10_020, barsOpen = true)
+        until(60_000)
+        assertEquals("the word before the pause", listOf("10120 SLEEP"), done)
+        assertEquals(listOf("shell: the pause came with the system's side bar or status bar open, so it is a leave: the core is told it sleeps"), notes)
+        resume(60_000)
+        done.clear()
+        pause(70_000, barsOpen = true)
+        home(70_022)
+        until(80_000)
+        assertEquals("the word after it", listOf("70100 SLEEP"), done)
+        resume(80_000)
+        done.clear()
+        pause(90_000)
+        barsShow(90_010)
+        home(90_022)
+        until(100_000)
+        assertEquals("the menu between the two", listOf("90100 SLEEP"), done)
+        resume(100_000)
+        done.clear()
+        // Grimoire's own icon in the menu, tapped over Grimoire: no leave
+        pause(110_000, barsOpen = true)
+        resume(110_000)
+        until(120_000)
+        assertEquals(listOf("110000 SHOWN"), done)
+        // and that menu is not the next pause's
+        home(130_000)
+        pause(130_020)
+        until(135_100)
+        assertEquals(listOf("110000 SHOWN", "135100 RETURN"), done)
+    }
+
+    @Test
+    fun aBarThatShowsInFrontOrAwayIsNoPausesBusiness() {
+        front()
+        assertTrue(pauses.inFront)
+        barsShow(5_000)
+        barsGone(6_000)
+        home(10_000)
+        pause(10_020)
+        assertFalse(pauses.inFront)
+        until(15_100)
+        assertEquals(listOf("15100 RETURN"), done)
+        until(20_000)
+        done.clear()
+        barsShow(21_000)
+        barsGone(22_000)
+        until(60_000)
+        assertEquals("told of its sleep already", emptyList<String>(), done)
     }
 
     // ---- no program ----------------------------------------------------------------------------------

@@ -61,8 +61,10 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
     /** The system's side bar or status bar shows, or is gone, by its own word (ShellActivity, systemBars). */
     fun systemBarsShow() = cover.barsShow()
     fun systemBarsGone() = cover.barsGone(hasWindowFocus())
-    /** Its word is not heard (a pause). */
+    /** Its word is not the cover's from now on (a pause). */
     fun barsForgotten() = cover.barsForgotten()
+    /** It shows, by its own word (SystemCover, `barsShowing`). */
+    val systemBarsShowing: Boolean get() = cover.barsShowing
 
     /** Something of the system's is over the app as far as the shell knows (SystemCover, `over`). */
     val systemOver: Boolean get() = cover.over

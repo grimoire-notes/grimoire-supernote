@@ -229,8 +229,9 @@ class ShellActivity : Activity(), Core.Listener {
 
     /**
      * Whether a pause is a sleep to the core, or a Home key that leaves Grimoire's picture on the panel
-     * (Pauses.kt has the rules, #29). Told of every pause, stop and resume, and of what `leaving` hears;
-     * its timer runs on the main thread, and is gone from the resume and from onDestroy on.
+     * (Pauses.kt has the rules, #29). Told of every pause, stop and resume, of what `leaving` hears, and
+     * through a pause of what `systemBars` does; its timer runs on the main thread, and is gone from the
+     * resume and from onDestroy on.
      */
     private val pauses = Pauses { line -> if (core.running) core.note(line) else Log.i(Core.TAG, line) }
     private val main = Handler(Looper.getMainLooper())
@@ -271,6 +272,8 @@ class ShellActivity : Activity(), Core.Listener {
                 // (whatever the shell holds for the link, a Wi-Fi lock for its discovery say, is let go
                 // here and not in onPause: the link goes on through a held pause, and still needs it)
                 if (core.running) { wire.life(Wire.LIFE_PAUSE); core.send(wire) }
+                // (asleep, the core is told nothing of the system's bars, and no return waits on them)
+                watchSystemBars(false)
             }
             Pauses.Do.RETURN -> comeBack()
             // (the answers to a resume are onResume's to act on)
@@ -287,8 +290,9 @@ class ShellActivity : Activity(), Core.Listener {
     /**
      * Brings Grimoire back in front of a home that shows nothing: the activity starts itself, which for a
      * singleTask activity is its own task coming forward. Android lets an app do that from behind while a
-     * window of its own is on the panel, which is the one case this is asked in; and not with no program to
-     * bring back, as the resume would start one (`pauses` keeps that).
+     * window of its own is on the panel. It is asked only in a pause nothing has stopped, so one is; and as
+     * another app may be starting above it even then, not in a pause that had the side menu or the toolbar
+     * open, nor with no program to bring back (`pauses` keeps both).
      */
     private fun comeBack() {
         if (isFinishing) return
@@ -344,8 +348,13 @@ class ShellActivity : Activity(), Core.Listener {
      * added, "show:false" as it is removed). It comes before that window takes the focus, so the
      * core stops trusting the panel before the system draws there. "Gone" exposes the app only
      * where the window has the focus (a bar that never took it); else the focus coming back does,
-     * as for the toolbar. Heard only while the app is in front (from onResume to onPause). The side
-     * strip's keys say none of this: a hand resting on the strip sends them too.
+     * as for the toolbar. The side strip's keys say none of this: a hand resting on the strip sends
+     * them too.
+     *
+     * Heard from onResume until the core is told of a sleep, so through a held pause too, where it is
+     * for `pauses` alone: the user may be opening another app from the side menu. The core needs no
+     * word of it then: the focus is the home's, and it knows the system's window over the app until the
+     * focus is back.
      */
     private val systemBars = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -361,7 +370,10 @@ class ShellActivity : Activity(), Core.Listener {
             val show = intent.getBooleanExtra("show", false)
             val from = intent.getStringExtra("from")?.let { ", from $it" } ?: ""
             barsNote("shell: the system's side bar or status bar ${if (show) "shows" else "is gone"} (its own word$from)")
-            if (show) {
+            if (!pauses.inFront) {
+                val now = SystemClock.uptimeMillis()
+                judgedLater(if (show) pauses.barsShow(now) else pauses.barsGone(now))
+            } else if (show) {
                 // (the core first: it stops trusting the panel, and holds its flash, before anything else)
                 screen.systemBarsShow()
                 syncLayer()
@@ -448,9 +460,9 @@ class ShellActivity : Activity(), Core.Listener {
         // layer's redraw takes away, and the shell makes that redraw only with the focus (onRelayer).
         // The sensor's first reading after the resume tells the turn.
         watchTurn(false)
-        // The system's bars need no word of their own through a held pause either: the focus is the
-        // home's, and the core knows the system's window over the app until it is back.
-        watchSystemBars(false)
+        // What the system's bars say from here on is for `pauses`, until the core is told of a sleep
+        // (`systemBars`); whether one is open now is a part of what this pause is.
+        val barsOpen = screen.systemBarsShowing
         screen.barsForgotten()
         // What the system shows first at the wake is this layer as it is now: the core's picture
         // of this moment. (What the core draws once it is told of the sleep is the picture its own
@@ -465,7 +477,7 @@ class ShellActivity : Activity(), Core.Listener {
         core.paused()
         // (no PowerManager to ask: a sleep, as every pause was)
         val screenOn = (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive ?: false
-        judged(pauses.paused(SystemClock.uptimeMillis(), screenOn))
+        judged(pauses.paused(SystemClock.uptimeMillis(), screenOn, barsOpen))
         super.onPause()
     }
 
