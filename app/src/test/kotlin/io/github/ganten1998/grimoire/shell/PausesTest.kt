@@ -17,13 +17,16 @@ class PausesTest {
     /** What the activity was told to do, each with its time; HOLD, which is nothing, is left out. */
     private val done = mutableListOf<String>()
 
+    /** Whether Grimoire's program runs, as the activity says it at each tick. */
+    private var running = true
+
     private fun did(at: Long, what: Pauses.Do) { if (what != Pauses.Do.HOLD) done += "$at $what" }
 
     /** The activity's timer up to `at`, as the main looper runs it: at each due time, never before one. */
     private fun until(at: Long) {
         while (pauses.nextDue() <= at) {
             val due = pauses.nextDue()
-            did(due, pauses.tick(due))
+            did(due, pauses.tick(due, running))
         }
     }
 
@@ -91,9 +94,9 @@ class PausesTest {
     fun aTimerThatComesLateStillTellsTheLeave() {
         front()
         pauses.paused(10_000, screenOn = true)
-        assertEquals("early: nothing", Pauses.Do.HOLD, pauses.tick(10_099))
-        assertEquals(Pauses.Do.SLEEP, pauses.tick(10_700))
-        assertEquals("told once", Pauses.Do.HOLD, pauses.tick(10_800))
+        assertEquals("early: nothing", Pauses.Do.HOLD, pauses.tick(10_099, running = true))
+        assertEquals(Pauses.Do.SLEEP, pauses.tick(10_700, running = true))
+        assertEquals("told once", Pauses.Do.HOLD, pauses.tick(10_800, running = true))
     }
 
     @Test
@@ -283,8 +286,33 @@ class PausesTest {
         front()
         pauses.homeKey(10_000)
         pauses.paused(10_020, screenOn = true)
-        assertEquals(Pauses.Do.RETURN, pauses.tick(19_000))
+        assertEquals(Pauses.Do.RETURN, pauses.tick(19_000, running = true))
         assertEquals("the wait for it starts at the ask", 21_900L, pauses.nextDue())
         assertEquals(Pauses.Do.SHOWN, pauses.resumed(19_060))
+    }
+
+    // ---- no program ----------------------------------------------------------------------------------
+
+    @Test
+    fun aProgramThatHasEndedIsNotBroughtBack() {
+        // (a resume would start it again and set the ended run's log aside: the user's to ask for)
+        front()
+        running = false
+        home(10_000)
+        pause(10_020)
+        until(60_000)
+        assertEquals("no return", listOf("15100 SLEEP"), done)
+        assertEquals("shell: Grimoire's program does not run, so the front is not asked for", notes[1])
+        // one that ends while its pause is held
+        running = true
+        resume(60_000)
+        assertEquals("the touch that brings it back is a wake, as ever", "60000 WAKE", done.last())
+        done.clear()
+        home(70_000)
+        pause(70_020)
+        until(72_000)
+        running = false
+        until(90_000)
+        assertEquals(listOf("75100 SLEEP"), done)
     }
 }

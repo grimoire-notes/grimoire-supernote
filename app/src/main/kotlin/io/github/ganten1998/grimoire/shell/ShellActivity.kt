@@ -234,7 +234,7 @@ class ShellActivity : Activity(), Core.Listener {
      */
     private val pauses = Pauses { line -> if (core.running) core.note(line) else Log.i(Core.TAG, line) }
     private val main = Handler(Looper.getMainLooper())
-    private val pauseTick = Runnable { judgedLater(pauses.tick(SystemClock.uptimeMillis())) }
+    private val pauseTick = Runnable { judgedLater(pauses.tick(SystemClock.uptimeMillis(), core.running)) }
 
     /**
      * The Home key's word (the system closes its dialogs, for the reason "homekey", just before it starts
@@ -287,7 +287,8 @@ class ShellActivity : Activity(), Core.Listener {
     /**
      * Brings Grimoire back in front of a home that shows nothing: the activity starts itself, which for a
      * singleTask activity is its own task coming forward. Android lets an app do that from behind while a
-     * window of its own is on the panel, which is the one case this is asked in.
+     * window of its own is on the panel, which is the one case this is asked in; and not with no program to
+     * bring back, as the resume would start one (`pauses` keeps that).
      */
     private fun comeBack() {
         if (isFinishing) return

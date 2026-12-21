@@ -95,12 +95,17 @@ class Pauses(private val note: (String) -> Unit) {
     fun screenOff(now: Long): Do =
         if (undecided()) sleeps("shell: the screen went off ${now - pausedAt} ms after the pause: $TOLD") else Do.HOLD
 
-    /** The time nextDue() named has come (called earlier, it does nothing). */
-    fun tick(now: Long): Do {
+    /**
+     * The time nextDue() named has come (called earlier, it does nothing). `running`: Grimoire's program
+     * runs. With none there is nothing to bring back, and a resume would start one: the notice of a program
+     * that ended would go unread, and the next start sets the ended run's log aside (RunLog). That start
+     * is the user's to ask for.
+     */
+    fun tick(now: Long, running: Boolean): Do {
         if (due == NONE || now < due) return Do.HOLD
         return when (state) {
             State.WAITING -> sleeps("shell: the pause is no Home key's (no word of one in $WORD_WAIT ms): $TOLD")
-            State.HELD -> {
+            State.HELD -> if (!running) sleeps("shell: Grimoire's program does not run, so the front is not asked for") else {
                 note("shell: $BACK_AFTER ms after Home nothing covers the panel, it is no sleep: asking for the front again")
                 state = State.ASKED
                 due = now + BACK_WITHIN
