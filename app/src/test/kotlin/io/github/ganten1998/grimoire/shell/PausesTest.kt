@@ -61,6 +61,16 @@ class PausesTest {
     }
 
     @Test
+    fun aDarkScreenIsASleepWhateverTheHomeKeySaid() {
+        // (Home, and the power button a moment later)
+        front()
+        home(10_000)
+        pause(10_020, screenOn = false)
+        until(60_000)
+        assertEquals("at the pause, and nothing is asked back in the dark", listOf("10020 SLEEP"), done)
+    }
+
+    @Test
     fun aLeaveWithNoHomeKeyReachesTheCoreWithin150Ms() {
         front()
         pause(10_000)
@@ -94,6 +104,15 @@ class PausesTest {
         until(60_000)
         assertEquals(listOf("10040 SLEEP"), done)
         assertEquals(listOf("shell: stopped 40 ms after the pause, so covered or asleep: the core is told it sleeps"), notes)
+    }
+
+    @Test
+    fun theScreenGoingOffBeforeTheWaitIsOverIsToldThen() {
+        front()
+        pause(10_000)
+        screenOff(10_050)
+        until(60_000)
+        assertEquals(listOf("10050 SLEEP"), done)
     }
 
     @Test
@@ -151,6 +170,16 @@ class PausesTest {
         resume(60_000)
         assertEquals("told at the stop, and never asked back from it", listOf("10400 SLEEP", "60000 WAKE"), done)
         assertEquals("shell: stopped 380 ms after the pause, so covered or asleep: the core is told it sleeps", notes[1])
+    }
+
+    @Test
+    fun anAppThatCoversThePanelAfterTheAskIsToldThen() {
+        front()
+        home(10_000)
+        pause(10_020)
+        stop(15_300)
+        until(60_000)
+        assertEquals("at the stop, not eight seconds after Home, and once", listOf("15100 RETURN", "15300 SLEEP"), done)
     }
 
     @Test
