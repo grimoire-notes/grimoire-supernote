@@ -44,6 +44,11 @@ uninstalled first; your notebooks in `Document/Grimoire` are kept either way.
   Grimoire and come back. This is the tablet's own gesture handling; it is being looked into.
 - A pen with an eraser end (the Kindle Scribe's) is reported as an eraser only with the tablet's
   stylus Compatibility Mode on; Supernote's own pens need nothing.
+- Small marks where the pen did not touch, mostly just after a lift, come from the tablet's pen
+  reading. The tablet has its own setting for them, and it works in Grimoire too: Settings >
+  Display & Input > Stylus > Calibration > Non-Contact Writing, the value "For Behavior 1 and 2".
+  Raise it by 10 and write a few lines; repeat until the marks stop, and no further, as a value too
+  high can drop the start of light strokes.
 
 Problems and questions about the Supernote build go to this repo's issues; Grimoire itself is
 [grimoire-notes/grimoire-scribe](https://github.com/grimoire-notes/grimoire-scribe).
