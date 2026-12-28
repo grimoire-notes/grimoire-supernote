@@ -26,7 +26,8 @@
 //!
 //! A pair that lands high up the page (HIGH_MM) is more likely a pinch: a thumb and a finger that
 //! land wide apart and close on each other in two curves were ruled a hand by "big, wide and
-//! incoherent" (the owner's log of 2026-12-28: 11 of 19 pinches refused, 52 to 74 mm up). There two
+//! incoherent" (the owner's log of 2026-12-28: 11 of 19 pinches refused, 52 to 74 mm up, and four
+//! more at 36 to 47 mm, whose paths went toward each other by 0.70 to 0.98). There two
 //! paths that both close or both open are never incoherent, the paths are read only after HIGH_PATH_MM,
 //! and "late" and "jump" ask for more. A second such try within AGAIN_MS of a refused one is taken
 //! for a hand only at AGAIN_AT: a hand at rest lies, a person who meant it does it again.
@@ -78,9 +79,11 @@ const INCOHERENT_COS: f32 = 0.866;
 const JUMP_MM_MS: f32 = 0.68;
 /// The score that is a hand.
 const HAND_AT: i32 = 5;
-/// high: both of a pair landed farther from the bottom edge than this (mm). Every heel of the
-/// owner's trace landed under it (3 to 18 mm, one at 46), and the pinches from 52 mm on.
-const HIGH_MM: f32 = 48.0;
+/// high: both of a pair landed farther from the bottom edge than this (mm). The heels of the owner's
+/// trace landed 3 to 18 mm up, the pinches of the owner's logs from 36 mm on. (One touch of the
+/// trace at 46 mm was read as a heel; it was a thumb and a finger closing by 0.89 and 0.78, just
+/// after a hand had zoomed the page.)
+const HIGH_MM: f32 = 27.0;
 /// What a high pair's features ask for instead: both paths this long (mm; a thumb rolls as it
 /// starts, so the first two millimetres say little), a jump this fast (a quick pinch steps 0.7, a
 /// heel's centre as it lands 1.9), landings this far apart (ms; pinches came up to 68).
@@ -740,10 +743,10 @@ mod tests {
         assert!(off.iter().all(|r| r.moved() > 0), "the shape moves the page without the judge: {off:?}");
     }
 
-    /// A heel well up the page (46 mm), landing at 15, a fingertip at 9 84 mm away: the fingertip
+    /// A heel `edge` mm up the page, landing at 15, a fingertip at 9 84 mm away: the fingertip
     /// closes 9 mm at 117 degrees to the heel's drift.
-    fn the_high_heel(drift_mm: f32) -> Script {
-        let heel = (1400.0, up(46.0));
+    fn the_high_heel(drift_mm: f32, edge: f32) -> Script {
+        let heel = (1400.0, up(edge));
         let tip = toward(heel.0, heel.1, 84.0, 217.0);
         script(400, 14, move |t| {
             vec![
@@ -755,7 +758,7 @@ mod tests {
 
     #[test]
     fn a_heel_up_the_page_moving_askew_to_its_fingers_is_ruled_before_the_commit() {
-        let (v, off) = a_hand("the high heel", &the_high_heel(2.5));
+        let (v, off) = a_hand("the high heel", &the_high_heel(2.5, 25.0));
         assert_eq!((v.why, v.score), (1 << THUMB | 1 << MID | 1 << INCOHERENT, 5), "{v}");
         assert!(off.iter().all(|r| r.moved() == 1), "the shape zooms without the judge: {off:?}");
     }
@@ -951,7 +954,7 @@ mod tests {
 
     /// The landings of the owner's log of 2026-12-28 whose pinches were ruled hands ("big+wide+incoherent
     /// 7" and the like): sizes, spread, height, the time between the landings.
-    const REFUSED_PINCHES: [((i32, i32), f32, f32, u32); 11] = [
+    const REFUSED_PINCHES: [((i32, i32), f32, f32, u32); 15] = [
         ((19, 9), 100.0, 72.0, 27),
         ((17, 10), 110.0, 74.0, 14),
         ((19, 10), 120.0, 70.0, 14),
@@ -963,6 +966,11 @@ mod tests {
         ((19, 11), 111.0, 65.0, 14),
         ((19, 10), 103.0, 72.0, 14),
         ((19, 15), 125.0, 53.0, 13),
+        // (the second build of that day, whose line stood at 48 mm)
+        ((15, 10), 115.0, 37.0, 13),
+        ((18, 11), 116.0, 39.0, 42),
+        ((19, 9), 137.0, 36.0, 68),
+        ((19, 11), 134.0, 47.0, 27),
     ];
 
     #[test]
@@ -980,7 +988,7 @@ mod tests {
 
     #[test]
     fn the_same_wide_shape_low_on_the_page_is_still_a_hand() {
-        for edge in [5.0, 25.0, 46.0] {
+        for edge in [5.0, 12.0, 18.0, 25.0] {
             let (v, _) = a_hand("a wide shape low down", &wide_pinch((19, 10), 110.0, edge, 14, 35.0, 300, (55.0, 20.0)));
             assert!(v.score >= HAND_AT, "{v}");
         }
@@ -1149,7 +1157,7 @@ mod tests {
 
     #[test]
     fn known_miss_the_high_heel_drifting_only_1_5_mm_zooms() {
-        let on = run(&the_high_heel(1.5), play(true, false));
+        let on = run(&the_high_heel(1.5, 25.0), play(true, false));
         assert_eq!((on.verdict, on.moved()), (None, 1), "{on:?}");
     }
 
@@ -1202,7 +1210,7 @@ mod tests {
         assert_eq!(at(&pair(9, 90.1, 120.0)).1, 1 << WIDE);
         // the landings' gap
         let gap = |ms, y: f32| vec![(0, vec![ct(0, (300.0, y), 9)]), (ms, vec![ct(0, (300.0, y), 9), ct(1, (700.0, y), 9)])];
-        let (low, high) = (up(47.0), up(49.0));
+        let (low, high) = (up(26.0), up(28.0));
         assert_eq!((at(&gap(59, low)).1, at(&gap(60, low)).1), (0, 1 << LATE));
         assert_eq!((at(&gap(119, high)).1, at(&gap(120, high)).1), (0, 1 << LATE));
         // motion: both 2 mm or more from where the pair formed, 30 to 150 degrees apart
