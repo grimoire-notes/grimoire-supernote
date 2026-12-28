@@ -24,6 +24,13 @@
 //! - jump: a pair contact's step between two frames as fast as JUMP_MM_MS: a large contact's centre
 //!   as it lands, which the recognizer took for a spread.
 //!
+//! A pair that lands high up the page (HIGH_MM) is more likely a pinch: a thumb and a finger that
+//! land wide apart and close on each other in two curves were ruled a hand by "big, wide and
+//! incoherent" (the owner's log of 2026-12-28: 11 of 19 pinches refused, 52 to 74 mm up). There two
+//! paths that both close or both open are never incoherent, the paths are read only after HIGH_PATH_MM,
+//! and "late" and "jump" ask for more. A second such try within AGAIN_MS of a refused one is taken
+//! for a hand only at AGAIN_AT: a hand at rest lies, a person who meant it does it again.
+//!
 //! No one feature reaches HAND_AT: the edge needs another sign, a big contact far from another needs
 //! a third, a twisted motion needs two more. At HAND_AT every contact is flagged a palm from that
 //! frame on until the whole hand lifts, and the recognizer's own palm paths end the touch with
@@ -71,6 +78,22 @@ const INCOHERENT_COS: f32 = 0.866;
 const JUMP_MM_MS: f32 = 0.68;
 /// The score that is a hand.
 const HAND_AT: i32 = 5;
+/// high: both of a pair landed farther from the bottom edge than this (mm). Every heel of the
+/// owner's trace landed under it (3 to 18 mm, one at 46), and the pinches from 52 mm on.
+const HIGH_MM: f32 = 48.0;
+/// What a high pair's features ask for instead: both paths this long (mm; a thumb rolls as it
+/// starts, so the first two millimetres say little), a jump this fast (a quick pinch steps 0.7, a
+/// heel's centre as it lands 1.9), landings this far apart (ms; pinches came up to 68).
+const HIGH_PATH_MM: f32 = 4.0;
+const HIGH_JUMP_MM_MS: f32 = 1.2;
+const HIGH_LATE_MS: u32 = 120;
+/// A high pair pinches when both paths go toward each other, or both away, by at least this part
+/// of their length (each within about 70 degrees of the line between the two).
+const PINCH_ALONG: f32 = 0.35;
+/// After a high pair was ruled a hand and all lifted: another one that forms within this time is
+/// ruled only from this score on.
+const AGAIN_MS: u32 = 3000;
+const AGAIN_AT: i32 = 8;
 /// A contact that landed this long before the newest one (ms) and kept within REST_MM of where it
 /// landed rests, as the recognizer's rest rule has it (touchgest.rs, rest_ok): left out.
 const REST_MS: u32 = 300;
@@ -121,6 +144,16 @@ pub(crate) struct Landing {
     pub sizes: (i32, i32),
     pub apart_mm: f32,
     pub gap_ms: u32,
+    /// how the two had gone when the judge last looked, once both had moved 1 mm
+    pub went: Option<Went>,
+}
+
+/// The two paths of a pair: how far each went (mm), and how much of that was toward the other (1 all
+/// of it, -1 straight away from it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Went {
+    pub mm: (f32, f32),
+    pub closing: (f32, f32),
 }
 
 /// "the pair: 5 mm from the bottom, sizes 18/9, 127 mm apart, landed 161 ms apart"
@@ -130,7 +163,11 @@ impl fmt::Display for Landing {
             f,
             "the pair: {:.0} mm from the bottom, sizes {}/{}, {:.0} mm apart, landed {} ms apart",
             self.edge_mm, self.sizes.0, self.sizes.1, self.apart_mm, self.gap_ms
-        )
+        )?;
+        match self.went {
+            Some(w) => write!(f, ", went {:.1}/{:.1} mm, closing {:.2}/{:.2}", w.mm.0, w.mm.1, w.closing.0, w.closing.1),
+            None => Ok(()),
+        }
     }
 }
 
@@ -177,6 +214,8 @@ pub(crate) struct HandJudge {
     done: bool,
     verdict: Option<Verdict>,
     landing: Option<Landing>,
+    /// a high pair was ruled a hand, and all lifted then (AGAIN_MS)
+    again: Option<u32>,
     /// the last score, and its features (for the tests)
     scored: Option<(i32, u32)>,
 }
@@ -243,7 +282,9 @@ impl HandJudge {
         if self.hand {
             flag(f);
             if f.n == 0 {
+                let high = self.landing.is_some_and(|l| l.edge_mm > HIGH_MM);
                 self.reset();
+                self.again = high.then_some(k);
             }
             return None;
         }
@@ -278,6 +319,7 @@ impl HandJudge {
                 sizes: (a.m0.max(b.m0), a.m0.min(b.m0)),
                 apart_mm: self.d0 / mm,
                 gap_ms: self.gap,
+                went: None,
             });
             let on_keys = |s: &Seen| rect_contains(keys, s.x0.round() as i32, s.y0.round() as i32);
             if on_keys(&a) && on_keys(&b) {
@@ -289,7 +331,13 @@ impl HandJudge {
         let p = self.pair?;
         let (score, why) = self.score(p, cand, mm);
         self.scored = Some((score, why));
-        if score < HAND_AT {
+        let high = self.high(why);
+        let went = self.went(p, mm);
+        if let (Some(l), Some(_)) = (&mut self.landing, went) {
+            l.went = went;
+        }
+        let again = high && self.again.is_some_and(|k0| self.pair_k.wrapping_sub(k0) <= AGAIN_MS);
+        if score < if again { AGAIN_AT } else { HAND_AT } {
             return None;
         }
         self.hand = true;
@@ -297,6 +345,24 @@ impl HandJudge {
         self.verdict = Some(v);
         flag(f);
         Some(v)
+    }
+
+    /// The pair landed high up the page, and none of the touch's contacts has come to the edge since.
+    fn high(&self, why: u32) -> bool {
+        why & (1 << EDGE) == 0 && self.landing.is_some_and(|l| l.edge_mm > HIGH_MM)
+    }
+
+    /// The pair's two paths since it formed, once both are 1 mm long.
+    fn went(&self, p: [usize; 2], mm: f32) -> Option<Went> {
+        let (a, b) = (&self.s[p[0]], &self.s[p[1]]);
+        let [(x0, y0), (x1, y1)] = self.start;
+        let (ax, ay, bx, by) = (a.x - x0, a.y - y0, b.x - x1, b.y - y1);
+        let (al, bl) = (ax.hypot(ay), bx.hypot(by));
+        if al < mm || bl < mm || self.d0 < mm {
+            return None;
+        }
+        let (ux, uy) = ((x1 - x0) / self.d0, (y1 - y0) / self.d0);
+        Some(Went { mm: (al / mm, bl / mm), closing: ((ax * ux + ay * uy) / al, -(bx * ux + by * uy) / bl) })
     }
 
     /// The pair's score over the contacts that do not rest (`cand`, the pair among them).
@@ -309,7 +375,14 @@ impl HandJudge {
         let (ax, ay) = (a.x - self.start[0].0, a.y - self.start[0].1);
         let (bx, by) = (b.x - self.start[1].0, b.y - self.start[1].1);
         let (al, bl) = (ax.hypot(ay), bx.hypot(by));
-        let incoherent = al >= INCOHERENT_MM * mm && bl >= INCOHERENT_MM * mm && ((ax * bx + ay * by) / (al * bl)).abs() < INCOHERENT_COS;
+        let high = self.high(if edge <= EDGE_MM { 1 << EDGE } else { 0 });
+        let (path, late, jump) = if high { (HIGH_PATH_MM, HIGH_LATE_MS, HIGH_JUMP_MM_MS) } else { (INCOHERENT_MM, LATE_MS, JUMP_MM_MS) };
+        let pinches = high
+            && self.went(p, mm).is_some_and(|w| {
+                let (c, d) = w.closing;
+                (c >= PINCH_ALONG && d >= PINCH_ALONG) || (c <= -PINCH_ALONG && d <= -PINCH_ALONG)
+            });
+        let incoherent = !pinches && al >= path * mm && bl >= path * mm && ((ax * bx + ay * by) / (al * bl)).abs() < INCOHERENT_COS;
         let mut why = 0u32;
         let mut add = |on: bool, feature: usize| {
             if on {
@@ -321,9 +394,9 @@ impl HandJudge {
         add(big < BIG_SIZE && big >= THUMB_SIZE, THUMB);
         add(d0 >= WIDE_MM, WIDE);
         add(d0 < WIDE_MM && d0 >= MID_MM, MID);
-        add(self.gap >= LATE_MS, LATE);
+        add(self.gap >= late, LATE);
         add(incoherent, INCOHERENT);
-        add(self.jump >= JUMP_MM_MS, JUMP);
+        add(self.jump >= jump, JUMP);
         let score = FEATURES.iter().enumerate().filter(|(i, _)| why & (1 << i) != 0).map(|(_, (_, pts))| pts).sum();
         (score, why)
     }
@@ -859,6 +932,112 @@ mod tests {
         meant("a twisted thumb pinch", &s);
     }
 
+    /// A thumb and a finger landing wide apart, the thumb `edge` mm above the bottom; from 13 ms on
+    /// each goes `mm` in `ms`, `curve` degrees off the straight way to the other (the finger 0.6 of
+    /// it, to the same side), or straight away when `mm` is negative.
+    fn wide_pinch(sizes: (i32, i32), apart: f32, edge: f32, gap: u32, mm: f32, ms: u32, curve: (f32, f32)) -> Script {
+        let thumb = (500.0, up(edge));
+        let finger = toward(thumb.0, thumb.1, apart, -52.0);
+        let to = if mm < 0.0 { 180.0 } else { 0.0 };
+        script(ms + 120, 13, move |t| {
+            let m = lerp(0.0, mm.abs(), t, 13 + gap, 13 + gap + ms);
+            let mut c = vec![ct(0, toward(thumb.0, thumb.1, m, -52.0 + to + curve.0), sizes.0)];
+            if t >= gap {
+                c.push(ct(1, toward(finger.0, finger.1, m, 128.0 + to + curve.1), sizes.1));
+            }
+            c
+        })
+    }
+
+    /// The landings of the owner's log of 2026-12-28 whose pinches were ruled hands ("big+wide+incoherent
+    /// 7" and the like): sizes, spread, height, the time between the landings.
+    const REFUSED_PINCHES: [((i32, i32), f32, f32, u32); 11] = [
+        ((19, 9), 100.0, 72.0, 27),
+        ((17, 10), 110.0, 74.0, 14),
+        ((19, 10), 120.0, 70.0, 14),
+        ((15, 13), 138.0, 53.0, 68),
+        ((19, 9), 117.0, 62.0, 0),
+        ((19, 10), 90.5, 68.0, 28),
+        ((18, 9), 94.0, 52.0, 0),
+        ((19, 11), 124.0, 63.0, 14),
+        ((19, 11), 111.0, 65.0, 14),
+        ((19, 10), 103.0, 72.0, 14),
+        ((19, 15), 125.0, 53.0, 13),
+    ];
+
+    #[test]
+    fn wide_pinches_of_a_thumb_and_a_finger_zoom_whichever_way_they_curve() {
+        for (sizes, apart, edge, gap) in REFUSED_PINCHES {
+            for mm in [35.0, -20.0] {
+                for (ms, curve) in [(300, (55.0, 20.0)), (300, (-40.0, 40.0)), (300, (60.0, -60.0)), (120, (30.0, 10.0)), (700, (65.0, 0.0))] {
+                    let name = format!("a pinch of {sizes:?} {apart} mm apart, {edge} mm up, {mm} mm in {ms} ms, curved {curve:?}");
+                    let runs = meant(&name, &wide_pinch(sizes, apart, edge, gap, mm, ms, curve));
+                    assert!(runs.iter().all(|r| r.moved() == 1), "{name}: {runs:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_wide_shape_low_on_the_page_is_still_a_hand() {
+        for edge in [5.0, 25.0, 46.0] {
+            let (v, _) = a_hand("a wide shape low down", &wide_pinch((19, 10), 110.0, edge, 14, 35.0, 300, (55.0, 20.0)));
+            assert!(v.score >= HAND_AT, "{v}");
+        }
+        // and one that starts high and comes down to the edge as it is judged
+        let s = script(300, 13, |t| {
+            vec![ct(0, (900.0, up(lerp(50.0, 6.0, t, 13, 60))), 18), ct(1, (900.0 - lerp(0.0, 6.0, t, 13, 120) * MM, up(150.0)), 18)]
+        });
+        let mut j = HandJudge::default();
+        let ruled = s.iter().find_map(|(t, cs)| {
+            let mut f = TgFrame { k_ms: 5000 + t, ..TgFrame::default() };
+            for c in cs {
+                f.c[f.n] = contact(c);
+                f.n += 1;
+            }
+            j.judge(&mut f, Rect::default(), W, H, 300.0)
+        });
+        assert!(ruled.is_some_and(|v| v.why & (1 << EDGE) != 0), "{ruled:?}");
+    }
+
+    #[test]
+    fn a_hand_high_on_the_page_that_slides_askew_is_ruled_and_a_second_try_is_not() {
+        // both go the same way along the line between them or across it: no pinch
+        let askew = |k0: u32| -> Script {
+            let (heel, tip) = ((1400.0, up(70.0)), (700.0, up(140.0)));
+            script(300, 13, |t| {
+                let m = lerp(0.0, 9.0, t, 13, 150);
+                vec![ct(0, toward(heel.0, heel.1, m, 0.0), 18), ct(1, toward(tip.0, tip.1, m, 80.0), 18)]
+            })
+            .into_iter()
+            .map(|(t, c)| (k0 + t, c))
+            .collect()
+        };
+        let (v, _) = a_hand("askew", &askew(0));
+        assert_eq!(v.why, 1 << BIG | 1 << INCOHERENT | if v.score == 7 { 1 << WIDE } else { 1 << MID }, "{v}");
+        // the judge alone: ruled, lifted, and again after `wait` ms
+        let ruled = |wait: u32, low: bool| {
+            let mut j = HandJudge::default();
+            let mut n = 0;
+            let mut second = askew(301 + wait);
+            if low {
+                second.iter_mut().for_each(|f| f.1.iter_mut().for_each(|c| c.y += 60.0 * MM));
+            }
+            for (t, cs) in askew(0).into_iter().chain([(300, vec![])]).chain(second) {
+                let mut f = TgFrame { k_ms: 5000 + t, ..TgFrame::default() };
+                for c in &cs {
+                    f.c[f.n] = contact(c);
+                    f.n += 1;
+                }
+                n += j.judge(&mut f, Rect::default(), W, H, 300.0).is_some() as i32;
+            }
+            n
+        };
+        assert_eq!((ruled(400, false), ruled(2900, false), ruled(3200, false)), (1, 1, 2));
+        // (at the edge it is a hand each time)
+        assert_eq!(ruled(400, true), 2);
+    }
+
     #[test]
     fn two_finger_taps_and_lone_taps_come_out_as_before() {
         for sizes in [(9, 10), (15, 16), (17, 17)] {
@@ -1022,23 +1201,33 @@ mod tests {
         assert_eq!((at(&pair(9, 75.1, 120.0)).1, at(&pair(9, 89.9, 120.0)).1), (1 << MID, 1 << MID));
         assert_eq!(at(&pair(9, 90.1, 120.0)).1, 1 << WIDE);
         // the landings' gap
-        let gap = |ms| vec![(0, vec![ct(0, (300.0, 1200.0), 9)]), (ms, vec![ct(0, (300.0, 1200.0), 9), ct(1, (700.0, 1200.0), 9)])];
-        assert_eq!((at(&gap(59)).1, at(&gap(60)).1), (0, 1 << LATE));
+        let gap = |ms, y: f32| vec![(0, vec![ct(0, (300.0, y), 9)]), (ms, vec![ct(0, (300.0, y), 9), ct(1, (700.0, y), 9)])];
+        let (low, high) = (up(47.0), up(49.0));
+        assert_eq!((at(&gap(59, low)).1, at(&gap(60, low)).1), (0, 1 << LATE));
+        assert_eq!((at(&gap(119, high)).1, at(&gap(120, high)).1), (0, 1 << LATE));
         // motion: both 2 mm or more from where the pair formed, 30 to 150 degrees apart
-        let moves = |mm0: f32, mm1: f32, deg: f32| {
-            let (a, b) = ((300.0, 1200.0), (700.0, 1200.0));
-            vec![(0, vec![ct(0, a, 9), ct(1, b, 9)]), (200, vec![ct(0, toward(a.0, a.1, mm0, 0.0), 9), ct(1, toward(b.0, b.1, mm1, deg), 9)])]
+        let went = |mm0: f32, deg0: f32, mm1: f32, deg: f32, y: f32| {
+            let (a, b) = ((300.0, y), (700.0, y));
+            vec![(0, vec![ct(0, a, 9), ct(1, b, 9)]), (200, vec![ct(0, toward(a.0, a.1, mm0, deg0), 9), ct(1, toward(b.0, b.1, mm1, deg), 9)])]
         };
+        let moves = |mm0, mm1, deg| went(mm0, 0.0, mm1, deg, low);
         assert_eq!((at(&moves(1.9, 5.0, 90.0)).1, at(&moves(5.0, 1.9, 90.0)).1, at(&moves(2.05, 2.05, 90.0)).1), (0, 0, 1 << INCOHERENT));
         for (deg, on) in [(29.0, false), (31.0, true), (149.0, true), (151.0, false), (-90.0, true), (180.0, false), (0.0, false)] {
             assert_eq!(has(&moves(5.0, 5.0, deg), INCOHERENT), on, "{deg} degrees");
         }
+        // high up: 4 mm, and never two paths that both close or both open (70 degrees off the line
+        // between the two at most, so 35 parts in a hundred of the path go along it)
+        let high_moves = |mm0, deg0, mm1, deg1| has(&went(mm0, deg0, mm1, deg1, high), INCOHERENT);
+        assert!(!high_moves(3.9, 0.0, 5.0, 90.0) && high_moves(4.1, 0.0, 4.1, 90.0));
+        assert!(!high_moves(5.0, 60.0, 5.0, 180.0) && !high_moves(5.0, 60.0, 5.0, 120.0) && !high_moves(5.0, 120.0, 5.0, 0.0));
+        assert!(high_moves(5.0, 75.0, 5.0, 180.0) && high_moves(5.0, 60.0, 5.0, 0.0) && !high_moves(5.0, 0.0, 5.0, 0.0));
         // a step between two frames: 0.67 mm per ms is no jump, 0.69 is
-        let step = |mm_ms: f32| {
-            let (a, b) = ((300.0, 1200.0), (700.0, 1200.0));
+        let step = |mm_ms: f32, y: f32| {
+            let (a, b) = ((300.0, y), (700.0, y));
             vec![(0, vec![ct(0, a, 9), ct(1, b, 9)]), (10, vec![ct(0, a, 9), ct(1, (b.0 + mm_ms * 10.0 * MM, b.1), 9)])]
         };
-        assert_eq!((at(&step(0.67)).1, at(&step(0.69)).1), (0, 1 << JUMP));
+        assert_eq!((at(&step(0.67, low)).1, at(&step(0.69, low)).1), (0, 1 << JUMP));
+        assert_eq!((at(&step(1.19, high)).1, at(&step(1.21, high)).1), (0, 1 << JUMP));
         // no dpi is the recognizer's 300; a stand-in screen judges nothing
         assert_eq!(scored(&pair(18, 100.0, 4.0), W, H, 0.0), at(&pair(18, 100.0, 4.0)));
         assert_eq!(at(&pair(18, 100.0, 4.0)), (7, 1 << EDGE | 1 << BIG | 1 << WIDE));
@@ -1235,7 +1424,9 @@ mod tests {
         assert_eq!(v.to_string(), "edge+big+wide 7, +0 ms");
         let v = Verdict { score: 5, why: 1 << THUMB | 1 << MID | 1 << INCOHERENT, after_ms: 98 };
         assert_eq!(v.to_string(), "thumb+mid+incoherent 5, +98 ms");
-        let l = Landing { edge_mm: 5.4, sizes: (19, 9), apart_mm: 127.2, gap_ms: 161 };
+        let l = Landing { edge_mm: 5.4, sizes: (19, 9), apart_mm: 127.2, gap_ms: 161, went: None };
         assert_eq!(l.to_string(), "the pair: 5 mm from the bottom, sizes 19/9, 127 mm apart, landed 161 ms apart");
+        let l = Landing { went: Some(Went { mm: (4.04, 5.2), closing: (0.913, -0.4) }), ..l };
+        assert!(l.to_string().ends_with("landed 161 ms apart, went 4.0/5.2 mm, closing 0.91/-0.40"), "{l}");
     }
 }

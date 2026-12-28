@@ -28,7 +28,7 @@ const LEANS_TOLD: u32 = 40;
 /// how large the largest was, and what became of it. A palm's size against a fingertip's is what
 /// port issue #2 needs, from the testers' tablets too, which keep no touch trace (trace.rs), and so
 /// is what the hand judge saw of a pair as it formed and why it ruled (hand.rs).
-const TOUCHES_TOLD: u32 = 40;
+const TOUCHES_TOLD: u32 = 200;
 
 /// One touch, from its first contact to its last lift or the system's cancel, for the log
 /// (`TOUCHES_TOLD`).
@@ -1449,14 +1449,14 @@ mod tests {
     #[test]
     fn a_ruled_touchs_line_says_why_and_what_its_pair_was() {
         let v = hand::Verdict { score: 7, why: 0b1011, after_ms: 0 };
-        let pair = hand::Landing { edge_mm: 5.0, sizes: (18, 18), apart_mm: 113.0, gap_ms: 0 };
+        let pair = hand::Landing { edge_mm: 5.0, sizes: (18, 18), apart_mm: 113.0, gap_ms: 0, went: None };
         let t = TouchSummary { began: 0, most: 2, major: 18, outcome: TgOutcome::Rejected(TgReject::Hand), hand: Some(v), pair: Some(pair), ..TouchSummary::default() };
         assert_eq!(
             touch_line(4, &t, 900, false),
             "touch: #4, 2 contacts at once at most, the largest 18 (the panel's 0..255), 900 ms, the pen away, moved nothing, refused (hand: edge+big+wide 7, +0 ms), the pair: 5 mm from the bottom, sizes 18/18, 113 mm apart, landed 0 ms apart"
         );
         // a pair that was not ruled still says what it was
-        let t = TouchSummary { most: 2, major: 9, moved: 1, pair: Some(hand::Landing { edge_mm: 80.0, sizes: (9, 8), apart_mm: 45.0, gap_ms: 13 }), ..TouchSummary::default() };
+        let t = TouchSummary { most: 2, major: 9, moved: 1, pair: Some(hand::Landing { edge_mm: 80.0, sizes: (9, 8), apart_mm: 45.0, gap_ms: 13, went: None }), ..TouchSummary::default() };
         assert!(touch_line(5, &t, 400, false).ends_with("zoomed, the pair: 80 mm from the bottom, sizes 9/8, 45 mm apart, landed 13 ms apart"));
     }
 
