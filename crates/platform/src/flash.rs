@@ -256,6 +256,25 @@ pub(crate) fn gate(pen: &PenNow, waited_ms: u32) -> Option<Hold> {
     pen.top_ms.filter(|&t| t < FINGER_AWAY_MS).map(Hold::TopLifted)
 }
 
+/// How soon a hold of the gate's that has been waited on for `waited_ms` can be over with no record
+/// coming (ms), so the loop looks again then: None for a touching pen's, whose lift is a record.
+pub(crate) fn hold_ends(hold: Hold, waited_ms: u32) -> Option<u32> {
+    let cap = HOVER_CAP_MS.saturating_sub(waited_ms);
+    // (a touch's hold runs to its own end, or to TOUCH_PAST_CAP_MS past the cap when that comes
+    // sooner: `gate`; never a look every millisecond past the cap)
+    let past_cap = (HOVER_CAP_MS + TOUCH_PAST_CAP_MS).saturating_sub(waited_ms);
+    // (no record comes when a hold after a lift runs out, nor when a touch at an edge has been down
+    // EDGE_DOWN_MS: the loop looks again then, and the next look names the next hold, if any)
+    match hold {
+        Hold::Touching => None,
+        Hold::Lifted(q) => Some(cap.min(PEN_AWAY_MS - q)),
+        Hold::EdgeDown(d) => Some((EDGE_DOWN_MS - d).min(past_cap)),
+        Hold::EdgeLifted(e) => Some((EDGE_AWAY_MS - e).min(past_cap)),
+        Hold::FingerLifted(l) | Hold::TopLifted(l) => Some((FINGER_AWAY_MS - l).min(past_cap)),
+        Hold::Near | Hold::Finger => Some(cap),
+    }
+}
+
 /// When the last finger lifted and when the last touch at the right edge ended, for the gate's
 /// holds after them, and the touches at the two edges where the system's slides start, for the
 /// gate's holds while one is down and after one at the top edge, and the second look at a staged
@@ -783,20 +802,12 @@ impl Flashes {
                 by(WAKING_LOOK_MS);
             } else {
                 let waited = p.waited(now, pen);
-                let cap = HOVER_CAP_MS.saturating_sub(waited);
-                // (a touch's hold runs to its own end, or to TOUCH_PAST_CAP_MS past the cap when
-                // that comes sooner: `gate`; never a look every millisecond past the cap)
-                let past_cap = (HOVER_CAP_MS + TOUCH_PAST_CAP_MS).saturating_sub(waited);
-                // (no record comes when a hold after a lift runs out, nor when a touch at an edge
-                // has been down EDGE_DOWN_MS: the loop looks again then, and the next poll names the
-                // next hold, if any)
                 match gate(pen, waited) {
-                    Some(Hold::Touching) => {}
-                    Some(Hold::Lifted(q)) => by(cap.min(PEN_AWAY_MS - q)),
-                    Some(Hold::EdgeDown(d)) => by((EDGE_DOWN_MS - d).min(past_cap)),
-                    Some(Hold::EdgeLifted(e)) => by((EDGE_AWAY_MS - e).min(past_cap)),
-                    Some(Hold::FingerLifted(l)) | Some(Hold::TopLifted(l)) => by((FINGER_AWAY_MS - l).min(past_cap)),
-                    Some(Hold::Near) | Some(Hold::Finger) => by(cap),
+                    Some(hold) => {
+                        if let Some(ms) = hold_ends(hold, waited) {
+                            by(ms);
+                        }
+                    }
                     None => by(0),
                 }
             }

@@ -157,17 +157,19 @@ pub(crate) struct Pens {
     touched: bool,
     /// the shell said the screen is not the app's now (asleep, or another app in front)
     pub away: bool,
-    /// the shell said the system drew over the app and is gone: the panel is owed a clean repaint
-    pub exposed: bool,
     /// the shell said something of the system's is over the app (its side menu, its toolbar, a
     /// dialog), and has not said since that it is gone: the system may draw on the panel at any
     /// moment, so nothing the display half or the flashes knew of it holds (lib.rs, panel_news).
     /// Until the exposure, a pause or a resume; never while away, where the wake draws it all.
     pub covered: bool,
-    /// a cover newly read, and an exposure, that lib.rs has not passed on to the flashes yet: the
-    /// cover's line, and the flash held under the window started again (lib.rs, panel_news)
+    /// a cover newly read, and an exposure (what was over the app is gone), that lib.rs has not passed
+    /// on yet: the cover's line; the panel is owed the picture, and the flash held under the window is
+    /// started again (lib.rs, panel_news)
     pub cover_news: bool,
     pub exposed_news: bool,
+    /// the shell said Android drew its window by itself since the display half last looked
+    /// (redrawn.rs); not while away, where the wake draws it all
+    pub redrawn: bool,
     /// the shell said the screen went away, or came back, since the display half last looked
     pub paused: bool,
     pub resumed: bool,
@@ -233,10 +235,10 @@ impl Default for Pens {
             view: TgView::default(),
             touched: false,
             away: false,
-            exposed: false,
             covered: false,
             cover_news: false,
             exposed_news: false,
+            redrawn: false,
             paused: false,
             resumed: false,
             lab: None,
@@ -854,6 +856,7 @@ impl Pens {
             Record::Life(wire::LIFE_PAUSE) => {
                 self.away = true;
                 self.covered = false;
+                self.redrawn = false;
                 (self.paused, self.resumed) = (true, false);
                 self.queue.push_back(self.event(InType::Sleep, 0.0, 0.0, 0));
             }
@@ -866,7 +869,6 @@ impl Pens {
             }
             Record::Life(wire::LIFE_QUIT) => self.queue.push_back(self.event(InType::Quit, 0.0, 0.0, 0)),
             Record::Life(wire::LIFE_EXPOSED) => {
-                self.exposed = true;
                 self.covered = false;
                 self.exposed_news |= !self.away;
             }
@@ -877,6 +879,7 @@ impl Pens {
                     self.system_drew = true;
                 }
             }
+            Record::Life(wire::LIFE_REDRAWN) => self.redrawn |= !self.away,
             Record::Battery { percent, charging } => self.battery = Battery { percent, charging },
             Record::Radios { wifi, bluetooth } => {
                 self.wifi = wifi;

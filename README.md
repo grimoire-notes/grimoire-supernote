@@ -102,6 +102,27 @@ into `grimoire.log`. Both map one file for the screen, so the shell can repaint 
 whenever the system redraws. Without the driver (an unknown firmware) the program draws into that
 file only and the shell shows it.
 
+Android draws the shell's window when it likes, and each time that frame goes onto the panel over
+what the program drew: when a Bluetooth keyboard connects or goes, for one, it makes the window's
+surface anew and draws it whole. It puts such a frame together from what each view recorded last and
+does not ask the views. So just before every frame of the window the shell looks whether its copy of
+the screen is still the newest, and takes it anew if not (`LayerFrames.kt`, `ScreenView.kt`). It goes
+by a counter behind the pixels in the shared file, which moves with every write
+(`crates/platform/src/screen.rs`, `Shared`). After a frame that the shell did not ask for it tells the
+program (`LIFE_REDRAWN`, `wire.rs`): the panel holds the system's gray tones then, and the program
+draws its picture again, once, 250 ms after the last of several such frames, and waits for the pen and
+for a finger as the flash does (`crates/platform/src/redrawn.rs`). The picture after the tablet's
+toolbar or side menu closes waits the same 250 ms, since Android draws the window then too. A pen near
+the glass or a hand resting on it does not hold that one. The pen's tip on the glass does until its
+lift, and touches do for a second at most: a finger that landed at the top or right edge less than
+500 ms ago, a touch at the right edge that ended less than 500 ms ago, and any finger lifted less than
+300 ms ago. Where the pen or a finger is what ended the cover, the picture goes at once. `grimoire.log`
+has a line for each such frame, "shell: Android drew the window by itself", with the reason and the age
+of the copy (60 a run, and 40 more for those that came while the app was away or under the system's
+window).
+What a window of the system's that leaves Grimoire's alone puts on the panel (a heads-up notification,
+a toast) is not covered: the app hears nothing of it.
+
 The battery, Wi-Fi and Bluetooth in Grimoire's status bar are what the tablet's system says: the
 shell passes them on (the battery and `RADIOS` records, `wire.rs`), and the platform answers the
 core's `sys_status`.
@@ -172,7 +193,7 @@ tools/build-native.sh                   # the Rust programs, into the apps' jniL
 ./gradlew :app:assembleDebug            # app/build/outputs/apk/debug/app-debug.apk (Grimoire)
 ./gradlew :app:assembleRelease          # signed only where the Gradle property grimoireSigning names a key (app/build.gradle)
 ./gradlew :lablauncher:assembleDebug    # the Grimoire Lab icon
-./gradlew :app:testDebugUnitTest        # the display lab's refusal lists and defaults against the platform's, the layer's turn
+./gradlew :app:testDebugUnitTest        # the display lab's refusal lists and defaults against the platform's, the layer's turn and its frames
 ./gradlew :probe:assembleDebug          # the probe app
 cargo test -p grimoire-platform         # the platform's host tests (the presenter, wire format, pen and touch)
 cargo test -p grimoire-fetch            # the curl stand-in's host tests (both argument lists, exit codes, local http and https servers)

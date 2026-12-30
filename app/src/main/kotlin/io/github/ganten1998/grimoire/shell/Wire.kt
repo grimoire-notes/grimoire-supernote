@@ -113,5 +113,6 @@ class Wire {
         const val LIFE_QUIT = 2
         const val LIFE_EXPOSED = 3
         const val LIFE_COVERED = 4
+        const val LIFE_REDRAWN = 5
     }
 }
