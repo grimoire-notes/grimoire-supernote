@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Point
 import android.graphics.Rect
@@ -18,6 +19,8 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
@@ -51,6 +54,7 @@ class ShellActivity : Activity(), Core.Listener {
     private val wire = Wire()
     private var started = false
     private var driver = true
+    private val main = Handler(Looper.getMainLooper())
     private var w = 0
     private var h = 0
 
@@ -135,6 +139,8 @@ class ShellActivity : Activity(), Core.Listener {
             syncLayer()
         }
         screen.keysBeforeIme = { takeKey(it, Hids.PRE_IME) }
+        screen.onNote = { line -> if (core.running) core.note(line) else Log.i(Core.TAG, line) }
+        configuration = Configuration(resources.configuration)
         frame = FrameLayout(this).apply { setBackgroundColor(Color.WHITE) }
         frame.addView(screen, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         // The window is no input method's target: nothing in it edits text (the core draws its own
@@ -142,6 +148,9 @@ class ShellActivity : Activity(), Core.Listener {
         // every printable key of a paired keyboard before the app saw it (the owner's test, 2026-12-08).
         window.addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
         setContentView(frame)
+        // (each frame of the window that went out, from the system's own measuring of them: one that
+        // drew nothing is none)
+        window.addOnFrameMetricsAvailableListener({ _, _, _ -> windowDrawn() }, main)
         focusScreen("the window is made")
         fullScreen()
     }
@@ -172,8 +181,41 @@ class ShellActivity : Activity(), Core.Listener {
             View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
     }
 
+    /**
+     * Android drew the window and the frame went out. The panel holds it now, over what the core drew:
+     * when the shell did not ask for it, the core is told and draws its picture again (LayerFrames.kt).
+     * Without the driver the shell draws everything, and there is nothing to tell.
+     */
+    private fun windowDrawn() {
+        if (!core.running || !driver) return
+        screen.layerFrames.drawn(SystemClock.uptimeMillis(),
+            LayerFrames.elsewhere(inFront, hasWindowFocus() && !screen.focusLost, screen.systemOver, notice != null))
+    }
+
+    /** Asks for a frame of the shell's own: what the core is not told of. */
+    private fun askFrame() {
+        screen.layerFrames.asked(SystemClock.uptimeMillis())
+        screen.invalidate()
+    }
+
+    /**
+     * The manifest takes the changes a tablet can have (a keyboard that comes and goes is two), so the
+     * activity stays as it is; the window's surface may still be made anew and drawn, which
+     * `screen.layerFrames` sees to. Here is only the reason, for its line.
+     */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        drawnFor("a configuration change (${LayerFrames.parts(newConfig.diff(configuration))})")
+        configuration = Configuration(newConfig)
+    }
+    private lateinit var configuration: Configuration
+
+    /** Something that can make Android draw the window, for the log. */
+    private fun drawnFor(what: String) = screen.layerFrames.because(what, SystemClock.uptimeMillis())
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        drawnFor(if (hasFocus) "the window got the focus" else "the window lost the focus")
         if (hasFocus) { fullScreen(); focusScreen("the window has the focus") }
         // Something of the system's is coming over the app or has just gone (its toolbar, its side
         // menu, a dialog): what the panel shows under and after it is this layer, so make it
@@ -185,15 +227,14 @@ class ShellActivity : Activity(), Core.Listener {
             // is told the system's window is over the app, LIFE_COVERED)
             screen.systemTookOver()
             syncLayer()
-            lostFocus = true
-        } else if (lostFocus && core.running) {
+        } else {
             // The system's window is gone and has left its traces, and its own rendering of this
-            // layer: the core's platform draws the whole picture again through the driver.
-            lostFocus = false
-            screen.systemGaveBack()
-        } else syncLayer()
+            // layer: the core's platform draws the whole picture again through the driver. (With no
+            // program running nobody is told, and the window has the focus back all the same.)
+            val told = screen.systemGaveBack() && core.running
+            if (!told) syncLayer()
+        }
     }
-    private var lostFocus = false
 
     /**
      * The moments around a sleep and a wake, into the program's log: every pause and resume (two a
@@ -208,21 +249,24 @@ class ShellActivity : Activity(), Core.Listener {
     private var lifeNotes = 0
 
     /**
-     * Redraws the shell's layer from the core's screen, if the core has drawn since the last time.
-     * Only at the moments the layer is about to be shown (the system's toolbar, a focus change, a
-     * sleep, a wake): a redraw of it is a second update of pixels the core already drew, which shows
-     * as a flicker of fresh ink, so it never happens just because the core drew.
+     * Redraws the shell's layer from the core's screen, if the core has drawn since it last was.
+     * Only at the moments the layer is about to be shown under or after something of the system's (its
+     * toolbar, a focus change, a sleep, a wake): what Android has of the window then is its last frame,
+     * and that must be the core's picture before the system's window comes. A redraw of it is a second
+     * update of pixels the core already drew, which shows as a flicker of fresh ink, so it never
+     * happens just because the core drew. A frame Android makes by itself needs none of this: it takes
+     * the picture anew on its way (LayerFrames.kt). But a copy that was taken is not a frame that went
+     * out, so this goes by the view's own last drawing (`behind`).
      */
-    private fun syncLayer() {
-        if (!behind) return
-        behind = false
-        screen.invalidate()
-    }
-    /** The core drew through the driver since the layer was last redrawn. */
-    private var behind = true
+    private fun syncLayer() { if (screen.layerFrames.behind()) askFrame() }
+
+    /** Between onResume and onPause. */
+    private var inFront = false
 
     override fun onResume() {
         super.onResume()
+        inFront = true
+        drawnFor("the resume")
         // The core is judged by its heartbeat while the app is in front, from a fresh wait.
         core.judging = true
         if (!Environment.isExternalStorageManager()) { askForFiles(); return }
@@ -352,6 +396,7 @@ class ShellActivity : Activity(), Core.Listener {
     }
 
     override fun onPause() {
+        inFront = false
         // (away, the core may not be let run, and nobody waits on it)
         core.judging = false
         watchTurn(false)
@@ -432,6 +477,7 @@ class ShellActivity : Activity(), Core.Listener {
     }
 
     override fun onAwake(keep: Boolean) {
+        drawnFor(if (keep) "the screen is to stay on" else "the screen may go off again")
         if (keep) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
@@ -447,18 +493,13 @@ class ShellActivity : Activity(), Core.Listener {
     override fun onDamage(r: Rect) {
         // Only without the driver: the shell is the one that draws.
         driver = false
-        screen.invalidate()
+        askFrame()
     }
 
     override fun onRefresh() {
         // Only without the driver. (The firmware's own full-frame flash was tried for this and
         // dropped: it redraws through the system's path, which renders grays in other tones.)
-        if (!driver) screen.invalidate()
-    }
-
-    override fun onChanged() {
-        // The core drew through the driver: the layer is behind until it is next needed (syncLayer).
-        behind = true
+        if (!driver) askFrame()
     }
 
     /**
@@ -472,10 +513,9 @@ class ShellActivity : Activity(), Core.Listener {
      * draws there.
      */
     override fun onRelayer() {
-        if (!core.running || !hasWindowFocus() || lostFocus) return
+        if (!core.running || !hasWindowFocus() || screen.focusLost) return
         lifeNote("shell: the tablet turned; the layer is redrawn from the turned picture (the turn's clean)")
-        behind = false
-        screen.invalidate()
+        askFrame()
     }
 
     override fun onFlash() {
@@ -503,7 +543,7 @@ class ShellActivity : Activity(), Core.Listener {
         // (something of the system's is over the app, or the bar said it shows and its window has
         // not taken the focus yet: a word from the core read in that moment would flash over the
         // system's drawing, and the repaint that follows the system's window brings its own)
-        val why = SystemCover.noFlash(hasWindowFocus(), lostFocus, screen.systemOver)
+        val why = SystemCover.noFlash(hasWindowFocus(), screen.focusLost, screen.systemOver)
         if (why != null) {
             flashNote("shell: no flash asked for, $why")
             return

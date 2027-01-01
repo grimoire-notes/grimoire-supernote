@@ -35,6 +35,10 @@ class SystemCover(private val tell: (Int) -> Unit, private val note: (String) ->
      */
     val over: Boolean get() = covered || barsShowing
 
+    /** The window lost the focus to something of the system's and has not had it back. */
+    var focusLost = false
+        private set
+
     /** Something of the system's is coming over the app (`why`, for the log): the core is told once. */
     fun covers(why: String) {
         if (covered) return
@@ -67,8 +71,29 @@ class SystemCover(private val tell: (Int) -> Unit, private val note: (String) ->
         tell(Wire.LIFE_EXPOSED)
     }
 
+    /** The window lost the focus: the system's window is over the app. */
+    fun lostFocus() {
+        focusLost = true
+        covers("the window lost the focus")
+    }
+
+    /**
+     * The window has the focus. True when it had lost it, so the system's window is gone again and the
+     * panel is owed the app's picture, cleanly (`gaveBack`). So it is whether or not a program runs to
+     * be told. Through 2.4.0-beta.1 the shell passed over a focus that came back while none ran (behind
+     * "Grimoire stopped", or from the files permission before the first start), and took the window for
+     * one without the focus through the next run, until the focus went and came once more: no flash of
+     * the firmware's was asked for, and no word of Android's own frames would have been told.
+     */
+    fun gotFocus(): Boolean {
+        if (!focusLost) return false
+        focusLost = false
+        gaveBack()
+        return true
+    }
+
     /** The system's window is gone again: the panel is owed the app's picture, cleanly. */
-    fun gaveBack() {
+    private fun gaveBack() {
         note("shell: the focus is back; asking the core for a clean picture")
         covered = false
         // (the system's window that had the focus is gone, whatever its bar last said: a "gone"
@@ -82,7 +107,7 @@ class SystemCover(private val tell: (Int) -> Unit, private val note: (String) ->
     companion object {
         /**
          * Why the firmware's flash is not asked for now (ShellActivity, flash), or null when it
-         * may be: the window has no focus, or lost it and has not had it back (`lostFocus`), or the
+         * may be: the window has no focus, or lost it and has not had it back (`focusLost`), or the
          * system's window or bar is over the app (`over`). Either way the repaint that follows the
          * system's window brings its own. The words go into the log.
          */

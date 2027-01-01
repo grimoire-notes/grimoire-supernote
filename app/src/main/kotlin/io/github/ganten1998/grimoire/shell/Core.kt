@@ -39,8 +39,6 @@ class Core(private val context: Context, private val listener: Listener, root: F
         fun onDamage(r: Rect)
         /** The whole panel should be refreshed. */
         fun onRefresh()
-        /** The core drew on the panel through the driver: the shell's layer is behind. */
-        fun onChanged()
         /** Through the driver: a redraw went out that should also wipe the ghosts of earlier pictures. */
         fun onFlash()
         /** Through the driver: a turn's first whole picture went out; the shell's layer still holds the one before. */
@@ -242,7 +240,6 @@ class Core(private val context: Context, private val listener: Listener, root: F
                             main.post { listener.onDamage(rect) }
                         }
                         "refresh" -> main.post { listener.onRefresh() }
-                        "changed" -> main.post { listener.onChanged() }
                         "flash" -> main.post { listener.onFlash() }
                         "relayer" -> main.post { listener.onRelayer() }
                         "awake" -> { val keep = parts[1] == "1"; main.post { listener.onAwake(keep) } }

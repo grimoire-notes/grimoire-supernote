@@ -1,7 +1,10 @@
 package io.github.ganten1998.grimoire.shell
 
+import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -29,7 +32,7 @@ class SystemCoverTest {
         cover.exposed("input is the app's again", focused = true)
         assertEquals(listOf(Wire.LIFE_COVERED), told)
         // the focus goes: told once only, and declined for that
-        cover.covers("the window lost the focus")
+        cover.lostFocus()
         assertEquals(listOf(Wire.LIFE_COVERED), told)
         assertEquals("the window has no focus", noFlash(focused = false, lostFocus = true))
         // the bar's "gone" before the focus is back: still over the app
@@ -37,7 +40,7 @@ class SystemCoverTest {
         assertEquals("the system's window is over the app", noFlash(focused = true, lostFocus = false))
         assertEquals(listOf(Wire.LIFE_COVERED), told)
         // the focus back: the exposure, and the flash may be asked for again
-        cover.gaveBack()
+        assertTrue(cover.gotFocus())
         assertEquals(listOf(Wire.LIFE_COVERED, Wire.LIFE_EXPOSED), told)
         assertNull(noFlash(focused = true, lostFocus = false))
         assertEquals(
@@ -73,16 +76,38 @@ class SystemCoverTest {
         cover.barsShow()
         cover.barsForgotten()
         assertEquals("the system's window is over the app", noFlash(focused = true, lostFocus = false))
-        cover.gaveBack()
+        cover.lostFocus()
+        cover.gotFocus()
         assertNull(noFlash(focused = true, lostFocus = false))
         // a "gone" missed: the focus back clears the bar too, so input ends a later cover
         cover.barsShow()
-        cover.gaveBack()
+        cover.lostFocus()
+        cover.gotFocus()
         cover.covers("two fingers from the top")
         cover.exposed("input is the app's again", focused = true)
         assertEquals(false, cover.over)
         // no focus, or the focus lost and not back: declined whatever the cover says
         assertEquals("the window has no focus", noFlash(focused = false, lostFocus = false))
         assertEquals("the window has no focus", noFlash(focused = true, lostFocus = true))
+    }
+
+    /**
+     * "Grimoire stopped" is up, the toolbar opens and closes over it, and Grimoire is started again: the
+     * focus came back while no program ran, and the next one has a window with the focus and nothing over
+     * it. (The activity itself, which no test here can start, must not ask whether one runs before it says
+     * the focus is back.)
+     */
+    @Test
+    fun aFocusThatComesBackWhileNoProgramRunsIsBack() {
+        assertFalse("never lost", cover.gotFocus())
+        cover.lostFocus()
+        assertTrue(cover.focusLost && cover.over)
+        assertTrue(cover.gotFocus())
+        assertFalse(cover.focusLost || cover.over)
+        assertNull(noFlash(focused = true, lostFocus = cover.focusLost))
+        assertFalse("once", cover.gotFocus())
+        val changed = File("src/main/kotlin/io/github/ganten1998/grimoire/shell/ShellActivity.kt").readText()
+            .substringAfter("override fun onWindowFocusChanged(").substringBefore("\n    }\n")
+        assertTrue(changed, Regex("""\} else \{\s*(//.*\s*)*val told = screen\.systemGaveBack\(\) && core\.running""").containsMatchIn(changed))
     }
 }

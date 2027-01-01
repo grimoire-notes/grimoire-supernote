@@ -9,6 +9,9 @@
 //! it all the same. The shell calls the firmware at once on the word. penstats.rs writes the owner's
 //! pen pressure, lean and settle times into the log at his pauses.
 //!
+//! redrawn.rs has the picture drawn again after Android drew the shell's window by itself, and after
+//! the system's window over the app is gone.
+//!
 //! The core's settle after writing with Ink edges at Solid asks what of its rect the panel shows
 //! at another level than its screen holds (display_settle_area): screen.rs answers from its record
 //! of what it told the panel, in strips with the pens read between them (`settle_with`).
@@ -34,6 +37,7 @@ mod flash;
 mod hand;
 mod pens;
 mod penstats;
+mod redrawn;
 mod screen;
 mod trace;
 
@@ -77,9 +81,9 @@ struct State {
     pens: pens::Pens,
     /// when the firmware's flash is asked for (flash.rs)
     flashes: flash::Flashes,
+    /// the picture owed after the system's window went, or Android drew the shell's by itself (redrawn.rs)
+    redrawn: redrawn::Redrawn,
     output_fd: i32,
-    /// when the shell was last told the panel changed (now_ms), 0 for never
-    told_changed: u32,
     /// region cleans in a row the driver's queue would not take (`clean_due`)
     clean_busy: u8,
     /// the system opens https links (Config::links)
@@ -91,8 +95,8 @@ thread_local! {
         screen: screen::Screen::default(),
         pens: pens::Pens::default(),
         flashes: flash::Flashes::default(),
+        redrawn: redrawn::Redrawn::default(),
         output_fd: -1,
-        told_changed: 0,
         clean_busy: 0,
         links: false,
     });
@@ -101,11 +105,6 @@ thread_local! {
 /// A region clean the driver's queue would not take is due again at the gate's next opening this
 /// many times in a row at most (`clean_due`); then its area waits for the next clean the core asks for.
 const CLEAN_BUSY_AGAIN: u8 = 3;
-
-/// The shell is told that the panel changed at most this often (ms). It brings its own layer up
-/// to date some time after the last such word (wire.rs has no say here: these are the few words
-/// that go the other way).
-const CHANGED_EVERY_MS: u32 = 150;
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
@@ -122,7 +121,8 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 /// (pens.rs, `take`). A cover newly read is written down with what was going on (flash.rs,
 /// `system_came`), and when the window is gone, a flash held under it starts its burst again
 /// (flash.rs, `exposed`), before this piece's flash round could send it while the system takes its
-/// window away, ahead of the exposure's repaint (`exposure_round`).
+/// window away, ahead of the exposure's repaint, which waits a moment for a frame of Android's from
+/// here on (redrawn.rs, the notes, 5; `redrawn_round`, `exposure_round`).
 fn panel_news(s: &mut State) {
     // The display lab's numbers come before the resume they go with (wire.rs, LAB): in force for
     // the core's redraw at the wake.
@@ -142,17 +142,34 @@ fn panel_news(s: &mut State) {
     if std::mem::take(&mut s.pens.paused) {
         s.screen.slept();
         s.flashes.slept();
+        s.redrawn.forget();
     }
     if std::mem::take(&mut s.pens.resumed) {
         s.screen.woke();
         s.flashes.woke();
+        s.redrawn.forget();
     }
     if std::mem::take(&mut s.pens.system_drew) || s.pens.covered {
         s.screen.stale_all();
         s.flashes.stale_all();
     }
+    // (both after a resume read with them: the core's own two redraws are the repaint after a wake,
+    // and a third whole picture between them would meet one of them on its way: screen.rs, notes 6
+    // and 8; Android's frames of the wake are that wake's, `redrawn_round`. The exposure first: the
+    // shell tells of a frame only while nothing of the system's is over the app.)
     if std::mem::take(&mut s.pens.exposed_news) && !s.pens.away {
-        s.flashes.exposed(now_ms());
+        let now = now_ms();
+        s.flashes.exposed(now);
+        if s.screen.driver() && !s.screen.waking() {
+            // (what the core drew under the system's window is known to be on the panel no more than
+            // what it drew before)
+            s.screen.stale_all();
+            s.redrawn.exposed(now);
+        }
+    }
+    if std::mem::take(&mut s.pens.redrawn) && s.screen.driver() {
+        s.screen.redrawn();
+        s.redrawn.said(now_ms());
     }
 }
 
@@ -172,14 +189,15 @@ fn flash_round(s: &mut State) {
 
 /// `flash_round` at `now` (the tests walk the gate's holds by it).
 fn flash_round_at(s: &mut State, now: u32) {
-    if panel_ours(&s.pens) && s.screen.driver() {
+    // (a picture owed after Android's own drawing goes first, and wants the flash itself)
+    if panel_ours(&s.pens) && s.screen.driver() && !s.redrawn.owes() {
         let pen = s.pens.pen_now(now);
         let waking = s.screen.waking();
         if s.flashes.poll(now, &pen, waking) {
             clean_due(s, now);
         }
     }
-    for line in s.flashes.notes.drain(..) {
+    for line in s.flashes.notes.drain(..).chain(s.redrawn.notes.drain(..)) {
         qlog_str(&line);
     }
     if let Some(line) = s.pens.stats.line_due(now) {
@@ -281,6 +299,9 @@ fn staged_news(pens: &mut pens::Pens, flashes: &flash::Flashes, in_force: lab::L
     if pens.away || pens.covered || pens.system_drew || pens.paused || pens.resumed {
         return Some("the system's window came over the app, or the panel went away or came back".to_string());
     }
+    if pens.redrawn {
+        return Some("Android drew the app's window by itself".to_string());
+    }
     if pens.lab.is_some_and(|numbers| {
         let lab = lab::Lab::from_numbers(numbers).0;
         (lab.tone, lab.clean) != (in_force.tone, in_force.clean)
@@ -335,7 +356,12 @@ fn flash_wake_in(s: &mut State) -> Option<u32> {
     let flash = if panel_ours(&s.pens) && s.screen.driver() {
         let pen = s.pens.pen_now(now);
         let waking = s.screen.waking();
-        s.flashes.wake_in(now, &pen, waking)
+        // (the flash waits for the picture owed: `flash_round_at`)
+        if s.redrawn.owes() {
+            s.redrawn.due_in(now, &pen, waking, true).map(|ms| ms.max(1))
+        } else {
+            s.flashes.wake_in(now, &pen, waking)
+        }
     } else {
         None
     };
@@ -346,18 +372,61 @@ fn flash_wake_in(s: &mut State) -> Option<u32> {
     [flash, s.pens.stats.wake_in(now), turn].into_iter().flatten().min()
 }
 
-/// At the end of `input_poll`'s wait. Something of the system's was over the app and is gone: the
-/// picture again, and a flash for what the system's own drawing left under it (one held under the
-/// window started its burst again when the exposure was read, panel_news, and this one's word joins
-/// it). Not after a wake, until the core's own two redraws have gone out: they are that repaint,
-/// and a third whole picture between them would meet one of them on its way (screen.rs, notes 6
-/// and 8).
+/// At the end of `input_poll`'s wait. The picture after the system's window waits for the frame
+/// Android draws as that goes (redrawn.rs, the notes, 5). But the pen or a finger is on the glass and
+/// no such frame has come: that landing is what ended the cover (the shell says so just before the
+/// touch itself, ScreenView's `uncover`), and none will. So the picture goes now, before the core has
+/// read the landing, and the stroke's ink comes onto a panel whose picture is known.
 fn exposure_round(s: &mut State) {
-    if !std::mem::take(&mut s.pens.exposed) {
+    exposure_round_at(s, now_ms());
+}
+
+/// `exposure_round` at `now` (the tests walk it).
+fn exposure_round_at(s: &mut State, now: u32) {
+    if !s.redrawn.exposed_alone() || !panel_ours(&s.pens) || s.screen.waking() {
         return;
     }
-    if !s.pens.away && !s.screen.waking() && s.screen.repaint() {
-        s.flashes.want(now_ms());
+    let pen = s.pens.pen_now(now);
+    if pen.touching || pen.finger {
+        picture_again(s, now, &pen);
+    }
+}
+
+/// The picture owed after the system's window went, or after Android drew the shell's window by
+/// itself (redrawn.rs): the whole picture again when it is due. Through the driver, as ever: Android
+/// hears nothing of it, so it cannot make a frame of its own. True when the poll must hand back to the
+/// core at once (as `turn_clean_round`).
+fn redrawn_round(s: &mut State) -> bool {
+    redrawn_round_at(s, now_ms())
+}
+
+/// `redrawn_round` at `now` (the tests walk it).
+fn redrawn_round_at(s: &mut State, now: u32) -> bool {
+    if !s.redrawn.owes() {
+        return false;
+    }
+    if let Some(at) = s.screen.known_since() {
+        s.redrawn.shown_since(at);
+    }
+    let pen = s.pens.pen_now(now);
+    let waking = s.screen.waking();
+    if s.redrawn.due_in(now, &pen, waking, panel_ours(&s.pens)) != Some(0) {
+        return false;
+    }
+    picture_again(s, now, &pen);
+    true
+}
+
+/// The whole picture again, and a flash for what the system's own drawing left under it (one held
+/// under the system's window started its burst again when the exposure was read, panel_news, and this
+/// one's word joins it).
+fn picture_again(s: &mut State, now: u32, pen: &flash::PenNow) {
+    let began = std::time::Instant::now();
+    let out = s.screen.repaint();
+    s.redrawn.went_out(now, pen, out);
+    if out {
+        // (the flash's burst counts from when the driver has the picture, which takes its time to make)
+        s.flashes.want(now.wrapping_add(began.elapsed().as_millis() as u32));
         // (that flash cleans the turn too)
         s.screen.turn_clean_take();
     }
@@ -609,7 +678,7 @@ impl Platform for Tablet {
         status
     }
     fn display_present(&self, screen: &Canvas, r: Rect, mode: RefreshMode) {
-        let (word, fd, changed, relayer) = with(|s| {
+        let (word, fd, relayer) = with(|s| {
             let away = s.pens.away;
             panel_news(s);
             let word = s.screen.present(screen, r, mode, away);
@@ -639,17 +708,10 @@ impl Platform for Tablet {
             for line in s.flashes.notes.drain(..) {
                 qlog_str(&line);
             }
-            // Through the driver the shell sees nothing of this: say that the picture moved on, so
-            // its own layer can follow (a system redraw shows that layer, whatever it holds).
-            let changed = s.screen.driver() && !away && (s.told_changed == 0 || now.wrapping_sub(s.told_changed) >= CHANGED_EVERY_MS);
-            if changed {
-                s.told_changed = now | 1;
-            }
-            (word, s.output_fd, changed, relayer)
+            // (through the driver the shell hears nothing of this: it sees by the shared screen's
+            // counter that the picture moved on, when Android draws its layer: screen.rs, `Shared`)
+            (word, s.output_fd, relayer)
         });
-        if changed {
-            say(fd, "changed");
-        }
         if relayer {
             say(fd, "relayer");
         }
@@ -766,7 +828,7 @@ impl Platform for Tablet {
             let got = loop {
                 // (a turn's clean that is due is wanted now, and the core is handed back to with
                 // nothing read, so the flash round below sends it: the wait would not end for it)
-                if turn_clean_round(s) {
+                if turn_clean_round(s) || redrawn_round(s) {
                     break 0;
                 }
                 let warm = s.pens.warm_wanted() && !s.pens.away && s.screen.driver();
@@ -1149,7 +1211,7 @@ mod tests {
             pens,
             flashes: flash::Flashes::default(),
             output_fd: -1,
-            told_changed: 0,
+            redrawn: redrawn::Redrawn::default(),
             clean_busy: 0,
             links: false,
         };
@@ -1194,7 +1256,7 @@ mod tests {
         let (r, w) = pipe();
         let mut pens = pens::Pens::default();
         (pens.fd, pens.w, pens.h) = (r, 100.0, 100.0);
-        let mut s = State { screen: screen::Screen::default(), pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0, clean_busy: 0, links: false };
+        let mut s = State { screen: screen::Screen::default(), pens, flashes: flash::Flashes::default(), output_fd: -1, clean_busy: 0, redrawn: redrawn::Redrawn::default(), links: false };
         assert_eq!(s.pens.open(), 0);
         let t = now_ms();
         s.flashes.want(t);
@@ -1340,7 +1402,7 @@ mod tests {
         MAIN_PID.store(unsafe { libc::getpid() }, Relaxed);
         let (mut screen, _gray, _fast, planes) = through_one_plane(64, 48, 0, 0);
         let path = share(&mut screen, "clean-due");
-        let mut s = State { screen, pens: pens::Pens::default(), flashes: flash::Flashes::default(), output_fd: w, told_changed: 0, clean_busy: 0, links: false };
+        let mut s = State { screen, pens: pens::Pens::default(), flashes: flash::Flashes::default(), output_fd: w, clean_busy: 0, redrawn: redrawn::Redrawn::default(), links: false };
         let whole = Rect { x: 0, y: 0, w: 64, h: 48 };
         s.screen.present(&plain(64, 48, 200), whole, RefreshMode::Ui, false);
         let now = now_ms();
@@ -1447,7 +1509,7 @@ mod tests {
         screen.present(&plain(sw, sh, 200), Rect { x: 0, y: 0, w: sw, h: sh }, RefreshMode::Ui, false);
         let mut pens = pens::Pens::default();
         (pens.fd, pens.w, pens.h, pens.dpi) = (r, 1920.0, 2560.0, 300.0);
-        let mut s = State { screen, pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0, clean_busy: 0, links: false };
+        let mut s = State { screen, pens, flashes: flash::Flashes::default(), output_fd: -1, clean_busy: 0, redrawn: redrawn::Redrawn::default(), links: false };
         assert_eq!(s.pens.open(), 0);
         assert!(s.screen.picture_known());
         (s, w, r, gray, planes, path)
@@ -1457,6 +1519,352 @@ mod tests {
     /// pieces do it.
     fn read_all(s: &mut State, ev: &mut InEvent) {
         while poll_piece(s, ev, 0).0 != 0 {}
+    }
+
+    // ---- the picture again after Android drew the shell's window by itself (redrawn.rs) ----
+
+    const REDRAWN: wire::Record = wire::Record::Life(wire::LIFE_REDRAWN);
+
+    /// The whole pictures the gray session's stand-in took since the first `before` updates.
+    fn pictures(gray: *mut screen::tests::StandIn, before: usize) -> usize {
+        let took = screen::tests::took(gray);
+        assert!(took[before..].iter().all(|&(x, y, w, h, _)| (x, y, w, h) == (0, 0, 64, 48)), "{:?}", &took[before..]);
+        took.len() - before
+    }
+
+    #[test]
+    fn androids_own_frames_for_a_keyboard_are_one_picture_and_one_clean_and_no_word_to_the_shell() {
+        use screen::tests::took;
+        let (mut s, w, r, gray, planes, path) = through_the_driver("redrawn");
+        let (wr, ww) = pipe();
+        s.output_fd = ww;
+        let mut ev = InEvent::default();
+        let (grays, cleans) = (took(gray).len(), took(planes).len());
+        // a flash was wanted just before: it goes after the picture, not between the two
+        let t = now_ms();
+        s.flashes.want(t.wrapping_sub(200));
+        send(w, &[REDRAWN]);
+        read_all(&mut s, &mut ev);
+        assert!(!s.screen.picture_known(), "the panel holds Android's frame");
+        assert!(s.redrawn.owes());
+        assert!(flash_wake_in(&mut s).is_some_and(|ms| (1..=redrawn::REDRAWN_AFTER_MS).contains(&ms)), "the poll's wait ends for it");
+        flash_round_at(&mut s, t.wrapping_add(110));
+        // the second change's frame, 110 ms on
+        s.redrawn.said(t.wrapping_add(110));
+        for at in [120, 200, 300, 355] {
+            assert!(!redrawn_round_at(&mut s, t.wrapping_add(at)), "{at}");
+            flash_round_at(&mut s, t.wrapping_add(at));
+        }
+        assert_eq!((pictures(gray, grays), took(planes).len()), (0, cleans), "nothing between the two frames, the flash neither");
+        assert!(redrawn_round_at(&mut s, t.wrapping_add(370)));
+        assert_eq!(pictures(gray, grays), 1, "the whole picture, though the session sent the same before: forced");
+        assert!(s.screen.picture_known());
+        flash_round_at(&mut s, t.wrapping_add(500));
+        assert_eq!(took(planes).len(), cleans, "the flash's burst counts from the picture");
+        flash_round_at(&mut s, t.wrapping_add(700));
+        assert_eq!(took(planes).len(), cleans + 1, "one clean after it");
+        for at in [800, 2000, 9000] {
+            assert!(!redrawn_round_at(&mut s, t.wrapping_add(at)));
+            flash_round_at(&mut s, t.wrapping_add(at));
+        }
+        assert_eq!((pictures(gray, grays), took(planes).len()), (1, cleans + 1), "once");
+        assert_eq!(drain(wr), "", "nothing the shell could draw a frame for");
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+        for fd in [r, w, wr, ww] {
+            close(fd);
+        }
+    }
+
+    #[test]
+    fn the_picture_after_androids_frame_waits_for_the_pen_and_the_finger() {
+        use screen::tests::took;
+        let pen = |action| wire::Record::Pen(wire::Pen { action, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 900.0, y: 900.0, pressure: 0.4, tilt_x: 0.0, tilt_y: 0.0, t_ns: 1 });
+        for (what, down, up, hold) in [
+            ("the pen writes", pen(wire::PEN_DOWN), vec![pen(wire::PEN_UP), pen(wire::PEN_LEAVE)], flash::PEN_AWAY_MS),
+            ("a finger is down", finger_at(wire::TOUCH_DOWN, 900.0, 900.0), vec![finger_at(wire::TOUCH_UP, 900.0, 900.0)], flash::FINGER_AWAY_MS),
+        ] {
+            let (mut s, w, r, gray, _planes, path) = through_the_driver("redrawn-held");
+            let mut ev = InEvent::default();
+            let grays = took(gray).len();
+            let t = now_ms();
+            send(w, &[down, REDRAWN]);
+            read_all(&mut s, &mut ev);
+            for at in [300, 1000, 4000] {
+                assert!(!redrawn_round_at(&mut s, t.wrapping_add(at)), "{what} at {at}");
+            }
+            // (a pen lifted and still near holds it too: the first record alone, up to the cap)
+            for record in up {
+                assert!(!redrawn_round_at(&mut s, now_ms().wrapping_add(hold + 50)), "{what}");
+                send(w, &[record]);
+                read_all(&mut s, &mut ev);
+            }
+            let lifted = now_ms();
+            assert!(!redrawn_round_at(&mut s, lifted.wrapping_add(hold - 50)), "{what}: just lifted");
+            // (the wait is long over by then: only the hold after the lift is left)
+            assert!(redrawn_round_at(&mut s, lifted.wrapping_add(hold.max(redrawn::REDRAWN_AFTER_MS) + 50)), "{what}");
+            assert_eq!(pictures(gray, grays), 1, "{what}");
+            drop(s);
+            let _ = std::fs::remove_file(&path);
+            close(r);
+            close(w);
+        }
+    }
+
+    #[test]
+    fn no_second_picture_where_a_sleep_a_wake_or_an_exposure_brings_it() {
+        use screen::tests::took;
+        let past = |s: &State| s.pens.pen_now(now_ms()).finger_ms.is_none();
+        // a sleep forgets it, and a word read while away is none
+        let (mut s, w, r, gray, _planes, path) = through_the_driver("redrawn-away");
+        let mut ev = InEvent::default();
+        let grays = took(gray).len();
+        assert!(past(&s));
+        send(w, &[REDRAWN]);
+        read_all(&mut s, &mut ev);
+        assert!(s.redrawn.owes());
+        send(w, &[wire::Record::Life(wire::LIFE_PAUSE), REDRAWN]);
+        read_all(&mut s, &mut ev);
+        assert!(!s.redrawn.owes() && !s.pens.redrawn);
+        // Android's frames of the wake: held while the wake's pictures come, and the second of
+        // those is the one owed
+        send(w, &[wire::Record::Life(wire::LIFE_RESUME), REDRAWN]);
+        read_all(&mut s, &mut ev);
+        assert!(s.redrawn.owes() && s.screen.waking());
+        assert!(!redrawn_round_at(&mut s, now_ms().wrapping_add(1000)));
+        let whole = Rect { x: 0, y: 0, w: 64, h: 48 };
+        s.screen.present(&screen::tests::plain(64, 48, 200), whole, RefreshMode::Ui, false);
+        std::thread::sleep(std::time::Duration::from_millis(redrawn::REDRAWN_AFTER_MS as u64 + 30));
+        s.screen.present(&screen::tests::plain(64, 48, 200), whole, RefreshMode::Ui, false);
+        assert!(!s.screen.waking());
+        assert!(!redrawn_round_at(&mut s, now_ms().wrapping_add(1000)));
+        assert!(!s.redrawn.owes());
+        assert_eq!(pictures(gray, grays), 2, "the wake's two");
+        // under the system's window nothing goes out, and the exposure's repaint is the one owed
+        send(w, &[REDRAWN, wire::Record::Life(wire::LIFE_COVERED)]);
+        read_all(&mut s, &mut ev);
+        assert!(!redrawn_round_at(&mut s, now_ms().wrapping_add(1000)));
+        send(w, &[wire::Record::Life(wire::LIFE_EXPOSED)]);
+        read_all(&mut s, &mut ev);
+        assert!(!redrawn_round(&mut s), "it waits for Android's frame");
+        assert!(redrawn_round_at(&mut s, now_ms().wrapping_add(redrawn::REDRAWN_AFTER_MS)));
+        assert!(!redrawn_round_at(&mut s, now_ms().wrapping_add(9000)) && !s.redrawn.owes());
+        assert_eq!(pictures(gray, grays), 3, "one for both");
+        // one that comes over the app while the picture waits: it waits for that one's end
+        for gone in [wire::LIFE_EXPOSED, wire::LIFE_PAUSE] {
+            send(w, &[wire::Record::Life(wire::LIFE_COVERED), wire::Record::Life(wire::LIFE_EXPOSED), wire::Record::Life(wire::LIFE_COVERED)]);
+            read_all(&mut s, &mut ev);
+            assert!(!redrawn_round_at(&mut s, now_ms().wrapping_add(1000)));
+            send(w, &[wire::Record::Life(gone)]);
+            read_all(&mut s, &mut ev);
+            assert_eq!(redrawn_round_at(&mut s, now_ms().wrapping_add(1000)), gone == wire::LIFE_EXPOSED);
+        }
+        // and the focus that comes back with a wake: the wake's own two are its picture
+        send(w, &[wire::Record::Life(wire::LIFE_RESUME), wire::Record::Life(wire::LIFE_EXPOSED)]);
+        read_all(&mut s, &mut ev);
+        assert!(s.screen.waking() && !s.redrawn.owes());
+        assert_eq!(pictures(gray, grays), 4);
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+        close(r);
+        close(w);
+    }
+
+    /// A pen's record, always at the same place.
+    fn pen_at(action: u8) -> wire::Record {
+        wire::Record::Pen(wire::Pen { action, tool: wire::TOOL_TIP, buttons: 0, flags: 0, x: 900.0, y: 900.0, pressure: 0.4, tilt_x: 0.0, tilt_y: 0.0, t_ns: 1 })
+    }
+
+    #[test]
+    fn the_systems_window_gone_and_androids_frame_after_it_are_one_picture_and_one_clean() {
+        // as the tablet's toolbar and its side menu close (docs/PROBES.md): the focus back, and one
+        // frame of Android's within a tenth of a second
+        use screen::tests::took;
+        let (mut s, w, r, gray, planes, path) = through_the_driver("closed");
+        let mut ev = InEvent::default();
+        send(w, &[wire::Record::Life(wire::LIFE_COVERED)]);
+        read_all(&mut s, &mut ev);
+        let (grays, cleans) = (took(gray).len(), took(planes).len());
+        send(w, &[wire::Record::Life(wire::LIFE_EXPOSED)]);
+        read_all(&mut s, &mut ev);
+        exposure_round(&mut s);
+        let t = now_ms();
+        assert!(!s.screen.picture_known());
+        send(w, &[REDRAWN]);
+        read_all(&mut s, &mut ev);
+        // (a round of the loop every 5 ms)
+        let mut went = Vec::new();
+        for at in (0..3000).step_by(5) {
+            let before = (pictures(gray, grays), took(planes).len());
+            redrawn_round_at(&mut s, t.wrapping_add(at));
+            flash_round_at(&mut s, t.wrapping_add(at));
+            let after = (pictures(gray, grays), took(planes).len());
+            if after.0 > before.0 {
+                went.push(("picture", at));
+            }
+            if after.1 > before.1 {
+                went.push(("clean", at));
+            }
+        }
+        assert_eq!(pictures(gray, grays), 1, "one picture for both: {went:?}");
+        assert_eq!(took(planes).len(), cleans + 1, "and one clean: {went:?}");
+        assert!(matches!(went[..], [("picture", 200..=400), ("clean", 500..=800)]), "{went:?}");
+        assert!(s.screen.picture_known());
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+        close(r);
+        close(w);
+    }
+
+    #[test]
+    fn whoever_closes_the_toolbar_and_writes_on_has_the_panels_picture_known() {
+        use screen::tests::took;
+        // `lands`: when the tip lands after the exposure (ms), None for a pen that only hovers there
+        // until the picture went out; a hand rests on the glass or not
+        for (lands, hand) in [(None, false), (None, true), (Some(100), false), (Some(100), true)] {
+            let what = format!("lands {lands:?}, hand {hand}");
+            let (mut s, w, r, gray, _planes, path) = through_the_driver("writes-on");
+            let mut ev = InEvent::default();
+            let until = |s: &mut State, ev: &mut InEvent, t: u32| loop {
+                read_all(s, ev);
+                exposure_round(s);
+                redrawn_round(s);
+                let left = t.wrapping_sub(now_ms()) as i32;
+                if left <= 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(left.min(5) as u64));
+            };
+            send(w, &[wire::Record::Life(wire::LIFE_COVERED)]);
+            read_all(&mut s, &mut ev);
+            let grays = took(gray).len();
+            // the focus is back, the pen hovers, and Android's frame comes 20 ms on
+            send(w, &[wire::Record::Life(wire::LIFE_EXPOSED), pen_at(wire::PEN_HOVER)]);
+            read_all(&mut s, &mut ev);
+            let t = now_ms();
+            until(&mut s, &mut ev, t.wrapping_add(20));
+            send(w, &[REDRAWN]);
+            if hand {
+                send(w, &[finger_at(wire::TOUCH_DOWN, 900.0, 900.0)]);
+            }
+            if let Some(ms) = lands {
+                until(&mut s, &mut ev, t.wrapping_add(ms));
+                send(w, &[pen_at(wire::PEN_DOWN)]);
+                until(&mut s, &mut ev, t.wrapping_add(450));
+                assert_eq!(pictures(gray, grays), 0, "{what}: no gray picture into a stroke");
+                send(w, &[pen_at(wire::PEN_UP), pen_at(wire::PEN_HOVER)]);
+                until(&mut s, &mut ev, t.wrapping_add(470));
+            } else {
+                for ms in [100, 200, 300] {
+                    until(&mut s, &mut ev, t.wrapping_add(ms));
+                    send(w, &[pen_at(wire::PEN_HOVER)]);
+                }
+                until(&mut s, &mut ev, t.wrapping_add(320));
+            }
+            assert_eq!(pictures(gray, grays), 1, "{what}: the picture is out though the pen is near");
+            assert!(s.screen.picture_known(), "{what}");
+            // and every stroke from here on goes by the rule, with no other picture
+            for _ in 0..3 {
+                send(w, &[pen_at(wire::PEN_DOWN)]);
+                read_all(&mut s, &mut ev);
+                exposure_round(&mut s);
+                assert!(!redrawn_round(&mut s) && s.screen.picture_known(), "{what}");
+                send(w, &[pen_at(wire::PEN_UP), pen_at(wire::PEN_HOVER)]);
+                read_all(&mut s, &mut ev);
+            }
+            assert_eq!(pictures(gray, grays), 1, "{what}");
+            drop(s);
+            let _ = std::fs::remove_file(&path);
+            close(r);
+            close(w);
+        }
+    }
+
+    #[test]
+    fn the_pen_or_the_finger_that_ends_a_cover_has_the_picture_before_the_core_reads_it() {
+        // two fingers from the top whose toolbar never took the focus: the next landing is the word
+        // that it is gone, and Android draws nothing (docs/PROBES.md)
+        for (what, landing, type_) in [("the pen", pen_at(wire::PEN_DOWN), InType::PenDown), ("a finger", finger_at(wire::TOUCH_DOWN, 900.0, 900.0), InType::TouchDown)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (mut s, w, r, gray, _planes, path) = through_the_driver("landing");
+                let mut ev = InEvent::default();
+                send(w, &[wire::Record::Life(wire::LIFE_COVERED)]);
+                read_all(&mut s, &mut ev);
+                let grays = screen::tests::took(gray).len();
+                with(|state| *state = s);
+                // (two writes, as the shell makes them)
+                send(w, &[wire::Record::Life(wire::LIFE_EXPOSED)]);
+                send(w, &[landing]);
+                let mut got = 0;
+                for _ in 0..5 {
+                    got = TABLET.input_poll(&mut ev, 3000);
+                    if got != 0 {
+                        break;
+                    }
+                }
+                let known = with(|state| state.screen.picture_known());
+                let _ = tx.send((got, ev.type_, pictures(gray, grays), known));
+                let _ = std::fs::remove_file(&path);
+                with(|state| state.pens.fd = -1);
+                close(r);
+                close(w);
+            });
+            let (got, read, sent, known) = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the poll came back");
+            assert_eq!((got, read, sent, known), (1, type_, 1, true), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_word_in_the_middle_of_a_clean_stops_it_and_a_shell_that_draws_itself_owes_nothing() {
+        let (mut s, w, r, _gray, _planes, path) = through_the_driver("redrawn-clean");
+        let mut ev = InEvent::default();
+        send(w, &[REDRAWN]);
+        let lab = s.screen.lab();
+        assert_eq!(staged_news(&mut s.pens, &s.flashes, lab, now_ms()).as_deref(), Some("Android drew the app's window by itself"));
+        read_all(&mut s, &mut ev);
+        assert!(s.redrawn.owes() && !s.pens.redrawn);
+        // without the driver every frame is the shell's own
+        (s.screen, s.redrawn) = (screen::Screen::default(), redrawn::Redrawn::default());
+        send(w, &[REDRAWN]);
+        read_all(&mut s, &mut ev);
+        assert!(!s.redrawn.owes() && !s.pens.redrawn);
+        let _ = std::fs::remove_file(&path);
+        close(r);
+        close(w);
+    }
+
+    #[test]
+    fn a_picture_owed_ends_the_polls_wait_and_never_holds_it() {
+        // (as a_turns_clean_coming_due_never_holds_the_poll: its own thread, for a State of its own)
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (s, w, r, gray, _planes, path) = through_the_driver("redrawn-poll");
+            let grays = screen::tests::took(gray).len();
+            with(|state| *state = s);
+            send(w, &[REDRAWN]);
+            let mut ev = InEvent::default();
+            let at = std::time::Instant::now();
+            let mut got = 0;
+            // (the core's rounds: the first may end with the record itself, read and no event)
+            while got == 0 && screen::tests::took(gray).len() == grays && at.elapsed().as_millis() < 5000 {
+                got = TABLET.input_poll(&mut ev, 3000);
+            }
+            let ms = at.elapsed().as_millis();
+            let sent = pictures(gray, grays);
+            // and the next poll waits its whole wait again, but for the clean that follows
+            let at = std::time::Instant::now();
+            TABLET.input_poll(&mut ev, 50);
+            let _ = tx.send((got, ms, sent, at.elapsed().as_millis()));
+            let _ = std::fs::remove_file(&path);
+            with(|state| state.pens.fd = -1);
+            close(r);
+            close(w);
+        });
+        let (got, ms, sent, next) = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the poll came back");
+        assert_eq!((got, sent), (0, 1));
+        assert!((redrawn::REDRAWN_AFTER_MS as u128..2000).contains(&ms), "when it was due, not at the end of the wait: {ms} ms");
+        assert!(next >= 40, "no spinning after it: {next} ms");
     }
 
     /// One finger's touch record at (x, y).
@@ -1519,8 +1927,8 @@ mod tests {
         // when the log ended a minute on, and its other side menus stayed 5 s and more. By D+1200 the
         // hold after the last lift at the right edge, D-31, has long run out, so only the burst
         // started again at the exposure keeps the clean from going in the piece that reads it:
-        // before, it went there, while the system took its window away.) Then the repaint at the
-        // end of the wait, then one clean, after a burst of its own.
+        // before, it went there, while the system took its window away.) Then the repaint, once
+        // it has waited for a frame of Android's, then one clean, after a burst of its own.
         until(&mut s, &mut ev, at(1200));
         assert_eq!(took(planes).len(), cleans, "nothing under the window");
         assert_eq!(s.pens.pen_now(now_ms()).edge_ms.map(|ms| ms >= flash::EDGE_AWAY_MS), Some(true), "the hold after the lift has run out");
@@ -1529,10 +1937,10 @@ mod tests {
         let exposed = now_ms();
         assert_eq!(took(planes).len(), cleans, "nothing in the piece that reads the exposure");
         let grays = took(gray).len();
-        exposure_round(&mut s);
+        assert!(redrawn_round_at(&mut s, exposed.wrapping_add(redrawn::REDRAWN_AFTER_MS)));
         assert_eq!(took(gray).len(), grays + 1, "the repaint");
         assert_eq!(*took(gray).last().unwrap(), (0, 0, 64, 48, took(gray).last().unwrap().4), "the whole picture");
-        flash_round_at(&mut s, exposed.wrapping_add(200));
+        flash_round_at(&mut s, exposed.wrapping_add(500));
         assert_eq!(took(planes).len(), cleans);
         flash_round_at(&mut s, exposed.wrapping_add(1000));
         assert_eq!(&took(planes)[cleans..], &[(0, 0, 64, 48, 3)], "one clean of the whole panel, in mode 3");
@@ -1605,9 +2013,10 @@ mod tests {
         assert_eq!(took(planes).len(), cleans, "nothing as the exposure is read");
         // the repaint, then one clean FLASH_AFTER_MS on
         let grays = took(gray).len();
-        exposure_round(&mut s);
+        flash_round_at(&mut s, exposed.wrapping_add(redrawn::REDRAWN_AFTER_MS));
+        assert!(redrawn_round_at(&mut s, exposed.wrapping_add(redrawn::REDRAWN_AFTER_MS)));
         assert_eq!(took(gray).len(), grays + 1);
-        flash_round_at(&mut s, exposed.wrapping_add(200));
+        flash_round_at(&mut s, exposed.wrapping_add(500));
         assert_eq!(took(planes).len(), cleans);
         flash_round_at(&mut s, exposed.wrapping_add(1000));
         assert_eq!(took(planes).len(), cleans + 1);
@@ -1773,7 +2182,7 @@ mod tests {
     #[allow(clippy::type_complexity)]
     fn rigged(name: &str, send: Option<(usize, wire::Record)>) -> (State, i32, i32, *mut screen::tests::StandIn, std::path::PathBuf, u8, u8) {
         let (mut s, w, r, gray, planes, path) = through_the_driver_of(name, 64, 300);
-        screen::tests::shared_bytes(&mut s.screen).fill(255 - 100);
+        screen::tests::shared_write(&mut s.screen).fill(255 - 100);
         let at = (4 * screen::CLEAN_STRIP_ROWS * 1920 + 10) as usize;
         let before = screen::tests::buf_at(gray, at);
         assert_eq!((before, (300 + screen::CLEAN_STRIP_ROWS - 1) / screen::CLEAN_STRIP_ROWS), (200 >> 4, 5));
@@ -2238,7 +2647,7 @@ mod tests {
         let (r, w) = pipe();
         let mut pens = pens::Pens::default();
         (pens.fd, pens.w, pens.h) = (r, 100.0, 100.0);
-        let mut s = State { screen: screen::Screen::default(), pens, flashes: flash::Flashes::default(), output_fd: -1, told_changed: 0, clean_busy: 0, links: false };
+        let mut s = State { screen: screen::Screen::default(), pens, flashes: flash::Flashes::default(), output_fd: -1, clean_busy: 0, redrawn: redrawn::Redrawn::default(), links: false };
         assert_eq!(s.pens.open(), 0);
         let mut ev = InEvent::default();
         assert_eq!(s.screen.lab(), lab::Lab::default());

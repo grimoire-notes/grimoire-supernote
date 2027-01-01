@@ -6,16 +6,23 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.RenderNode
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewTreeObserver
+import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import java.io.File
 import java.io.RandomAccessFile
 import java.lang.reflect.Method
-import java.nio.MappedByteBuffer
+import java.nio.Buffer
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.channels.FileChannel
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The shell's one view. It forwards every pen and touch event to the core, and it paints the
@@ -23,7 +30,10 @@ import java.nio.channels.FileChannel
  *
  * It never redraws on its own while the core draws through the e-ink driver: the panel is the
  * core's then. But a system redraw replaces the panel's gray pixels with this layer's content, so
- * what it paints must always be the core's latest picture.
+ * what it paints must always be the core's latest picture. Most of those redraws never come to
+ * onDraw: Android puts the frame together from what each view recorded last. So the picture is a
+ * recording of its own (`node`), which is made anew just before Android draws the window, whatever
+ * for, if the core drew since (`layerFrames`).
  */
 class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val onSystemGesture: () -> Unit) : View(context) {
     private val wire = Wire()
@@ -55,6 +65,18 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
     override fun onCheckIsTextEditor(): Boolean = false
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? = null
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        viewTreeObserver.addOnPreDrawListener(beforeDraw)
+        viewTreeObserver.addOnTouchModeChangeListener(touchMode)
+    }
+
+    override fun onDetachedFromWindow() {
+        viewTreeObserver.removeOnPreDrawListener(beforeDraw)
+        viewTreeObserver.removeOnTouchModeChangeListener(touchMode)
+        super.onDetachedFromWindow()
+    }
+
     /** Something of the system's is coming over the app (`why`, for the log): the core is told once. */
     fun systemCovers(why: String) = cover.covers(why)
 
@@ -84,13 +106,17 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
             wire.touch(Wire.TOUCH_CANCEL, 0, 0, System.nanoTime())
             sink(wire)
         }
-        cover.covers("the window lost the focus")
+        cover.lostFocus()
     }
 
-    /** The system's window is gone again: the panel is owed the app's picture, cleanly. */
-    fun systemGaveBack() = cover.gaveBack()
+    /** The window has the focus. True when the system's window had it and is gone: the core is asked for a clean picture. */
+    fun systemGaveBack(): Boolean = cover.gotFocus()
+    /** The window lost the focus and has not had it back (SystemCover, `focusLost`). */
+    val focusLost: Boolean get() = cover.focusLost
     private var fingerDown = false
-    private var mapped: MappedByteBuffer? = null
+    /** The shared screen's pixels, and its counter of writes behind them (LayerFrames.countAt): null from a file that has none. */
+    private var mapped: ByteBuffer? = null
+    private var counter: ByteBuffer? = null
     private var ink: Bitmap? = null
     /** The shared screen onto this view: as it is, or turned where the panel is scanned sideways (Layer.kt). */
     private val layer = Matrix()
@@ -105,28 +131,105 @@ class ScreenView(context: Context, private val sink: (Wire) -> Unit, private val
      * (Layer.kt).
      */
     fun attach(file: File, w: Int, h: Int, turn: Int = 0) {
+        layerFrames.anew()
         try {
             RandomAccessFile(file, "r").use { f ->
-                mapped = f.channel.map(FileChannel.MapMode.READ_ONLY, 0, w.toLong() * h)
+                val pixels = w * h
+                val at = LayerFrames.countAt(pixels)
+                val counted = f.length() >= at + LayerFrames.COUNT_BYTES
+                val all: ByteBuffer = f.channel.map(FileChannel.MapMode.READ_ONLY, 0, if (counted) at.toLong() + LayerFrames.COUNT_BYTES else pixels.toLong())
+                counter = if (counted) all.duplicate().order(ByteOrder.nativeOrder()) else null
+                counterAt = at
+                // (as Buffer: ByteBuffer's own limit and rewind are not in every Android's library)
+                (all as Buffer).limit(pixels)
+                mapped = all
             }
             val (bw, bh) = Layer.size(turn, w, h)
             ink = Bitmap.createBitmap(bw, bh, Bitmap.Config.ALPHA_8)
             layer.setValues(Layer.matrix(turn, w, h))
         } catch (t: Throwable) {
             android.util.Log.w(Core.TAG, "the shared screen could not be mapped: ${t.message}")
-            mapped = null; ink = null
+            mapped = null; counter = null; ink = null
+        }
+    }
+    private var counterAt = 0
+
+    fun detach() {
+        mapped = null; counter = null
+        node.discardDisplayList()
+        ink?.recycle(); ink = null
+        layerFrames.anew()
+    }
+
+    /** Which of Android's frames of the window the core hears of, and whether the picture in `node` is still the core's (LayerFrames.kt). */
+    val layerFrames = LayerFrames(::written, ::take, { wire.life(Wire.LIFE_REDRAWN); sink(wire) }, { line -> onNote(line) })
+    /** A line of `layerFrames`' for the log (ShellActivity). */
+    var onNote: (String) -> Unit = { line -> android.util.Log.i(Core.TAG, line) }
+
+    /**
+     * What the window shows of the core: the picture, recorded apart from the view. Recording it anew
+     * asks Android for nothing. If a frame is coming, its drawing takes the new recording with it
+     * (hwui syncs every node under the window's at each frame, RenderNode::prepareTreeImpl); if none is,
+     * the recording waits for the next one. Asking the view itself to draw (invalidate) is no way to do
+     * it: that makes a frame where none was coming.
+     */
+    private val node = RenderNode("grimoire").apply { setForceDarkAllowed(false) }
+
+    /** Just before Android draws the window, whatever for. */
+    private val beforeDraw = ViewTreeObserver.OnPreDrawListener { fresh(); true }
+    private val touchMode = ViewTreeObserver.OnTouchModeChangeListener { on ->
+        layerFrames.because(if (on) "the window came into touch mode" else "the window left touch mode", SystemClock.uptimeMillis())
+    }
+
+    override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
+        layerFrames.because("the window's insets were given again", SystemClock.uptimeMillis())
+        return super.onApplyWindowInsets(insets)
+    }
+
+    private fun fresh() = layerFrames.fresh(SystemClock.uptimeMillis(), node.hasDisplayList())
+
+    /**
+     * The shared screen's counter now, null with none. The step between it and the pixels read after
+     * it, or before it, keeps the processor from reading them in the other order.
+     */
+    private fun written(): Int? {
+        val c = counter ?: return null
+        order.incrementAndGet()
+        val n = c.getInt(counterAt)
+        order.incrementAndGet()
+        return n
+    }
+    private val order = AtomicInteger()
+
+    /** The shared screen's pixels into the bitmap, and the bitmap recorded anew. */
+    private fun take() {
+        val m = mapped
+        if (m != null) { (m as Buffer).rewind(); ink?.copyPixelsFromBuffer(m) }
+        node.setPosition(0, 0, width, height)
+        val canvas = node.beginRecording(width, height)
+        try { paint(canvas) } finally { node.endRecording() }
+    }
+
+    private fun paint(canvas: Canvas) {
+        canvas.drawColor(Color.WHITE)
+        if (mapped != null) ink?.let { canvas.drawBitmap(it, layer, black) }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (canvas.isHardwareAccelerated) {
+            layerFrames.shows(SystemClock.uptimeMillis(), node.hasDisplayList())
+            canvas.drawRenderNode(node)
+        } else {
+            // (a canvas that is not the window's: a picture of the view into a bitmap)
+            fresh()
+            paint(canvas)
         }
     }
 
-    fun detach() { mapped = null; ink?.recycle(); ink = null }
-
-    override fun onDraw(canvas: Canvas) {
-        canvas.drawColor(Color.WHITE)
-        val m = mapped ?: return
-        val b = ink ?: return
-        m.rewind()
-        b.copyPixelsFromBuffer(m)
-        canvas.drawBitmap(b, layer, black)
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        // (recorded for the old size)
+        node.discardDisplayList()
     }
 
     // ---- input ----------------------------------------------------------------------------

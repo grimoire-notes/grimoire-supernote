@@ -74,12 +74,15 @@ pub const TOUCH_CANCEL: u8 = 5;
 /// (the panel wants the app's picture again, cleanly), and something of the system's is over the
 /// app now or on its way (its side menu, its toolbar, a dialog: the window lost the focus, the
 /// system's two-finger gesture, the system's own word that its side bar or status bar shows).
-/// COVERED holds until EXPOSED, a pause or a resume (pens.rs, `covered`).
+/// COVERED holds until EXPOSED, a pause or a resume (pens.rs, `covered`). REDRAWN: Android drew the
+/// shell's window by itself, with nothing of the system's over the app, and the panel holds that
+/// frame (redrawn.rs).
 pub const LIFE_PAUSE: u8 = 0;
 pub const LIFE_RESUME: u8 = 1;
 pub const LIFE_QUIT: u8 = 2;
 pub const LIFE_EXPOSED: u8 = 3;
 pub const LIFE_COVERED: u8 = 4;
+pub const LIFE_REDRAWN: u8 = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Pen {

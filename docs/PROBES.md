@@ -149,6 +149,25 @@ Lifecycle and storage
   `SCREEN_ON`. The app is not destroyed.
 - Plain file calls in `Document/` need all-files access (EPERM on open without it). With it, the
   temp-fsync-rename save works.
+- Frames Android draws of the app's window by itself (framestats, the system's log and Grimoire's,
+  Manta, Android 11). A paired Bluetooth keyboard makes two configuration changes as it connects and
+  two as it goes ("Config changes=30", then "60"), 100 to 130 ms apart, for the keys and for the arrow
+  keys. In the case recorded, the window drew three frames as the keyboard came and two as it went,
+  with its surface made anew before each (the EGL disconnect and new buffers in the log). They took
+  0.2 to 0.4 ms to record and 0.2 to 0.6 ms to sync. A frame in which `ScreenView.onDraw` copies the
+  screen is slow in both, and the ten in the same record that were took 2.6 to 20 ms and 4.9 to 29 ms.
+  So the five were drawn from the copy of the last `onDraw`, and the screen of an app that was closed
+  since came over the main menu, while Live view, which reads the program's own picture, showed the menu.
+- The same two changes do not always bring a frame. In Android 11's source the window hears of a
+  configuration change twice, from the activity (`updateConfiguration` asks for a forced relayout,
+  which makes the surface anew) and from the window manager (`MSG_RESIZED`, which takes that ask back
+  when it comes with `forceRelayout` false). If the second is handled before the next traversal,
+  nothing is drawn. So it is a matter of the order in which two messages come. (From the source; the
+  log has no line that says it.)
+- After the system's own windows: as the side menu or the toolbar closed and the focus came back,
+  Android drew one frame of the app's window each time (three of three), while the repaint that
+  Grimoire sent at once on the focus was still being made. After a cover that the next touch on the app
+  ended (two fingers from the top, and the toolbar never took the focus) it drew none (two of two).
 
 ## The display lab
 

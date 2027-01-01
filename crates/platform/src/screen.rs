@@ -161,6 +161,7 @@ use crate::lab::{self, Lab, Live, Lut};
 use fasteink_sys::{Mode, Planes, Presented, Session};
 use grimoire::prelude::*;
 use grimoire::util::qlog_str;
+use std::sync::atomic::{fence, AtomicU32, Ordering::Relaxed, Ordering::Release};
 
 /// The 8x8 ordered dither's thresholds: the core's own table for live ink on a 1-bit refresh
 /// (fbpack.rs), so a stroke being drawn looks here as it does on the core's other devices.
@@ -201,6 +202,8 @@ struct Shadow {
     /// may show something else (the system drew, a turn, inversion, a large fast frame, a refusal).
     /// Until then a pen update is dithered whole, as before the rule.
     known: bool,
+    /// when the last whole gray picture went out (now_ms): `Screen::known_since`
+    learned_at: u32,
     /// what took that away last, how many pen updates were dithered whole for want of it since
     /// (where the rule would have been used), and how many times the log heard of that
     lost_to: &'static str,
@@ -250,6 +253,7 @@ impl Shadow {
         }
         self.whole_since = 0;
         self.known = true;
+        self.learned_at = now_ms();
     }
 }
 
@@ -383,15 +387,58 @@ pub(crate) fn place(window: Rect, buffer: (i32, i32)) -> (Rect, i32) {
 }
 
 /// The screen both processes map: one byte a pixel, row after row, as ink (255 black, 0 white),
-/// which is what the shell's layer draws with.
+/// which is what the shell's layer draws with. Behind the pixels, at `count_at`, is a counter of the
+/// writes: the shell looks at it before every frame Android draws of its window, and takes the
+/// pixels again when it has moved since it last did (LayerFrames.kt). Nothing can write a pixel and
+/// not move it (`write`), so the shell never takes an old picture for the newest. Through 2.4.0-beta.1
+/// the shell went by a word instead ("changed"), said at most every 150 ms, and a change just after one
+/// went unsaid.
 pub(crate) struct Shared {
     at: *mut u8,
     len: usize,
 }
 
+/// Where the counter lies behind `len` pixels: the next multiple of 64, which LayerFrames.kt works
+/// out too (`countAt`). It is a u32 in the machine's own order.
+pub(crate) const fn count_at(len: usize) -> usize {
+    len.div_ceil(64) * 64
+}
+const COUNT_BYTES: usize = 4;
+
+/// The shared screen's pixels while they are written. The counter is odd for as long as this lives
+/// and even again after it, two on: a reader that finds it odd, or moved when it is done, has read
+/// into a write and does not take what it has for the newest picture.
+pub(crate) struct Writing<'a> {
+    ink: &'a mut [u8],
+    count: &'a AtomicU32,
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        // (the pixels before it: Release)
+        self.count.store(self.count.load(Relaxed).wrapping_add(1), Release);
+    }
+}
+
+impl std::ops::Deref for Writing<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.ink
+    }
+}
+
+impl std::ops::DerefMut for Writing<'_> {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.ink
+    }
+}
+
 impl Shared {
     pub(crate) fn open(path: &str, len: usize) -> Result<Shared, String> {
         let c = std::ffi::CString::new(path).map_err(|_| "the screen file's name holds a NUL".to_string())?;
+        // (the shell keeps its own mapping while the display is opened again, so the file is never
+        // made shorter and the counter goes on from where it was)
+        let bytes = count_at(len) + COUNT_BYTES;
         // SAFETY: open reads the NUL-terminated path; ftruncate and mmap act on the descriptor it
         // returned, checked first; the mapping is shared and outlives the descriptor.
         unsafe {
@@ -399,12 +446,12 @@ impl Shared {
             if fd < 0 {
                 return Err(format!("open {path}: {}", std::io::Error::last_os_error()));
             }
-            if libc::ftruncate(fd, len as libc::off_t) != 0 {
+            if libc::ftruncate(fd, bytes as libc::off_t) != 0 {
                 let e = std::io::Error::last_os_error();
                 libc::close(fd);
                 return Err(format!("size {path}: {e}"));
             }
-            let at = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
+            let at = libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
             let e = std::io::Error::last_os_error();
             libc::close(fd);
             if at == libc::MAP_FAILED {
@@ -414,17 +461,38 @@ impl Shared {
         }
     }
 
-    fn bytes(&mut self) -> &mut [u8] {
+    /// The pixels, to read.
+    fn bytes(&self) -> &[u8] {
         // SAFETY: at points at len mapped bytes for as long as self lives, and only this thread
-        // writes them (the shell reads; a torn read there shows for one frame at most).
-        unsafe { std::slice::from_raw_parts_mut(self.at, self.len) }
+        // writes them, through `write`, which borrows self for as long as it does.
+        unsafe { std::slice::from_raw_parts(self.at, self.len) }
+    }
+
+    /// The pixels, to write: the only way to, and counted.
+    fn write(&mut self) -> Writing<'_> {
+        // SAFETY: as in `bytes`; the counter lies past the pixels, in the same mapping, at a
+        // multiple of 64 from its start, which is a page's. (The shell reads both; a torn read of
+        // the pixels there shows for one frame at most.)
+        let (ink, count) = unsafe { (std::slice::from_raw_parts_mut(self.at, self.len), &*(self.at.add(count_at(self.len)) as *const AtomicU32)) };
+        // (| 1: a program that ended in the middle of a write left it odd)
+        count.store(count.load(Relaxed) | 1, Relaxed);
+        // (the odd count before the pixels)
+        fence(Release);
+        Writing { ink, count }
+    }
+
+    /// The counter as the shell reads it.
+    #[cfg(test)]
+    fn count(&self) -> u32 {
+        // SAFETY: as in `write`.
+        unsafe { (*(self.at.add(count_at(self.len)) as *const AtomicU32)).load(std::sync::atomic::Ordering::Acquire) }
     }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
         // SAFETY: the mapping made in open, unmapped once.
-        unsafe { libc::munmap(self.at as *mut libc::c_void, self.len) };
+        unsafe { libc::munmap(self.at as *mut libc::c_void, count_at(self.len) + COUNT_BYTES) };
     }
 }
 
@@ -799,7 +867,7 @@ impl Screen {
         if let Some(path) = self.screen_file.clone() {
             match Shared::open(&path, n) {
                 Ok(mut s) => {
-                    s.bytes().fill(0);
+                    s.write().fill(0);
                     self.shared = Some(s);
                 }
                 Err(e) => qlog_str(&format!("display: the shared screen is not there ({e})")),
@@ -995,14 +1063,27 @@ impl Screen {
     /// it: lib.rs, panel_news): the next gray updates are forced, whatever the gray session
     /// remembers sending. Not for the side strip's keys, which a resting hand sends too.
     pub(crate) fn stale_all(&mut self) {
+        self.stale("something of the system's over the app");
+    }
+    /// Android drew the shell's window by itself (redrawn.rs): the panel holds that picture, whose
+    /// grays are the system's, whatever was sent before it.
+    pub(crate) fn redrawn(&mut self) {
+        self.stale("Android's own drawing of the app's window");
+    }
+    fn stale(&mut self, why: &'static str) {
         self.gray_stale = Rect { x: 0, y: 0, w: self.w, h: self.h };
         // Nor is what the panel shows known any more: the pen's updates are dithered whole until
         // the next whole gray picture. (A pen update still owed stays owed: it goes with the next
         // one, dithered whole then, from the core's screen.)
-        self.shadow.forget("something of the system's over the app");
+        self.shadow.forget(why);
         // The system writes the driver's planes too: a large fast frame still owed is no longer
         // what its plane holds.
         self.owed_direct_to_gray();
+    }
+    /// When the last whole gray picture went out (now_ms), if the panel has shown what it was told
+    /// ever since; None from the moment anything else may have drawn there.
+    pub(crate) fn known_since(&self) -> Option<u32> {
+        self.shadow.known.then_some(self.shadow.learned_at)
     }
     /// The large fast frame still owed is not asked for again from the plane: it goes out the gray
     /// way, from the shared screen, which holds the newest picture (fast frames' included). (Without
@@ -1748,7 +1829,7 @@ impl Screen {
         let (w, invert) = (self.w as usize, self.invert);
         let (pw, ph, stride) = (self.w, self.h, screen.stride as isize);
         let rot = self.turn();
-        let mut shared = self.shared.as_mut().map(|s| s.bytes());
+        let mut shared = self.shared.as_mut().map(|s| s.write());
         let kept = self.shadow.image.len() == w * ph as usize;
         let Shadow { image, sent, .. } = &mut self.shadow;
         let lut = &self.lut;
@@ -1822,7 +1903,7 @@ impl Screen {
         let planes = self.planes.as_mut().unwrap();
         let (pstride, index) = (planes.stride as isize, planes.binary_plane);
         let plane = planes.plane(index);
-        let mut shared = self.shared.as_mut().map(|s| s.bytes());
+        let mut shared = self.shared.as_mut().map(|s| s.write());
         if !known && lr.x < by_rule_until {
             self.shadow.whole_since += 1;
         }
@@ -2162,7 +2243,7 @@ impl Screen {
             let planes = self.planes.as_mut().unwrap();
             let (pstride, index) = (planes.stride, planes.binary_plane);
             let plane = planes.plane(index);
-            let mut shared = self.shared.as_mut().map(|s| s.bytes());
+            let mut shared = self.shared.as_mut().map(|s| s.write());
             for row in top..bottom {
                 let (from, step) = walk(rot, pw, ph, stride, left, row);
                 let at = (row as usize + y0) * pstride + left as usize + x0;
@@ -2178,6 +2259,7 @@ impl Screen {
                     shared.as_deref_mut().map(|s| &mut s[to..to + r.w as usize]),
                 );
             }
+            drop(shared);
             let result = match planes.update(left + self.x, top + self.y, right + self.x, bottom + self.y, index, DIRECT_MODE, DIRECT_FLAGS) {
                 Ok(true) => Ok(Presented::Sent),
                 Ok(false) => Ok(Presented::Busy),
@@ -2553,7 +2635,7 @@ impl Screen {
         let (pw, ph, rot) = (self.w, self.h, self.turn());
         let flip = if self.invert { 255u8 } else { 0 };
         let Some(shared) = self.shared.as_mut() else { return };
-        let ink = shared.bytes();
+        let mut ink = shared.write();
         for y in c.y..c.y + c.h {
             let (fx0, fy0) = to_fb(rot, pw, ph, c.x, y);
             let (fx1, fy1) = to_fb(rot, pw, ph, c.x + 1, y);
@@ -2743,13 +2825,71 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn every_write_into_the_shared_screen_moves_its_counter_and_no_reading_does() {
+        // The shell takes the picture anew when the counter has moved (LayerFrames.kt). Told by a word
+        // at most every 150 ms, as before, it never heard of the second of two updates 10 ms apart, and
+        // held the first for the newest.
+        let _solid = InkEdgesScope::new(InkEdges::Solid);
+        let (mut s, _gray, _fast, _planes) = through_one_plane(160, 120, 0, 0);
+        let path = share(&mut s, "counter");
+        let count = |s: &Screen| s.shared.as_ref().unwrap().count();
+        let mut was = count(&s);
+        let mut moved = |s: &Screen, what: &str, by: bool| {
+            let now = count(s);
+            assert!(now & 1 == 0, "{what}: no write goes on");
+            assert_eq!(now != was, by, "{what}: {was} to {now}");
+            was = now;
+        };
+        let whole = Rect { x: 0, y: 0, w: 160, h: 120 };
+        let small = Rect { x: 40, y: 40, w: 16, h: 16 };
+        let mut c = plain(160, 120, 255);
+        s.present(&c, whole, RefreshMode::Ui, false);
+        moved(&s, "a gray update", true);
+        fill(&mut c, small, 0);
+        s.present(&c, small, RefreshMode::Ui, false);
+        moved(&s, "a second right after it", true);
+        s.set_pen_mode(true);
+        fill(&mut c, small, 128);
+        s.present(&c, small, RefreshMode::Fast, false);
+        moved(&s, "live ink by the core's rule", true);
+        s.set_pen_mode(false);
+        assert!(s.repaint());
+        moved(&s, "the picture again, from the shared screen", false);
+        assert!(matches!(s.region_clean(), Cleaned::Sent(_)));
+        moved(&s, "a region clean", false);
+        s.settle_adopt(&c, whole, small);
+        moved(&s, "a quiet settle's pixels", true);
+        s.present(&c, whole, RefreshMode::Fast, false);
+        moved(&s, "a large fast frame", true);
+        s.present(&c, whole, RefreshMode::Ui, true);
+        moved(&s, "a present while the panel is away", false);
+        // while it is written it is odd, also after a program that ended in the middle of a write
+        let shared = s.shared.as_mut().unwrap();
+        let before = shared.count();
+        std::mem::forget(shared.write());
+        assert_eq!(shared.count(), before + 1);
+        let writing = shared.write();
+        assert_eq!(writing.count.load(Relaxed), before + 1);
+        drop(writing);
+        assert_eq!(shared.count(), before + 2);
+        // the display opened again goes on counting, and the pixels end where the counter begins
+        let n = shared.len;
+        s.shared = None;
+        let again = Shared::open(path.to_str().unwrap(), n).unwrap();
+        assert_eq!((again.count(), again.bytes().len()), (before + 2, 160 * 120));
+        assert_eq!(std::fs::metadata(&path).unwrap().len() as usize, count_at(n) + COUNT_BYTES);
+        assert_eq!([0, 1, 64, 65, 1920 * 2560, 1872 * 1404].map(count_at), [0, 64, 64, 128, 4915200, 2628288], "as LayerFramesTest has them");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn nothing_presented_while_the_panel_is_away_reaches_the_shared_screen() {
         let (pw, ph) = (12, 20);
         let path = std::env::temp_dir().join(format!("grimoire-screen-away-{}", std::process::id()));
         let mut s = bare(pw, ph, 0);
         s.open = true;
         let mut shared = Shared::open(path.to_str().unwrap(), (pw * ph) as usize).unwrap();
-        shared.bytes().fill(9);
+        shared.write().fill(9);
         s.shared = Some(shared);
         let c = numbered(pw, ph);
         let whole = Rect { x: 0, y: 0, w: pw, h: ph };
@@ -3488,9 +3628,9 @@ pub(crate) mod tests {
         // SAFETY: as in took.
         unsafe { (&(*si).buf)[at] }
     }
-    /// The shared screen's bytes (panic: none shared).
-    pub(crate) fn shared_bytes(s: &mut Screen) -> &mut [u8] {
-        s.shared.as_mut().unwrap().bytes()
+    /// The shared screen's pixels, to write (panic: none shared).
+    pub(crate) fn shared_write(s: &mut Screen) -> Writing<'_> {
+        s.shared.as_mut().unwrap().write()
     }
     fn wait_next(si: *mut StandIn, ms: u64) {
         // SAFETY: as in took.
@@ -4355,12 +4495,12 @@ pub(crate) mod tests {
         assert!(!s.shadow.known, "a part of the panel is not the whole");
         // An owed gray update goes out from the shared screen: the record from it too.
         let owed = Rect { x: 40, y: 30, w: 12, h: 9 };
-        s.shared.as_mut().unwrap().bytes()[at(41, 31)] = 77;
+        s.shared.as_mut().unwrap().write()[at(41, 31)] = 77;
         s.owed_gray = owed;
         s.settle_owed();
         assert_eq!((s.owed_gray, s.shadow.image[at(41, 31)], s.shadow.sent[at(41, 31)]), (RECT_EMPTY, 255 - 77, 77));
         // The repaint after the system's toolbar: the whole record from the shared screen, known.
-        s.shared.as_mut().unwrap().bytes()[at(100, 100)] = 30;
+        s.shared.as_mut().unwrap().write()[at(100, 100)] = 30;
         assert!(s.repaint());
         assert_eq!((s.shadow.image[at(100, 100)], s.shadow.sent[at(100, 100)]), (225, 30));
         assert!(s.shadow.known);
@@ -4583,12 +4723,12 @@ pub(crate) mod tests {
         }
         assert!(darker > w * h / 4, "{darker} of {} a level darker or more", w * h);
         // the repaint and an owed gray update go out from the shared screen: toned too
-        s.shared.as_mut().unwrap().bytes()[(5 * w + 5) as usize] = 255 - 128;
+        s.shared.as_mut().unwrap().write()[(5 * w + 5) as usize] = 255 - 128;
         assert!(s.repaint());
         let plane = plane_of(gray, &s);
         assert_eq!(plane[(5 * w + 5) as usize], lut.get(128) >> 4);
         assert!(plane.iter().zip(s.shared.as_mut().unwrap().bytes().iter()).all(|(p, k)| *p == lut.get(255 - k) >> 4));
-        s.shared.as_mut().unwrap().bytes()[(6 * w + 6) as usize] = 255 - 200;
+        s.shared.as_mut().unwrap().write()[(6 * w + 6) as usize] = 255 - 200;
         s.owed_gray = Rect { x: 6, y: 6, w: 1, h: 1 };
         s.settle_owed();
         assert_eq!(plane_of(gray, &s)[(6 * w + 6) as usize], lut.get(200) >> 4);
@@ -4785,7 +4925,7 @@ pub(crate) mod tests {
             let lut = Lut::of(lab::Tone::Darker(1));
             // a shared screen of every gray, and a plane of none a staging gives (its bytes are 4 bits)
             let ink: Vec<u8> = (0..w * h).map(|i| ((i % w) * 7 + (i / w) * 13) as u8).collect();
-            s.shared.as_mut().unwrap().bytes().copy_from_slice(&ink);
+            s.shared.as_mut().unwrap().write().copy_from_slice(&ink);
             s.planes.as_mut().unwrap().plane(0).fill(0xAA);
             s.warm_flipped = Some([0, 255]);
             assert_eq!(s.clean_area, RECT_EMPTY);
